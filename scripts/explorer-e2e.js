@@ -92,7 +92,13 @@
       const separator=plain(root.absolutePath).includes('\\')?'\\':'/';
       const outside=plain(root.absolutePath).split(separator).slice(0,-1).join(separator)+separator+'색인 밖 폴더';
       pane(1).querySelector('.breadcrumbs').dispatchEvent(new MouseEvent('dblclick',{bubbles:true}));
-      const address=await until(()=>pane(1).querySelector('.address-form input'),'주소 입력');set(address,outside);await pause();pane(1).querySelector('.address-form').requestSubmit();
+      let address=await until(()=>pane(1).querySelector('.address-form input'),'주소 입력');
+      // 경로를 복사하러 다른 프로그램에 다녀와도 입력칸은 그대로 있고, 앱 안의 다른 곳을 누르면 닫힌다.
+      const leave=async inside=>{document.hasFocus=()=>inside;address.focus();address.dispatchEvent(new FocusEvent('focusout',{bubbles:true}));await pause();delete document.hasFocus;return !!pane(1).querySelector('.address-form input');};
+      verify('다른 프로그램에 다녀와도 주소 입력칸을 유지',await leave(false));
+      verify('앱 안의 다른 곳을 누르면 주소 입력을 마침',!(await leave(true)));
+      pane(1).querySelector('.breadcrumbs').dispatchEvent(new MouseEvent('dblclick',{bubbles:true}));
+      address=await until(()=>pane(1).querySelector('.address-form input'),'주소 다시 입력');set(address,outside);await pause();pane(1).querySelector('.address-form').requestSubmit();
       let toastText='';const toastWatch=setInterval(()=>{const toast=document.querySelector('.toast');if(toast)toastText=toast.textContent;},50);
       try{await until(()=>find('바깥 파일.txt')&&find('하위'),'연결 폴더 밖 경로 열기');}catch(error){throw new Error(`${error.message} · 주소 ${outside} · 알림 ${toastText}`);}finally{clearInterval(toastWatch);}
       verify('색인하지 않은 경로도 주소 입력으로 열고 파일 표시',true);

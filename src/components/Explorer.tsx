@@ -1049,7 +1049,8 @@ export function Explorer({
               ref={addressRef}
               value={address}
               onChange={(e) => setAddress(e.target.value)}
-              onBlur={() => setAddress(undefined)}
+              // 경로를 복사하러 다른 프로그램에 다녀오는 동안에는 닫지 않는다.
+              onBlur={() => { if (document.hasFocus()) setAddress(undefined); }}
               onKeyDown={(e) => {
                 if (e.key === "Escape") setAddress(undefined);
               }}

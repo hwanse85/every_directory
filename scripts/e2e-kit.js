@@ -36,6 +36,16 @@ window.edKit = (suite) => {
   const pane = (number) => document.querySelector(number ? `.explorer-pane[aria-label="탐색창 ${number}"]` : ".explorer-pane.active");
   const rows = (number) => [...pane(number).querySelectorAll(".file-row")];
   const find = (name, number) => rows(number).find((row) => row.title.split(/[\\/]/).pop() === name);
+  // 목록은 보이는 행만 그린다. 행이 없으면 맨 위부터 내려가며 화면에 꺼낸다.
+  async function bring(name, number) {
+    const scroller = pane(number)?.querySelector(".file-scroll");
+    for (let top = 0; scroller && !find(name, number) && top < scroller.scrollHeight; top += Math.max(100, scroller.clientHeight)) {
+      scroller.scrollTop = top;
+      scroller.dispatchEvent(new Event("scroll"));
+      await pause(40);
+    }
+    return find(name, number);
+  }
   // 맨 위에 열린 창
   const dialog = () => [...document.querySelectorAll("dialog[open]")].at(-1);
   // 글자나 이름표가 같은 단추를 찾는다.
@@ -61,13 +71,13 @@ window.edKit = (suite) => {
     set(address, target);
     await pause();
     pane(number).querySelector(".address-form").requestSubmit();
-    if (expected) await until(() => { const row = find(expected, number); return row && folder(row.title) === folder(`${target}/${expected}`); }, `${path || "맨 위 폴더"}에서 ${expected} 표시`);
+    if (expected) await until(async () => { const row = await bring(expected, number); return row && folder(row.title) === folder(`${target}/${expected}`); }, `${path || "맨 위 폴더"}에서 ${expected} 표시`);
     await until(() => !pane(number).querySelector('[aria-label="추가 파일 도구"]').disabled, "목록 준비");
   }
   // 목록에서 파일을 고르고 초점을 둔다. 여러 개면 Ctrl/⌘로 더한다.
   async function select(names, number = 1) {
     for (const [index, name] of [names].flat().entries()) {
-      const row = await until(() => find(name, number), `목록의 ${name}`);
+      const row = await until(() => bring(name, number), `목록의 ${name}`);
       row.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, ...(index ? command : {}) }));
       await until(() => find(name, number)?.classList.contains("selected"), `${name} 선택`);
     }

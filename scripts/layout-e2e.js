@@ -15,12 +15,16 @@
   try {
     await until(()=>document.querySelector('.explorer-pane .file-row'),"작업 화면 준비");
     await settle();
+    // 편의 아이콘의 순서. 창이 좁으면 뒤쪽 아이콘은 편집 창 안에 있으므로 편집 창을 열고 함께 읽는다.
+    const tools=()=>[...document.querySelectorAll('.quick-toolbar .quick-tool,.toolbar-overflow [data-tool]')].map(button=>button.dataset.tool);
     if(previous){
       await until(()=>document.querySelector('[aria-label="사이드바 펼치기"]'),"다시 연 화면의 사이드바 설정");
       verify("사이드바 접힘 설정은 화면을 다시 열어도 유지",getComputedStyle(document.querySelector('.sidebar')).display==="none");
       document.querySelector('[aria-label="사이드바 펼치기"]').click();
       await until(()=>document.querySelector('[aria-label="사이드바 접기"]'),"사이드바 복원");
-      verify("편의 아이콘 구성은 화면을 다시 열어도 유지",[...document.querySelectorAll('.quick-toolbar .quick-tool')].map(button=>button.dataset.tool).join()==="newFolder,refresh,undo,clipboard,uuencode,home,uudecode");
+      document.querySelector('.toolbar-edit-button').click();await until(()=>document.querySelector('.toolbar-editor'),"도구 막대 편집");
+      verify("편의 아이콘 구성은 화면을 다시 열어도 유지",tools().join()==="newFolder,refresh,undo,clipboard,uuencode,home,uudecode");
+      document.querySelector('.toolbar-edit-button').click();await until(()=>!document.querySelector('.toolbar-editor'),"편집 닫기");
       sessionStorage.removeItem(checkpoint);
       await invoke("ed_request",{kind:"smokeResize",payload:{width:900,height:640}});
       // macOS는 창 크기에 제목 표시줄이 포함되어 내용 높이가 조금 작을 수 있다.
@@ -75,11 +79,10 @@
       const control=document.querySelector('.pane-count-control');
       verify("탐색창 개수 단추의 초점선이 아이콘까지 포함한 단추 전체를 감쌈",getComputedStyle(control).outlineStyle==="solid"&&getComputedStyle(count).outlineStyle==="none"&&control.querySelector('svg').getBoundingClientRect().left>=control.getBoundingClientRect().left);
       // 편의 아이콘: 기본 아이콘 뒤에 놓이고, 사용자가 추가·삭제·순서 변경한 내용이 저장된다.
-      const tools=()=>[...document.querySelectorAll('.quick-toolbar .quick-tool')].map(button=>button.dataset.tool);
       const order=[...document.querySelector('.workspace-actions').children].map(node=>node.className);
       verify("편의 아이콘은 검색·도구·레이아웃·탐색창 기본 아이콘 뒤에 위치",order.findIndex(name=>name.includes("quick-toolbar"))>order.findIndex(name=>name.includes("pane-count-control")));
-      verify("기본 편의 아이콘(새 탭·새 폴더·새로 고침·실행 취소·클립보드·UU 인코딩·디코딩)",tools().join()==="newTab,newFolder,refresh,undo,clipboard,uuencode,uudecode");
       document.querySelector('.toolbar-edit-button').click();await until(()=>document.querySelector('.toolbar-editor'),"도구 막대 편집");
+      verify("기본 편의 아이콘(새 탭·새 폴더·새로 고침·실행 취소·클립보드·UU 인코딩·디코딩)",tools().join()==="newTab,newFolder,refresh,undo,clipboard,uuencode,uudecode");
       document.querySelector('[aria-label="홈 폴더 열기 표시"]').click();await settle();
       document.querySelector('[aria-label="새 탭 표시"]').click();await settle();
       document.querySelector('[aria-label="홈 폴더 열기 앞으로"]').click();await settle();

@@ -100,7 +100,7 @@
     await go("충돌/받은 폴더", "기존.txt", 2);
     await go("충돌", name, 1);
     await select(name, 1);
-    key(document.activeElement, "F5");
+    key(document.activeElement, "F5", { shiftKey: !kit.mac });
     await until(() => dialog()?.querySelector(".button.primary:not(:disabled)"), "복사 확인 창").then((item) => item.click());
     const conflict = await until(() => document.querySelector("dialog.conflict-dialog[open]"), "이름 충돌 창");
     if (all) await press(choice, conflict);
@@ -112,7 +112,7 @@
     await go("충돌/받은 폴더", "기존.txt", 2);
     await go("충돌", "보고서.txt", 1);
     await select("보고서.txt", 1);
-    key(document.activeElement, "F5");
+    key(document.activeElement, "F5", { shiftKey: !kit.mac });
     await until(() => dialog()?.querySelector(".button.primary:not(:disabled)"), "복사 확인 창").then((item) => item.click());
     const conflict = await until(() => document.querySelector("dialog.conflict-dialog[open]"), "이름 충돌 창");
     verify("충돌 창에 바꾸기·둘 다 보관·건너뛰기와 양쪽 크기·날짜 표시", ["바꾸기", "둘 다 보관", "건너뛰기", "취소"].every((text) => kit.button(text, conflict)) && conflict.textContent.includes("더 최신"));
@@ -160,7 +160,7 @@
     await select("IMG_0001.txt", 1);
     key(document.activeElement, "a", command);
     await until(() => kit.pane(1).querySelector(".selection-count")?.textContent.includes("1,200개 선택"), "모두 선택");
-    key(document.activeElement, "F5");
+    key(document.activeElement, "F5", { shiftKey: !kit.mac });
     const start = await until(() => dialog()?.querySelector(".button.primary:not(:disabled)"), "복사 확인 창");
     const copied = await timed(() => start.click(), async () => (await count(to)) === 1201, "1,200개 복사");
     await until(() => !dialog() && toast()?.querySelector(".toast-action"), "복사 끝");
