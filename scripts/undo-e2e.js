@@ -179,6 +179,19 @@
     verify("건너뛰기는 두 폴더를 그대로 둠", same(await list("충돌/받은 폴더"), ["기존.txt", "보고서 (1).txt", "보고서.txt"]) && (await content("충돌/받은 폴더/보고서.txt")) === "예전 내용");
   });
 
+  // 느린 PC나 네트워크 폴더에서는 작업 하나가 끝나기 전에 목록이 여러 번 다시 온다.
+  await section("조금씩 바뀌는 목록", async () => {
+    const chosen = (name) => find(name)?.classList.contains("selected");
+    const rename = (numbers) => operation("batchRename", numbers.map((number) => `차례로/나${number}.txt`), { names: numbers.map((number) => `가${number}.txt`) });
+    await go("차례로", "나1.txt");
+    await select("나1.txt");
+    await rename([1, 2, 3]);
+    await until(() => find("가3.txt") && chosen("나4.txt"), "절반만 바뀐 목록");
+    await rename([4, 5]);
+    await until(() => find("가5.txt") && !find("나5.txt") && kit.pane().querySelector(".file-row.selected"), "모두 바뀐 목록");
+    verify("목록이 여러 번에 나뉘어 바뀌어도 처음 고른 자리를 지킴", chosen("가1.txt"), kit.pane().querySelector(".file-row.selected .file-name")?.textContent);
+  });
+
   await section("많은 파일을 한꺼번에", async () => {
     const [from, to] = ["많은 파일", "많은 파일 받을 곳"];
     const count = async (folder) => (await list(folder)).length;

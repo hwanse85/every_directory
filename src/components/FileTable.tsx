@@ -190,6 +190,8 @@ export function FileTable({
   const rowHeight = !search&&view==="content"?60:twoLines ? 50 : compact ? 26 : 32;
   const handledCursor = useRef<number | undefined>(undefined);
   const previousSorted = useRef<FileEntry[]>([]);
+  // 사라진 항목 대신 고른 항목과, 처음 사라졌을 때의 목록
+  const standIn = useRef<{ chosen?: string; lost: string; order: FileEntry[] } | undefined>(undefined);
   const container = useRef<HTMLDivElement>(null);
   const [scroll, setScroll] = useState(0);
   const [horizontalScroll, setHorizontalScroll] = useState(0);
@@ -304,18 +306,22 @@ export function FileTable({
     if (!cursor || handledCursor.current === cursor.token) return;
     handledCursor.current = cursor.token;
     let target = cursor.id ? sorted.find((entry) => entry.id === cursor.id) : undefined;
+    let replacing: typeof standIn.current;
     if (!target && cursor.replaced) {
-      // 여러 항목을 지워도 원래 자리 뒤에서 남아 있는 첫 항목, 없으면 앞쪽 항목을 고른다.
-      const old = previousSorted.current;
-      const index = old.findIndex((entry) => entry.id === cursor.replaced);
+      // 많은 파일을 바꾸는 동안에는 목록이 여러 번 온다. 대신 고른 항목까지 사라지면 처음 사라진 항목의 자리에서 다시 찾는다.
+      const { lost, order } = standIn.current?.chosen === cursor.replaced ? standIn.current : { lost: cursor.replaced, order: previousSorted.current };
+      const index = order.findIndex((entry) => entry.id === lost);
       if (index >= 0) {
+        // 여러 항목을 지워도 원래 자리 뒤에서 남아 있는 첫 항목, 없으면 앞쪽 항목을 고른다.
         const remaining = new Map(sorted.map((entry) => [entry.id, entry]));
-        const survivor = old.slice(index).find((entry) => remaining.has(entry.id)) ?? old.slice(0, index).reverse().find((entry) => remaining.has(entry.id));
+        const survivor = order.slice(index).find((entry) => remaining.has(entry.id)) ?? order.slice(0, index).reverse().find((entry) => remaining.has(entry.id));
         target = survivor ? remaining.get(survivor.id) : sorted[Math.min(index, sorted.length - 1)];
+        replacing = { chosen: target?.id, lost, order };
       }
     }
     if (!target && cursor.focus) target = sorted[0];
     if (target && cursor.select !== false) selectEntry(target);
+    standIn.current = replacing;
     if (cursor.focus) focusEntry(target);
   }, [cursor, sorted]);
   useEffect(() => {
@@ -390,6 +396,7 @@ export function FileTable({
 
   // Ctrl 또는 Command는 토글하고 Shift는 마지막 선택부터 범위를 선택한다.
   function selectEntry(entry: FileEntry, toggle = false, range = false): void {
+    standIn.current = undefined;
     onSelect(entry,toggle||range);
     if (!onMultiSelect) return;
     if (range) {

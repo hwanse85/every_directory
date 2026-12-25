@@ -254,6 +254,8 @@ export async function prepare(root, suite) {
     await write("일부/가 폴더/속.txt", "속");
     await mkdir(path.join(root, "일부/나 잠긴 폴더"));
     await chmod(path.join(root, "일부/나 잠긴 폴더"), 0o555);
+    // 두 번에 나누어 이름이 바뀔 파일
+    for (const number of [1, 2, 3, 4, 5]) await write(`차례로/나${number}.txt`, `차례 ${number}`);
     // 한꺼번에 다룰 많은 파일
     await write("많은 파일 받을 곳/안내.txt", "안내");
     await mkdir(path.join(root, "많은 파일"));

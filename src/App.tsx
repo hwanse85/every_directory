@@ -96,6 +96,7 @@ import {
   type CodecJob,
   checkUpdate,
   watchOperations,
+  operationJustStarted,
   cancelledMessage,
   partlyDoneMessage,
   skippableMessage,
@@ -696,7 +697,8 @@ export default function App() {
       const undo = status.undo ?? undefined, redo = status.redo ?? undefined;
       setHistory((old) => old.undo === undo && old.redo === redo ? old : { undo, redo });
       const version = `${status.instanceId}:${status.version}`;
-      if (version !== serverVersion.current) {
+      // 막 시작한 파일 작업은 대개 곧 끝난다. 반만 바뀐 목록으로 화면이 출렁이지 않게 다음 확인 때 다시 읽는다.
+      if (version !== serverVersion.current && !operationJustStarted()) {
         serverVersion.current = version;
         setRoots(status.roots);
         setRevision((value) => value + 1);

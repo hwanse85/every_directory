@@ -43,11 +43,18 @@ export function watchOperations(resolver: ConflictResolver, done: (result: Opera
   return () => { resolveConflicts = undefined; operationDone = undefined; };
 }
 
+// 지금 도는 파일 작업들이 시작한 때
+const operations = new Set<{ at: number }>();
+// 막 시작한 파일 작업이 있는지. 이때 읽은 목록은 반만 바뀌어 있다.
+export const operationJustStarted = () => [...operations].some(({ at }) => performance.now() - at < 3000);
+
 // 파일 작업을 보내고 되돌릴 수 있으면 화면에 알린다. 복사·이동은 이름이 겹치면 고른 방법으로 다시 보낸다.
 async function runOperation<T extends OperationResult>(send: (conflict?: ConflictRequest) => Promise<T>, moving?: boolean): Promise<T> {
   let each: Record<string, ConflictChoice> = {};
   for (;;) {
-    const result = await send(moving === undefined || !resolveConflicts ? undefined : { all: "ask", each });
+    const started = { at: performance.now() };
+    operations.add(started);
+    const result = await send(moving === undefined || !resolveConflicts ? undefined : { all: "ask", each }).finally(() => operations.delete(started));
     if (!result?.conflicts || !resolveConflicts) {
       if (result?.undo || result?.lost) operationDone?.(result);
       return result;
