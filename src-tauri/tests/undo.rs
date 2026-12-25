@@ -225,7 +225,7 @@ fn records_what_really_changed_when_an_operation_stops_halfway() {
     let before = desk.disk();
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
     let error = desk.run("move", &["a.txt", "잠긴/b.txt"], desk.to("보관")).unwrap_err();
-    assert!(error.contains("b.txt") && error.contains("권한"), "{error}");
+    assert!(error.contains("b.txt") && error.contains("권한") && error.contains("먼저 끝난 항목은 실행 취소로"), "{error}");
     assert!(desk.root.join("보관/a.txt").is_file() && desk.root.join("잠긴/b.txt").is_file());
     desk.check_index();
     assert_eq!(desk.engine.status()["undo"], "‘a.txt’ 외 1개 이동");

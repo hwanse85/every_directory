@@ -125,6 +125,6 @@
 ## 6. 검증 방법
 
 - 엔진: Rust 시험과 `src-tauri/examples`의 측정 도구(색인 비용·변경 반영 비용).
-- 화면: 실제 앱(WKWebView·WebView2)에서 도는 E2E. 새 기능은 `office` 스위트로 묶는다.
+- 화면: 실제 앱(WKWebView·WebView2)에서 도는 E2E. 새 기능은 `undo`·`documents`·`find`·`work`·`company` 스위트로 나눈다.
 - Windows 전용 기능(셸 메뉴·휴지통 되돌리기)은 GitHub Actions의 Windows에서 검증한다.
 - 채점은 구현한 쪽의 판단과 별도로, 코드와 시험 결과만 보고 한 번 더 한다.

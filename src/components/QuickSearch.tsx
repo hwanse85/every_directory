@@ -961,7 +961,7 @@ export default function QuickSearch() {
               )}
             </div>
             <div className="quick-copy-confirm">
-              <span>같은 이름이 있으면 덮어쓰지 않습니다.</span>
+              <span>같은 이름이 있으면 번호를 붙여 복사합니다.</span>
               <button
                 disabled={!destination || busy}
                 onClick={() => void copyToDestination()}

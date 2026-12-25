@@ -169,7 +169,8 @@ pub fn perform(engine: &Arc<Engine>, work: impl FnOnce(&mut Log) -> Result<Value
     if undoable {
         engine.history.lock().unwrap().record(log.label.clone(), log.changes);
     }
-    let mut result = result?;
+    // 일부만 끝나고 멈췄으면 끝난 부분을 되돌릴 수 있다고 함께 알린다.
+    let mut result = result.map_err(|error| if undoable { format!("{error} · 먼저 끝난 항목은 실행 취소로 되돌릴 수 있습니다.") } else { error })?;
     refreshed?;
     if let Some(object) = result.as_object_mut() {
         // 화면은 이 이름이 있을 때 ‘실행 취소’ 버튼을 보여 준다.

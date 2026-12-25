@@ -35,7 +35,7 @@ fn entry(n: usize) -> Entry {
     let subject = SUBJECTS[mix(2) % SUBJECTS.len()];
     let parent = format!("{}/{year}년/{:02}월/{subject}_{}", TEAMS[mix(3) % TEAMS.len()], 1 + mix(4) % 12, mix(6) % 30);
     let name = match mix(7) % 4 {
-        0 => format!("KE-{:04}-{:03}_{subject} {}.{extension}", mix(8) % 10_000, mix(9) % 1000, KINDS[mix(10) % KINDS.len()]),
+        0 => format!("AB-{:04}-{:03}_{subject} {}.{extension}", mix(8) % 10_000, mix(9) % 1000, KINDS[mix(10) % KINDS.len()]),
         1 => format!("{year}{:02}{:02}_{subject}_{}_v{}.{extension}", 1 + mix(4) % 12, 1 + mix(11) % 28, KINDS[mix(10) % KINDS.len()], mix(12) % 9),
         2 => format!("{subject} {}({n}).{extension}", KINDS[mix(10) % KINDS.len()]),
         _ => format!("scan_{n:07}.{extension}"),
@@ -67,7 +67,7 @@ fn measure(data: &Path) {
     let bytes = fs::metadata(data.join("index.bin")).unwrap().len();
     println!("항목 {count} · 읽기 {:.2}초 · 메모리 {:.0}MB(시작 전 {before:.0}MB) · 색인 파일 {:.1}MB(항목당 {:.0}바이트)", elapsed / 1000.0, rss(), bytes as f64 / 1e6, bytes as f64 / count as f64);
     let store = engine.store.lock().unwrap();
-    let queries = [("보고서", false), ("ㅂㄱㅅ", false), ("ㅇㅅㅈㅎ ㅂㄱㅅ", false), ("재무 정산표 xlsx", true), ("KE-0123", false), ("ke0123", false), ("업", true), ("a", false), ("", false), ("ext:pdf dm:>=2026-01-01", false), ("kind:문서", false), ("회의록|품의서 !ext:pdf", false), ("없는이름없는이름", true)];
+    let queries = [("보고서", false), ("ㅂㄱㅅ", false), ("ㅇㅅㅈㅎ ㅂㄱㅅ", false), ("재무 정산표 xlsx", true), ("AB-0123", false), ("ab0123", false), ("업", true), ("a", false), ("", false), ("ext:pdf dm:>=2026-01-01", false), ("kind:문서", false), ("회의록|품의서 !ext:pdf", false), ("없는이름없는이름", true)];
     let mut slowest = 0f64;
     for (query, full) in queries {
         for (sort, label) in [(None, "관련도"), (Some("modified"), "수정일"), (Some("name"), "이름")] {
