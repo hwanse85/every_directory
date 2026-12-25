@@ -715,7 +715,7 @@
       "우클릭 메뉴 전체 아이콘·단축키·하위 그룹",
       menu.querySelectorAll('[role="menuitem"] svg').length >= 17 &&
         menu.querySelectorAll("kbd").length >= 8 &&
-        menu.querySelectorAll('[aria-haspopup="menu"]').length === 5,
+        menu.querySelectorAll('[aria-haspopup="menu"]').length === 6,
     );
     document.querySelector('.file-context-menu [data-group="create"]').dispatchEvent(new PointerEvent("pointerover",{bubbles:true,pointerType:"mouse"}));
     await until(()=>document.querySelector('.context-submenu'),"간단한 새로 만들기 하위 메뉴");
@@ -847,8 +847,8 @@
       "파일 도구 모음",
     );
     verify(
-      "12개 기능 카드와 실제 작업 연결",
-      document.querySelectorAll(".toolbox-card").length === 12,
+      "15개 기능 카드와 실제 작업 연결",
+      document.querySelectorAll(".toolbox-card").length === 15,
     );
     await closePreview();
     await originalInvoke("ed_request", {

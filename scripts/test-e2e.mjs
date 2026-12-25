@@ -11,14 +11,14 @@ import os from "node:os";
 import { prepare, suggestedFolders } from "./e2e-fixtures.mjs";
 const suite = process.argv[2] ?? "search";
 // macOS(WKWebView)에서는 플랫폼 공용 스위트만 실행한다. shell-new·history-monitor·windows는 Windows 셸·클립보드 감시를 검증한다.
-const macSuites = ["ux", "quick", "empty", "desktop", "audit", "portable", "search", "explorer", "history", "layout", "columns", "tree", "actions", "grid", "clipboard", "drag", "transfer", "undo", "documents", "find"];
+const macSuites = ["ux", "quick", "empty", "desktop", "audit", "portable", "search", "explorer", "history", "layout", "columns", "tree", "actions", "grid", "clipboard", "drag", "transfer", "undo", "documents", "find", "work"];
 if (process.platform !== "win32" && !(process.platform === "darwin" && macSuites.includes(suite)))
   throw new Error(`Windows WebView2에서 실행하세요. macOS에서는 ${macSuites.join(", ")} 스위트를 지원합니다.`);
 const mac = process.platform === "darwin";
 await mkdir("test-results/e2e", {recursive:true});
 await writeFile(`test-results/e2e/${suite}.json`,JSON.stringify({suite,passed:false,tests:[],errors:["검증 실행이 완료되지 않았습니다."]}));
 let clipboardGuard;
-const touchesClipboard = ["clipboard","history","history-monitor","quick","desktop","actions","ux"].includes(suite);
+const touchesClipboard = ["clipboard","history","history-monitor","quick","desktop","actions","ux","work"].includes(suite);
 if (touchesClipboard) {
   // Windows는 PowerShell, macOS는 Swift 도우미로 모든 클립보드 형식을 메모리에 보관한다.
   clipboardGuard = mac

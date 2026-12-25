@@ -21,7 +21,8 @@ export const isDesktop = isTauri();
 export const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
 export const isWindows = /Win/i.test(navigator.platform);
 export const supportsOCR = !isDesktop;
-export const supportsWindowsNew = isDesktop && isWindows;
+// Windows 셸이 만드는 메뉴(새로 만들기·탐색기 메뉴)를 쓸 수 있는지
+export const windowsShell = isDesktop && isWindows;
 export interface NativeNewResult {invoked:boolean;created:Location[]}
 
 // 이름이 겹칠 때 고르기를 취소하면 파일 작업이 이 문구로 끝난다. 화면은 오류가 아니라 안내로 보여 준다.
@@ -52,9 +53,17 @@ async function runOperation<T extends OperationResult>(send: (conflict?: Conflic
     each = { ...each, ...chosen };
   }
 }
+// 화면 좌표를 Windows가 쓰는 실제 화소로 바꾼다.
+const screenPoint = (point?: { x: number; y: number }) => {
+  const ratio = window.devicePixelRatio || 1;
+  return point ? { x: Math.round(point.x * ratio), y: Math.round(point.y * ratio) } : null;
+};
 export async function windowsNewMenu(location:Location,point?:{x:number;y:number}):Promise<NativeNewResult>{
-  const ratio=window.devicePixelRatio||1;
-  return invoke<NativeNewResult>("shell_new_menu",{location,point:point?{x:Math.round(point.x*ratio),y:Math.round(point.y*ratio)}:null});
+  return invoke<NativeNewResult>("shell_new_menu",{location,point:screenPoint(point)});
+}
+// 고른 항목의 Windows 탐색기 메뉴를 연다. 명령을 실행했으면 true, 그냥 닫았으면 false다.
+export async function windowsFileMenu(locations: Location[], point: { x: number; y: number }): Promise<boolean> {
+  return invoke<boolean>("shell_file_menu", { locations: locations.map(({ rootId, path }) => ({ rootId, path })), point: screenPoint(point) });
 }
 
 export async function openExternalLink(url: string): Promise<void> {
@@ -156,7 +165,7 @@ export function cancelCodec(id: number): Promise<void> {
 export async function pasteFiles(
   destination: Location,
   clipboard?: FileClipboard,
-): Promise<{ cut: boolean }> {
+): Promise<OperationResult & { cut: boolean }> {
   return runOperation((conflict) => invoke<OperationResult & { cut: boolean }>("paste_files", { destination, clipboard, conflict }), !!clipboard?.cut);
 }
 
@@ -270,7 +279,7 @@ export class IndexClient {
     if(type==="search"){const p=await loadPreferences();payload={showHidden:p.showHidden,showTemporary:p.showTemporary,showRecycleBin:p.showRecycleBin,...(payload as object)};}
     if (this.disposed) throw new Error("파일 엔진 연결이 종료되었습니다.");
     if (isDesktop) {
-      const send = (extra?: object) => invoke<T>("ed_request", { kind: type, payload: { ...(payload as object), ...extra } }).catch((error: unknown) => {
+      const send = (extra?: object) => invoke<T>("ed_request", { kind: type, payload: extra ? { ...(payload as object), ...extra } : payload }).catch((error: unknown) => {
         throw new Error(String(error));
       });
       if (type !== "operation") return send();

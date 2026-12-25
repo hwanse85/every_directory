@@ -36,7 +36,7 @@ export function Preview({ entry, root, onOpen, onClose }: {
         )}
       </div>
       {/* 화살표·Page Down으로 바로 넘겨 볼 수 있게 내용에 초점을 둔다. */}
-      <div className={`preview-body ${entry.extension === "pdf" ? "pdf-body" : ""}`} tabIndex={0} autoFocus aria-label="파일 내용">
+      <div className={`preview-body ${entry.extension === "pdf" ? "pdf-body" : ""}`} tabIndex={0} data-autofocus aria-label="파일 내용">
         {root.demo ? (
           <div className="preview-empty">
             <FileText size={44} />

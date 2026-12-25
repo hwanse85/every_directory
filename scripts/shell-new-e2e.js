@@ -43,6 +43,23 @@
   await until(()=>!pane(2).querySelector('.explorer-footer .spin')&&pane(2).querySelector('.empty-files'),'두 번째 창의 빈 폴더 목록 준비');
   await choose(2,'.txt');const other=await until(async()=> (await list('대상')).find(entry=>entry.extension==='txt'),'다른 창에서 새 파일');
   await until(()=>[...pane(2).querySelectorAll('.file-row.selected')].some(row=>row.title.endsWith('\\'+other.name)),'두 번째 창의 새 파일 선택');verify('실행한 탐색창의 현재 폴더가 생성 대상',true);
+  // 고른 파일의 탐색기 메뉴: 앱 메뉴에서 열기, Shift+오른쪽 단추로 바로 열기, 취소, 잘못된 요청
+  const shell=(action,extra={})=>invoke('ed_request',{kind:'smokeShellNew',payload:{action,...extra}});
+  const fileRow=async name=>until(()=>[...pane(1).querySelectorAll('.file-row')].find(row=>row.title.endsWith('\\'+name)),`${name} 행`);
+  const rightClick=(row,shiftKey=false)=>{const rect=row.getBoundingClientRect();row.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true,shiftKey,clientX:rect.left+60,clientY:rect.top+10}));};
+  const windowsMenu=async row=>{rightClick(row);const item=await until(()=>[...document.querySelectorAll('.file-context-menu [role="menuitem"]')].find(button=>button.textContent.includes('Windows 메뉴 더 보기')),'Windows 메뉴 항목');item.click();};
+  const sample='업무 보고서.txt',beforeLink=await list('');
+  await shell('next',{verb:'link'});await windowsMenu(await fileRow(sample));
+  const link=await until(async()=>(await list('')).find(entry=>entry.extension==='lnk'&&!beforeLink.some(old=>old.id===entry.id)),'탐색기 메뉴로 바로 가기 만들기');
+  await fileRow(link.name);verify('앱 메뉴에서 연 Windows 탐색기 메뉴의 명령 실행과 목록 갱신',true);
+  await shell('next',{verb:'properties'});rightClick(await fileRow(sample),true);
+  await until(()=>shell('close',{name:'업무 보고서'}),'속성 창');verify('Shift+오른쪽 단추로 탐색기 메뉴를 바로 열고 속성 창 표시',!document.querySelector('.file-context-menu'));
+  await until(async()=>!(await shell('close',{name:'업무 보고서'})),'속성 창 닫기');
+  const beforeCancel=await list('');await shell('next',{verb:'__popup_cancel'});rightClick(await fileRow(sample),true);
+  await until(async()=>(await shell('status')).tracked,'탐색기 메뉴 표시');await pause();
+  verify('탐색기 메뉴를 그냥 닫으면 파일이 그대로 있음',(await list('')).length===beforeCancel.length&&!document.querySelector('.toast.error'));
+  const refuses=async(locations,point)=>{try{await invoke('shell_file_menu',{locations,point});return false;}catch{return true;}};
+  verify('다른 폴더 항목·연결 범위 밖·빈 선택은 탐색기 메뉴 거부',await refuses([{rootId:root.id,path:sample},{rootId:root.id,path:`대상/${other.name}`}],null)&&await refuses([{rootId:root.id,path:'../outside'}],null)&&await refuses([],null)&&await refuses([{rootId:root.id,path:sample}],{x:-2147483648,y:0}));
   const beforeError=(await list('')).length;
   let invalid=false;try{await invoke('shell_new_menu',{location:{rootId:root.id,path:'업무 보고서.txt'},point:null});}catch{invalid=true;}verify('파일 경로는 생성 대상 폴더로 허용하지 않음',invalid);
   invalid=false;try{await invoke('shell_new_menu',{location:{rootId:root.id,path:'../outside'},point:null});}catch{invalid=true;}verify('연결 범위를 벗어나는 생성 대상 차단',invalid);

@@ -33,12 +33,16 @@ import {
   FolderOpen,
   FolderPlus,
   FolderSearch,
+  FolderTree,
   Grid2X2,
   HardDrive,
   History,
   Keyboard,
+  Layers,
   LayoutPanelLeft,
   LoaderCircle,
+  Package,
+  PackagePlus,
   PanelBottom,
   PanelLeft,
   PanelRight,
@@ -93,6 +97,10 @@ import {
   checkUpdate,
   watchOperations,
   cancelledMessage,
+  openWith,
+  zipToClipboard,
+  windowsShell,
+  windowsFileMenu,
 } from "./client";
 import { demoRoots, createDemoEntries } from "./demo";
 import { readPreference, savePreference } from "./storage";
@@ -104,6 +112,8 @@ import type {
   FileCategory,
   FileEntry,
   FileClipboard,
+  FileTool,
+  AppChoice,
   IndexProgress,
   Location,
   Placement,
@@ -130,11 +140,14 @@ import { ConflictDialog } from "./components/ConflictDialog";
 import { exportEntries } from "./export";
 import {IndexExclusions} from "./components/IndexExclusions";
 import { FileContextMenu } from "./components/FileContextMenu";
-import { FileActions } from "./components/FileActions";
+import { FileActions, fileTools } from "./components/FileActions";
+import { Basket } from "./components/Basket";
+import { Versions } from "./components/Versions";
+import { OpenWith } from "./components/OpenWith";
 import { HelpCenter } from "./components/HelpCenter";
 import { JobBar } from "./components/JobBar";
 import { QuickToolbar, normalizeToolbar, type ToolbarAction } from "./components/QuickToolbar";
-import { locationPath, fileUri, displayPath } from "./paths";
+import { locationLabel, locationPath, fileUri, displayPath } from "./paths";
 import { shortcutLabel } from "./quickSearch";
 import { fileDragErrorEvent } from "./fileDrag";
 import { useSearchInput } from "./useSearchInput";
@@ -154,9 +167,27 @@ const filters = [
 ] as const;
 const toolCards = [
   {
+    action: "basket",
+    title: "모음",
+    detail: "여러 폴더에서 담은 파일을 한 번에 보내기",
+    icon: Package,
+  },
+  {
+    action: "versions",
+    title: "버전 모아 보기",
+    detail: "같은 문서의 v1·v2·최종본을 최신순으로 확인",
+    icon: Layers,
+  },
+  {
+    action: "mkdirs",
+    title: "여러 폴더 만들기",
+    detail: "엑셀·메모에 적은 폴더 구조를 한 번에 생성",
+    icon: FolderTree,
+  },
+  {
     action: "batchRename",
     title: "일괄 이름 변경",
-    detail: "치환·정규식·연속 번호를 미리 보고 적용",
+    detail: "규칙이나 엑셀 목록으로 바꾸고 미리 확인",
     icon: TextCursorInput,
   },
   {
@@ -226,10 +257,12 @@ const toolCards = [
     icon: Archive,
   },
 ] as const;
+// 데스크톱 앱의 파일 엔진이 있어야 쓸 수 있는 도구
+const desktopTools = ["stats", "duplicates", "compare", "basket", "versions", "mkdirs"];
 const demoEntries = createDemoEntries();
 // 상단 편의 아이콘의 기본 구성과 고를 수 있는 전체 항목.
 const defaultToolbarItems = ["newTab", "newFolder", "refresh", "undo", "clipboard", "uuencode", "uudecode"];
-const knownToolbarItems = ["newTab", "newFolder", "refresh", "undo", "redo", "clipboard", "uuencode", "uudecode", "home", "hidden", "copyOtherPane", "compare", "stats", "duplicates", "batchRename", "terminal", "trashList", "quickSearch", "palette"];
+const knownToolbarItems = ["newTab", "newFolder", "refresh", "undo", "redo", "clipboard", "uuencode", "uudecode", "home", "hidden", "copyOtherPane", "compare", "stats", "duplicates", "batchRename", "terminal", "trashList", "quickSearch", "palette", "basket", "versions", "mkdirs"];
 // 색인 없이 탐색만 하는 위치(홈·드라이브·볼륨)의 id인지 확인한다.
 const isPlace = (id: string) => id.startsWith("pc:");
 // 검색 방식 옆 도움말 툴팁에 보여 줄 짧은 사용법. 자세한 설명은 도움말의 section 절에 있다.
@@ -427,6 +460,7 @@ export default function App() {
     | "tools"
     | "saveSearch"
     | "saveWorkspace"
+    | "basket"
     | null
   >(null);
   // 도움말을 열 때 바로 보여 줄 절(예: 검색 방식).
@@ -438,8 +472,12 @@ export default function App() {
   >();
   const [clipboard, setClipboard] = useState<FileClipboard>();
   const [preview, setPreview] = useState<FileEntry>();
-  // undo·redo가 있으면 알림에 ‘실행 취소’·‘다시 실행’ 단추를 붙인다.
-  const [toast, setToast] = useState<{ message: string; error?: boolean; undo?: string; redo?: string }>();
+  // undo·redo가 있으면 알림에 ‘실행 취소’·‘다시 실행’ 단추를, action이 있으면 이어서 할 일의 단추를 붙인다.
+  const [toast, setToast] = useState<{ message: string; error?: boolean; undo?: string; redo?: string; action?: { label: string; run: () => void } }>();
+  // 여러 폴더에서 담아 둔 항목. 빠른 검색 창과 함께 쓴다.
+  const [basket, setBasket] = useState<Favorite[]>([]);
+  const [versionsOf, setVersionsOf] = useState<FileEntry>();
+  const [appChoice, setAppChoice] = useState<{ entry: FileEntry; apps: AppChoice[] }>();
   const [history, setHistory] = useState<{ undo?: string; redo?: string }>({});
   const [conflicts, setConflicts] = useState<{ items: ConflictItem[]; moving: boolean; answer: (choices?: Record<string, ConflictChoice>) => void }>();
   const [favorites, setFavorites] = useState<Favorite[]>(
@@ -533,6 +571,7 @@ export default function App() {
           if (!disposed) {
             setFavorites(event.payload.favorites);
             setRecent(event.payload.recent);
+            setBasket(event.payload.basket);
           }
         },
       );
@@ -663,6 +702,7 @@ export default function App() {
             });
             setFavorites(access.favorites);
             setRecent(access.recent);
+            setBasket(access.basket);
           } catch (cause) {
             notify(String(cause), true);
           }
@@ -726,7 +766,7 @@ export default function App() {
     if (!toast) return;
     const timer = setTimeout(
       () => setToast(undefined),
-      toast.error ? 8000 : toast.undo || toast.redo ? 7000 : 3500,
+      toast.error ? 8000 : toast.undo || toast.redo || toast.action ? 7000 : 3500,
     );
     return () => clearTimeout(timer);
   }, [toast]);
@@ -1356,7 +1396,7 @@ export default function App() {
   function runSearchTool(action:ToolRequest["action"]):void {
     if(action==="selectAll"){setSearchSelection(result.entries);return;}
     if(action==="invertSelection"){const ids=new Set(searchSelection.map(entry=>entry.id));setSearchSelection(result.entries.filter(entry=>!ids.has(entry.id)));return;}
-    if(["copy","cut","paste","rename","batchRename","trash","duplicate","zip","unzip","properties","hash","preview","resizeImages","ocr","reveal","open","uuencode","uudecode"].includes(action)){
+    if(["copy","cut","paste","rename","batchRename","trash","duplicate","nextVersion","zip","unzip","properties","hash","preview","resizeImages","ocr","reveal","open","uuencode","uudecode",...fileTools].includes(action)){
       setSearchTool({action,id:performance.now()});return;
     }
     if(action==="copyOtherPane"||action==="moveOtherPane"){
@@ -1374,6 +1414,63 @@ export default function App() {
     const entry=searchSelection[0];
     if(action==="searchHere"){if(entry)searchIn({rootId:entry.rootId,path:entry.path});return;}
     if(entry)runTool(action,entry);
+  }
+
+  // 고른 항목을 모음에 담거나 다른 앱·메일로 보낸다. 탐색창과 검색 결과가 함께 쓴다.
+  async function runFileTool(action: FileTool, entries: FileEntry[]) {
+    const locations = entries.map(({ rootId, path }) => ({ rootId, path }));
+    const single = entries.length === 1 ? entries[0] : undefined;
+    try {
+      if (action === "collect") {
+        const access = await quickAccess("collect", { locations });
+        const added = access.basket.length - basket.length;
+        setBasket(access.basket);
+        setToast({
+          message: added > 0 ? `${added}개를 모음에 담았습니다. 모두 ${access.basket.length}개입니다.` : "이미 모음에 담긴 항목입니다.",
+          action: { label: "모음 열기", run: () => setModal("basket") },
+        });
+      } else if (action === "versions") {
+        if (single) setVersionsOf(single);
+        else notify("버전을 볼 항목 하나를 선택해 주세요.", true);
+      } else if (action === "openWith") {
+        if (single?.kind !== "file") notify("다른 앱으로 열 파일 하나를 선택해 주세요.", true);
+        else if (isMac) setAppChoice({ entry: single, apps: await client.request<AppChoice[]>("openWithApps", locations[0]) });
+        else await openWithApp(single);
+      } else if (action === "sendZip") {
+        setToast({ message: "압축하고 있습니다…" });
+        notify(`‘${await zipToClipboard(locations)}’을(를) 복사했습니다. 메일·메신저 창에 붙여넣어 보내세요.`);
+      } else {
+        const formats = await Promise.all(locations.map((location) => client.request<{ quoted: string; url: string; network?: string }>("quickPathFormats", location)));
+        const lines = formats.map((format) => (action === "copyQuotedPath" ? format.quoted : action === "copyFileUrl" ? format.url : format.network));
+        if (lines.some((line) => !line)) throw new Error("네트워크 드라이브에 있는 항목이 아니어서 서버 주소가 없습니다.");
+        await writeClipboard(lines.join("\n"));
+        notify(`${action === "copyQuotedPath" ? "따옴표로 감싼 경로" : action === "copyFileUrl" ? "file:// 주소" : "네트워크 경로"} ${lines.length}개를 텍스트로 복사했습니다.`);
+      }
+    } catch (cause) {
+      notify(String(cause), true);
+    }
+  }
+  // 고른 항목의 Windows 탐색기 메뉴를 연다. 이름 바꾸기·압축처럼 파일이 달라지는 명령이 있어 목록을 다시 읽는다.
+  async function openWindowsMenu(locations: Location[], point: { x: number; y: number }) {
+    try {
+      if (!(await windowsFileMenu(locations, point))) return;
+      const refresh = () => setRevision((value) => value + 1);
+      refresh();
+      // 압축 프로그램처럼 메뉴가 닫힌 뒤에 끝나는 일도 보이게 한 번 더 읽는다.
+      setTimeout(refresh, 2000);
+    } catch (cause) {
+      notify(String(cause), true);
+    }
+  }
+  // 고른 앱(Windows는 운영체제의 연결 프로그램 창)으로 파일을 열고 사용 기록에 남긴다.
+  async function openWithApp(entry: FileEntry, app?: string) {
+    const location = { rootId: entry.rootId, path: entry.path };
+    try {
+      await openWith(location, app);
+      await quickAccess("opened", { location });
+    } catch (cause) {
+      notify(String(cause), true);
+    }
   }
 
   // 분석 결과를 현재 인덱스 항목과 연결해 활성 탐색창에서 표시한다.
@@ -1520,6 +1617,7 @@ export default function App() {
     ...(isDesktop ? [
       { id: "undo", title: "파일 작업 실행 취소", detail: history.undo ?? "되돌릴 작업 없음", keywords: "undo 되돌리기 취소", run: () => void revertLast(true) },
       { id: "redo", title: "파일 작업 다시 실행", detail: history.redo ?? "다시 실행할 작업 없음", keywords: "redo 다시", run: () => void revertLast(false) },
+      { id: "basket", title: "모음 열기", detail: basket.length ? `담은 항목 ${basket.length}개를 한 번에 보내거나 모으기` : "여러 폴더의 파일을 담아 한 번에 처리", keywords: "basket 담은 파일 묶음", run: () => setModal("basket") },
     ] : []),
     ...panes.map((pane, index) => ({
       id: `pane-${index + 1}`,
@@ -1547,9 +1645,15 @@ export default function App() {
         ["mkfile", "새 텍스트 파일", "new text file"],
         ["copyOtherPane", "다른 탐색창으로 복사", "copy pane"],
         ["terminal", "현재 폴더에서 터미널 열기", "terminal cmd"],
+        ["collect", "모음에 담기", "basket collect"],
+        ["sendZip", "압축해서 복사 (메일 첨부용)", "zip mail 메신저"],
+        ["versions", "버전 모아 보기", "version latest 최신 최종"],
+        ["nextVersion", "새 버전으로 복제", "version up 버전 올리기"],
+        ["mkdirs", "여러 폴더 만들기", "folders excel 엑셀 목록 폴더 구조"],
+        ["openWith", "다른 앱으로 열기", "open with 연결 프로그램"],
       ] as const
     )
-      .filter(([action]) => supportsOCR || action !== "ocr")
+      .filter(([action]) => (supportsOCR || action !== "ocr") && (isDesktop || !(action === "nextVersion" || action === "mkdirs" || fileTools.includes(action))))
       .map(([action, title, keywords]) => ({
         id: action,
         title,
@@ -1580,6 +1684,11 @@ export default function App() {
     { id: "batchRename", label: "일괄 이름 변경", icon: TextCursorInput, detail: "선택 항목", run: () => runTool("batchRename") },
     { id: "terminal", label: "터미널 열기", icon: SquareTerminal, detail: "현재 폴더", run: () => runTool("terminal") },
     { id: "trashList", label: "앱 휴지통·복원", icon: Trash2, run: () => runTool("trashList") },
+    ...(isDesktop ? [
+      { id: "basket", label: "모음", icon: Package, detail: `담은 항목 ${basket.length}개`, run: () => setModal("basket") },
+      { id: "versions", label: "버전 모아 보기", icon: Layers, detail: "선택한 문서", run: () => runTool("versions") },
+      { id: "mkdirs", label: "여러 폴더 만들기", icon: FolderTree, detail: "엑셀·메모의 목록으로", run: () => runTool("mkdirs") },
+    ] : []),
     ...(isDesktop ? [{ id: "quickSearch", label: "빠른 검색 창", icon: ScanSearch, run: () => void desktopControl("quick").catch((cause) => notify(String(cause), true)) }] : []),
     { id: "palette", label: "명령 찾기", icon: Command, detail: "Ctrl/⌘ Shift P", run: () => setModal("commands") },
   ];
@@ -1846,6 +1955,13 @@ export default function App() {
             <FolderClock size={17} />
             최근 문서
           </button>
+          {isDesktop && (
+            <button className="sidebar-nav" title="여러 폴더에서 담아 둔 항목을 한 번에 보내거나 한 폴더로 모읍니다" onClick={() => setModal("basket")}>
+              <Package size={17} />
+              모음
+              {basket.length > 0 && <span className="nav-count">{basket.length}</span>}
+            </button>
+          )}
           <button className="sidebar-nav" onClick={() => setModal("folders")}>
             <Database size={17} />
             인덱스 관리
@@ -2450,13 +2566,19 @@ export default function App() {
                 onOpen={(entry) => void openResult(entry)}
                 onQuickPreview={setPreview}
                 compact={density === "compact"}
-                onContextMenu={(entry,x,y)=>{if(!searchSelection.some(item=>item.id===entry.id))setSearchSelection([entry]);setSearchContext({entry,x,y});}}
+                onContextMenu={(entry,x,y,shift)=>{
+                  const chosen = searchSelection.some((item) => item.id === entry.id) ? searchSelection : [entry];
+                  if (chosen !== searchSelection) setSearchSelection(chosen);
+                  if (shift && windowsShell && !demo) void openWindowsMenu(chosen, { x, y });
+                  else setSearchContext({ entry, x, y });
+                }}
               />
               <FileActions client={client} entries={searchSelection} location={{rootId:searchSelection[0]?.rootId??"",path:searchSelection[0]?.parent??""}}
                 disabled={!ready||demo} active scope="search" selectionOnly clipboard={clipboard} onClipboard={setClipboard}
                 onChanged={()=>setRevision(value=>value+1)} onMessage={notify} onPreview={setPreview} onSelectAll={()=>setSearchSelection(result.entries)}
                 toolRequest={searchTool} onMore={(x,y)=>{if(searchSelection[0])setSearchContext({entry:searchSelection[0],x,y});}}
-                onRename={!demo?entry=>{setSelected(entry);setSearchSelection([entry]);setSearchRenaming({id:entry.id,token:performance.now()});}:undefined} />
+                onRename={!demo?entry=>{setSelected(entry);setSearchSelection([entry]);setSearchRenaming({id:entry.id,token:performance.now()});}:undefined}
+                onFileTool={(action,entries)=>void runFileTool(action,entries)} />
               {searchSelection.length>0 && (
                 <div className="search-selection">
                   <span title={searchSelection[0]?.name}>{searchSelection.length>1?`${searchSelection.length.toLocaleString()}개 선택`:searchSelection[0]?.name}</span>
@@ -2470,6 +2592,12 @@ export default function App() {
                   {(selected??searchSelection[0])?.kind === "file" && (
                     <button onClick={() => setPreview(selected??searchSelection[0])}>
                       미리보기
+                    </button>
+                  )}
+                  {isDesktop && (
+                    <button title={`여러 폴더의 항목을 담아 한 번에 처리합니다 · ${isMac ? "⌘B" : "Ctrl+B"}`} onClick={() => void runFileTool("collect", searchSelection)}>
+                      모음에 담기
+                      <PackagePlus size={12} />
                     </button>
                   )}
                 </div>
@@ -2572,6 +2700,8 @@ export default function App() {
                         onPreview={setPreview}
                         onOpenFile={(entry) => void openResult(entry)}
                         onFavorite={toggleFavorite}
+                        onFileTool={(action, entries) => void runFileTool(action, entries)}
+                        onWindowsMenu={windowsShell ? (locations, point) => void openWindowsMenu(locations, point) : undefined}
                         onError={(message) => notify(message, true)}
                         onRefresh={(rootId) => {
                           const root = roots.find((r) => r.id === rootId);
@@ -2632,6 +2762,8 @@ export default function App() {
           hidden={preferences.showHidden}
           onClose={closeSearchContext}
           onAction={runSearchTool}
+          onWindowsMenu={windowsShell && !demo ? () => void openWindowsMenu(searchSelection, searchContext) : undefined}
+          searching
         />
       )}
       {searchTransfer&&<Modal title={searchTransfer.action==="copy"?"검색 결과를 다른 탐색창으로 복사":"검색 결과를 다른 탐색창으로 이동"} onClose={()=>{if(!searchTransferBusy)setSearchTransfer(undefined);}}>
@@ -2665,10 +2797,10 @@ export default function App() {
                   ((tool.action === "compare" ||
                     tool.action === "copyOtherPane") &&
                     panes.length < 2) ||
-                  (!isDesktop &&
-                    ["stats", "duplicates", "compare"].includes(tool.action))
+                  (!isDesktop && desktopTools.includes(tool.action))
                 }
                 onClick={() => {
+                  if (tool.action === "basket") return setModal("basket");
                   setModal(null);
                   runTool(tool.action);
                 }}
@@ -3148,7 +3280,7 @@ export default function App() {
               <label className="field-label">
                 이름
                 <input
-                  autoFocus
+                  data-autofocus
                   aria-label="저장할 이름"
                   maxLength={80}
                   value={presetName}
@@ -3175,6 +3307,41 @@ export default function App() {
           </form>
         </Modal>
       )}
+      {modal === "basket" && (
+        <Basket
+          client={client}
+          items={basket}
+          roots={allRoots}
+          target={(() => {
+            const root = allRoots.find((item) => item.id === activeLocation.rootId);
+            return root && !root.demo ? { location: activeLocation, label: locationLabel(root, activeLocation.path) } : undefined;
+          })()}
+          onItems={setBasket}
+          onChanged={() => setRevision((value) => value + 1)}
+          onMessage={notify}
+          onReveal={reveal}
+          onPreview={setPreview}
+          onClose={() => setModal(null)}
+        />
+      )}
+      {versionsOf && (
+        <Versions
+          client={client}
+          entry={versionsOf}
+          roots={allRoots}
+          onOpen={(entry) => void openResult(entry)}
+          onPreview={setPreview}
+          onReveal={reveal}
+          onClose={() => setVersionsOf(undefined)}
+        />
+      )}
+      {appChoice && (
+        <OpenWith
+          {...appChoice}
+          onChoose={(app) => { setAppChoice(undefined); void openWithApp(appChoice.entry, app.path); }}
+          onClose={() => setAppChoice(undefined)}
+        />
+      )}
       {modal === "help" && <HelpCenter section={helpSection} onClose={() => { setModal(null); setHelpSection(undefined); }} />}
       {preview && allRoots.find((r) => r.id === preview.rootId) && (
         <Preview
@@ -3197,6 +3364,9 @@ export default function App() {
               {toast.undo ? <Undo2 size={13} /> : <Redo2 size={13} />}
               {toast.undo ? "실행 취소" : "다시 실행"}
             </button>
+          )}
+          {toast.action && (
+            <button className="toast-action" onClick={() => { setToast(undefined); toast.action!.run(); }}>{toast.action.label}</button>
           )}
           <button
             className="icon-button"

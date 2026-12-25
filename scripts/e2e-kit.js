@@ -76,7 +76,9 @@ window.edKit = (suite) => {
     for (const label of labels) {
       const item = await until(() => [...document.querySelectorAll('[role="menuitem"]')].find((item) => item.textContent.includes(label)), `메뉴 ${label}`);
       if (item.disabled) throw new Error(`메뉴 비활성: ${label}`);
-      item.click();
+      // 하위 메뉴는 포인터를 올려 연다. Windows에서 ‘새로 만들기’를 누르면 운영체제 메뉴가 뜬다.
+      if (item.getAttribute("aria-haspopup")) item.dispatchEvent(new PointerEvent("pointerover", { bubbles: true, pointerType: "mouse" }));
+      else item.click();
       await pause(80);
     }
   }

@@ -14,6 +14,7 @@ import {
   copyFiles,
   pasteFiles,
   startCodec,
+  writeClipboard,
   isDesktop,
   isMac,
   quickAccess,
@@ -24,13 +25,16 @@ import type {
   FileEntry,
   FileOperation,
   FileProperties,
+  FileTool,
   Location,
+  OperationResult,
   RenameRule,
   TrashItem,
   ToolRequest,
 } from "../types";
-import { renamePreview, uniqueName } from "../rename";
+import { namesFromList, renamePreview, uniqueName } from "../rename";
 import { formatSize } from "./FileIcon";
+import { FolderListForm } from "./FolderListForm";
 import { Modal } from "./Modal";
 import { ImageTools } from "./ImageTools";
 
@@ -46,8 +50,11 @@ const initialRule: RenameRule = {
   start: 1,
   padding: 3,
 };
+// 고른 항목을 모으거나 보내는 작업. 실제 처리는 App이 한곳에서 한다.
+export const fileTools: ToolRequest["action"][] = ["collect", "versions", "openWith", "sendZip", "copyQuotedPath", "copyFileUrl", "copyNetworkPath"] satisfies FileTool[];
 type ActionDialog =
   | "mkdir"
+  | "mkdirs"
   | "mkfile"
   | "rename"
   | "batchRename"
@@ -79,6 +86,7 @@ export function FileActions({
   extra,
   onCreated,
   onRename,
+  onFileTool,
 }: {
   client: IndexClient;
   entries: FileEntry[];
@@ -99,6 +107,7 @@ export function FileActions({
   onCreated?: (name: string, rename?: boolean) => void;
   // 주면 이름 바꾸기와 새 폴더·파일·압축을 대화상자 없이 목록 안에서 처리한다.
   onRename?: (entry: FileEntry) => void;
+  onFileTool?: (action: FileTool, entries: FileEntry[]) => void;
 }) {
   const [imageTool, setImageTool] = useState<"resizeImages" | "ocr">();
   const handledTool = useRef<number | undefined>(undefined);
@@ -108,6 +117,10 @@ export function FileActions({
   const [dialog, setDialog] = useState<ActionDialog>();
   const [name, setName] = useState("");
   const [rule, setRule] = useState<RenameRule>(initialRule);
+  // 일괄 이름 변경을 규칙 대신 붙여넣은 이름 목록으로 할 때의 내용
+  const [listMode, setListMode] = useState(false);
+  const [nameList, setNameList] = useState("");
+  const [namesCopied, setNamesCopied] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [properties, setProperties] = useState<FileProperties>();
@@ -122,7 +135,7 @@ export function FileActions({
   let previewError = "";
   if (dialog === "batchRename") {
     try {
-      preview = renamePreview(entries, rule);
+      preview = listMode ? namesFromList(entries, nameList, rule.preserveExtension) : renamePreview(entries, rule);
     } catch (cause) {
       previewError = cause instanceof Error ? cause.message : String(cause);
     }
@@ -145,17 +158,17 @@ export function FileActions({
     }
   }
 
-  // 파일 작업 완료 후 목록과 선택 상태를 갱신한다.
+  // 파일 작업 완료 후 목록과 선택 상태를 갱신하고 결과를 돌려준다. 실패하면 undefined다.
   async function perform(
     request: FileOperation,
-    message: string,
+    message: string | ((result: OperationResult) => string),
     close = true,
-  ): Promise<boolean> {
-    if (busy || disabled) return false;
+  ): Promise<OperationResult | undefined> {
+    if (busy || disabled) return;
     setBusy(true);
     setError("");
     try {
-      await client.request("operation", request);
+      const result = (await client.request<OperationResult>("operation", request)) ?? {};
       if (
         isDesktop &&
         request.action === "open" &&
@@ -171,14 +184,13 @@ export function FileActions({
       }
       if (!["open", "reveal"].includes(request.action)) onChanged();
       if (close) setDialog(undefined);
-      onMessage(message);
-      return true;
+      onMessage(typeof message === "string" ? message : message(result));
+      return result;
     } catch (cause) {
       const message =
         cause instanceof Error ? cause.message : "파일 작업에 실패했습니다.";
       setError(message);
       onMessage(message, true);
-      return false;
     } finally {
       setBusy(false);
     }
@@ -196,7 +208,10 @@ export function FileActions({
         const result = await pasteFiles(destination, clipboard);
         if (result.cut) onClipboard(undefined);
         onChanged();
-        onMessage("붙여넣기를 완료했습니다.");
+        // 글이나 캡처한 그림은 새 파일로 만들고, 목록에서 이름을 바로 고치게 한다.
+        const created = result.created ? result.names?.[0] : undefined;
+        if (created) onCreated?.(created, true);
+        onMessage(created ? `클립보드 내용을 ‘${created}’ 파일로 붙여넣었습니다.${onCreated ? " 이름을 바로 입력할 수 있습니다." : ""}` : "붙여넣기를 완료했습니다.");
       } catch (cause) {
         setError(String(cause));
         onMessage(String(cause), true);
@@ -257,6 +272,9 @@ export function FileActions({
     }
     setError("");
     setProperties(undefined);
+    setListMode(false);
+    setNamesCopied(false);
+    setNameList(entries.map((entry) => entry.name).join("\n"));
     setDialog(next);
     setName(
       next === "mkfile"
@@ -276,6 +294,20 @@ export function FileActions({
                   : entries[0]?.name || "",
     );
     if (next === "properties" || next === "trashList") void loadDetails(next);
+  }
+
+  // 이름의 버전 숫자나 날짜를 하나 올린 사본을 만들고 목록에서 선택한다.
+  async function nextVersion(): Promise<void> {
+    const result = await perform({ action: "nextVersion", entries: selected }, ({ names = [] }) =>
+      names.length === 1 ? `새 버전 ‘${names[0]}’을(를) 만들었습니다.` : `새 버전 ${names.length}개를 만들었습니다.`);
+    if (result?.names?.length === 1) onCreated?.(result.names[0]);
+  }
+
+  // 목록에 적은 폴더를 한 번에 만들고 첫 폴더를 선택한다.
+  async function createFolders(names: string[]): Promise<void> {
+    const result = await perform({ action: "mkdirs", destination: location, names }, ({ count = 0, existing = 0 }) =>
+      `폴더 ${count.toLocaleString()}개를 만들었습니다.${existing ? ` 이미 있던 ${existing.toLocaleString()}개는 그대로 두었습니다.` : ""}`);
+    if (result?.names?.length) onCreated?.(result.names[0]);
   }
 
   // Windows 탐색기처럼 겹치지 않는 기본 이름으로 바로 만들고, 만든 항목의 이름을 목록에서 고치게 한다.
@@ -335,8 +367,10 @@ export function FileActions({
         "open",
         "reveal",
         "duplicate",
+        "nextVersion",
         "hash",
         "mkdir",
+        "mkdirs",
         "mkfile",
         "rename",
         "batchRename",
@@ -347,11 +381,12 @@ export function FileActions({
         "trashList",
         "uuencode",
         "uudecode",
+        ...fileTools,
       ].includes(action)
     )
       return;
     if (
-      !["trashList", "mkdir", "mkfile", "paste"].includes(action) &&
+      !["trashList", "mkdir", "mkdirs", "mkfile", "paste"].includes(action) &&
       !entries.length
     ) {
       onMessage("활성 탐색창에서 파일을 먼저 선택해 주세요.", true);
@@ -359,6 +394,8 @@ export function FileActions({
     }
     if (action === "copy" || action === "cut") copy(action === "cut");
     else if (action === "paste") void paste();
+    else if (action === "nextVersion") void nextVersion();
+    else if (fileTools.includes(action)) onFileTool?.(action as FileTool, entries);
     else if (action === "resizeImages" || action === "ocr")
       setImageTool(action);
     else if (action === "preview") {
@@ -384,6 +421,7 @@ export function FileActions({
     } else if (
       [
         "mkdir",
+        "mkdirs",
         "mkfile",
         "rename",
         "batchRename",
@@ -451,6 +489,12 @@ export function FileActions({
           { action: "duplicate", entries: selected },
           "사본을 만들었습니다.",
         );
+      } else if (isDesktop && modifier && event.shiftKey && key === "d" && entries.length) {
+        event.preventDefault();
+        void nextVersion();
+      } else if (isDesktop && modifier && !event.shiftKey && key === "b" && entries.length) {
+        event.preventDefault();
+        onFileTool?.("collect", entries);
       } else if (modifier && !event.shiftKey && key === "i" && entries.length) {
         event.preventDefault();
         show("properties");
@@ -488,11 +532,11 @@ export function FileActions({
     }
     window.addEventListener("keydown", shortcuts);
     return () => window.removeEventListener("keydown", shortcuts);
-  }, [active, disabled, busy, entries, clipboard, location,scope,selectionOnly,onRename]);
+  }, [active, disabled, busy, entries, clipboard, location,scope,selectionOnly,onRename,onFileTool]);
 
   // 현재 입력을 실제 서버 파일 작업으로 적용한다.
   async function submit(): Promise<void> {
-    if (!dialog || dialog === "properties" || dialog === "trashList") return;
+    if (!dialog || dialog === "properties" || dialog === "trashList" || dialog === "mkdirs") return;
     if (dialog === "uuencode" || dialog === "uudecode") {
       // 인코딩·디코딩은 백그라운드 작업으로 넘기고 창을 바로 닫는다. 진행률은 아래 상태 막대에 보인다.
       if (!isDesktop) { setError("UU 인코딩·디코딩은 데스크톱 앱에서 쓸 수 있습니다."); return; }
@@ -511,18 +555,20 @@ export function FileActions({
     }
     const creates = ["mkdir", "mkfile", "zip", "unzip"].includes(dialog);
     const done = await perform(
-      { action: dialog, entries: selected, destination: location, name, rule },
+      { action: dialog, entries: selected, destination: location, name, rule, names: dialog === "batchRename" && listMode ? preview : undefined },
       dialog === "trash"
         ? `${systemTrash ? "운영체제" : "앱"} 휴지통으로 이동했습니다. 휴지통에서 복원할 수 있습니다.`
-        : "파일 작업을 완료했습니다.",
+        : dialog === "batchRename" ? `${changed}개 항목의 이름을 바꿨습니다.` : "파일 작업을 완료했습니다.",
     );
     // 탐색기처럼 새로 만든 폴더·파일·압축 결과를 목록에서 선택하도록 이름을 알린다.
     if (done && creates) onCreated?.(name.trim());
   }
 
   const blocked = disabled || busy;
+  const changed = preview.filter((name, index) => name !== entries[index]?.name).length;
   const titles: Record<ActionDialog, string> = {
     mkdir: "새 폴더",
+    mkdirs: "여러 폴더 만들기",
     mkfile: "새 텍스트 파일",
     rename: "이름 변경",
     batchRename: "일괄 이름 변경",
@@ -630,12 +676,14 @@ export function FileActions({
           subtitle={
             dialog === "trashList"
               ? "이 앱에서 삭제한 항목을 원래 위치로 복원합니다."
-              : `${entries.length}개 선택 · ${location.path || "연결 폴더"}`
+              : dialog === "mkdirs"
+                ? "엑셀이나 메모에 적은 폴더 구조를 지금 폴더에 한 번에 만듭니다."
+                : `${entries.length}개 선택 · ${location.path || "연결 폴더"}`
           }
           onClose={() => {
             if (!busy) setDialog(undefined);
           }}
-          wide={dialog === "batchRename"}
+          wide={dialog === "batchRename" || dialog === "mkdirs"}
         >
           <div className="modal-content operation-dialog">
             {error && (
@@ -643,8 +691,39 @@ export function FileActions({
                 {error}
               </p>
             )}
-            {dialog === "batchRename" ? (
+            {dialog === "mkdirs" ? (
+              <FolderListForm client={client} location={location} busy={busy} onCreate={(folders) => void createFolders(folders)} />
+            ) : dialog === "batchRename" ? (
               <>
+                {isDesktop && (
+                  <div className="rename-modes" role="group" aria-label="새 이름을 정하는 방법">
+                    <button aria-pressed={!listMode} onClick={() => setListMode(false)}>규칙으로</button>
+                    <button aria-pressed={listMode} onClick={() => setListMode(true)}>목록으로</button>
+                  </div>
+                )}
+                {listMode ? <>
+                  <div className="rename-list">
+                    <textarea
+                      autoFocus
+                      aria-label="새 이름 목록"
+                      rows={7}
+                      spellCheck={false}
+                      value={nameList}
+                      onFocus={(event) => event.target.select()}
+                      onChange={(event) => setNameList(event.target.value)}
+                    />
+                    <p>엑셀에서 정리한 이름을 붙여넣으세요. 한 줄이 파일 하나이고 아래 표의 순서대로 바꿉니다. ‘현재 이름’과 ‘새 이름’ 두 칸을 함께 붙여넣으면 이름이 맞는 항목만 바꿉니다.</p>
+                  </div>
+                  <div className="rename-options">
+                    <label>
+                      <input type="checkbox" checked={rule.preserveExtension} onChange={(event) => setRule({ ...rule, preserveExtension: event.target.checked })} />
+                      확장자 유지
+                    </label>
+                    <button className="text-button" onClick={() => void writeClipboard(entries.map((entry) => entry.name).join("\n")).then(() => setNamesCopied(true), (cause) => setError(String(cause)))}>
+                      {namesCopied ? "복사했습니다. 엑셀에 붙여넣어 고치세요" : "현재 이름 복사"}
+                    </button>
+                  </div>
+                </> : <>
                 <div className="rename-inputs">
                   <label>
                     찾기
@@ -771,6 +850,7 @@ export function FileActions({
                     </>
                   )}
                 </div>
+                </>}
                 {previewError && (
                   <p role="alert" className="error-text">
                     {previewError}
@@ -786,7 +866,7 @@ export function FileActions({
                     </thead>
                     <tbody>
                       {entries.map((entry, index) => (
-                        <tr key={entry.id}>
+                        <tr key={entry.id} className={preview[index] === entry.name ? "unchanged" : undefined}>
                           <td>{entry.name}</td>
                           <td>{preview[index] || "—"}</td>
                         </tr>
@@ -912,7 +992,7 @@ export function FileActions({
                 <label className="operation-name">
                   {dialog === "unzip" ? "새 압축 해제 폴더" : dialog === "uuencode" || dialog === "uudecode" ? "만들 파일 이름" : "이름"}
                   <input
-                    autoFocus
+                    data-autofocus
                     aria-label="작업 이름"
                     value={name}
                     onChange={(event) => setName(event.target.value)}
@@ -937,20 +1017,20 @@ export function FileActions({
                 작업 중입니다. 완료 후 목록을 갱신합니다.
               </p>
             )}
-            {!["properties", "trashList"].includes(dialog) && (
+            {!["properties", "trashList", "mkdirs"].includes(dialog) && (
               <button
                 className={`button ${dialog === "trash" ? "danger" : "primary"} full-width`}
                 disabled={
                   blocked ||
                   !!previewError ||
-                  (dialog === "batchRename" && !preview.length)
+                  (dialog === "batchRename" && !changed)
                 }
                 onClick={() => void submit()}
               >
                 {busy
                   ? "처리 중"
                   : dialog === "batchRename"
-                    ? "미리보기대로 적용"
+                    ? `미리보기대로 적용${changed ? ` (${changed}개)` : ""}`
                     : dialog === "uuencode" || dialog === "uudecode"
                       ? `백그라운드에서 ${titles[dialog].slice(3)} 시작`
                       : titles[dialog]}

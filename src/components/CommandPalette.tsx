@@ -48,7 +48,7 @@ export function CommandPalette({
         <div className="command-search">
           <Search size={18} />
           <input
-            autoFocus
+            data-autofocus
             aria-label="빠른 명령 검색"
             role="combobox"
             aria-expanded="true"

@@ -434,6 +434,32 @@ fn excluded_app(p: &Preferences) -> bool {
             .any(|s| !s.trim().is_empty() && s.trim().eq_ignore_ascii_case(name))
     }
 }
+// 이미지를 PNG로 바꾼다. 픽셀 수가 limit를 넘으면 None이다.
+fn png(image: &tauri::image::Image<'_>, limit: u64) -> Result<Option<Vec<u8>>, String> {
+    if u64::from(image.width()) * u64::from(image.height()) > limit {
+        return Ok(None);
+    }
+    let pixels = image::RgbaImage::from_raw(image.width(), image.height(), image.rgba().to_vec()).ok_or("이미지를 읽지 못했습니다.")?;
+    let mut png = std::io::Cursor::new(vec![]);
+    image::DynamicImage::ImageRgba8(pixels).write_to(&mut png, image::ImageFormat::Png).map_err(|e| e.to_string())?;
+    Ok(Some(png.into_inner()))
+}
+
+// 클립보드의 글이나 그림을 파일로 만들 때의 이름과 내용. 엑셀처럼 둘 다 있으면 글을 쓴다.
+pub fn file_content(app: &tauri::AppHandle) -> Result<Option<(String, Vec<u8>)>, String> {
+    let time = chrono::Local::now().format("%Y-%m-%d %H%M%S");
+    if let Some(text) = app.clipboard().read_text().ok().filter(|text| !text.trim().is_empty()) {
+        return Ok(Some((format!("메모 {time}.txt"), text.into_bytes())));
+    }
+    match app.clipboard().read_image() {
+        Ok(image) => {
+            let content = png(&image, 100_000_000)?.ok_or("그림이 너무 큽니다. 1억 픽셀까지 붙여넣을 수 있습니다.")?;
+            Ok(Some((format!("캡처 {time}.png"), content)))
+        }
+        Err(_) => Ok(None),
+    }
+}
+
 pub fn capture(app: &tauri::AppHandle) -> Result<(), String> {
     let p = app.state::<PreferenceStore>().value.lock().unwrap().clone();
     if !p.clipboard_enabled {
@@ -477,21 +503,8 @@ pub fn capture(app: &tauri::AppHandle) -> Result<(), String> {
     }
     if p.clipboard_images {
         if let Ok(image) = app.clipboard().read_image() {
-            if (image.width() as u64) * (image.height() as u64) > 16_777_216 {
-                return Err("이미지가 최대 1,677만 픽셀을 초과해 기록하지 않았습니다.".into());
-            }
-            let rgba =
-                image::RgbaImage::from_raw(image.width(), image.height(), image.rgba().to_vec())
-                    .ok_or("이미지를 읽지 못했습니다.")?;
-            let mut png = std::io::Cursor::new(vec![]);
-            image::DynamicImage::ImageRgba8(rgba)
-                .write_to(&mut png, image::ImageFormat::Png)
-                .map_err(|e| e.to_string())?;
-            return insert(Content {
-                kind: "image".into(),
-                png: png.into_inner(),
-                ..Default::default()
-            });
+            let png = png(&image, 16_777_216)?.ok_or("이미지가 최대 1,677만 픽셀을 초과해 기록하지 않았습니다.")?;
+            return insert(Content { kind: "image".into(), png, ..Default::default() });
         }
     }
     if p.clipboard_text {

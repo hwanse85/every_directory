@@ -33,8 +33,13 @@ pub mod tags;
 pub mod transfer;
 pub mod trash;
 pub mod undo;
+pub mod versions;
+#[cfg(windows)]
+mod windows_file_menu;
 #[cfg(windows)]
 mod windows_file_ops;
+#[cfg(windows)]
+mod windows_menu;
 #[cfg(windows)]
 pub mod windows_new_menu;
 
@@ -143,6 +148,15 @@ pub fn dispatch(engine: &Arc<Engine>, kind: &str, payload: Value) -> Result<Valu
         "quickEntry" => {
             let location: Location = serde_json::from_value(payload).map_err(|e| e.to_string())?;
             serde_json::to_value(quick_access::entry(engine, &location)?).map_err(|e| e.to_string())
+        }
+        // 모아 둔 항목들의 현재 정보. 없어진 항목은 null이다.
+        "entries" => {
+            let locations: Vec<Location> = serde_json::from_value(payload).map_err(|e| e.to_string())?;
+            Ok(json!(locations.iter().take(200).map(|location| quick_access::entry(engine, location).ok()).collect::<Vec<_>>()))
+        }
+        "versions" => {
+            let location: Location = serde_json::from_value(payload).map_err(|e| e.to_string())?;
+            versions::list(engine, &location)
         }
         "quickPathFormats" => {
             let location: Location = serde_json::from_value(payload).map_err(|e| e.to_string())?;
@@ -313,6 +327,35 @@ async fn shell_new_menu(window:tauri::WebviewWindow,engine:State<'_,Arc<Engine>>
     #[cfg(not(windows))]{let _=(window,engine,location,point);Err("Windows에서 제공하는 새로 만들기 메뉴입니다.".into())}
 }
 
+// 고른 항목의 Windows 탐색기 메뉴를 열고, 명령을 실행했으면 true를 돌려준다.
+#[tauri::command]
+async fn shell_file_menu(window: tauri::WebviewWindow, engine: State<'_, Arc<Engine>>, locations: Vec<Location>, point: Option<Value>) -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        if window.label() != "main" {
+            return Err("Windows 메뉴는 메인 창에서 열어 주세요.".into());
+        }
+        if locations.len() > 200 {
+            return Err("한 번에 200개까지 고를 수 있습니다.".into());
+        }
+        let point = point.map(serde_json::from_value).transpose().map_err(|_| "메뉴 위치가 올바르지 않습니다.")?;
+        let owner = window.hwnd().map_err(|error| error.to_string())?.0 as isize;
+        let engine = engine.inner().clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            engine.wait_roots()?;
+            let paths = locations.iter().map(|location| engine.resolve(location)).collect::<Result<_, _>>()?;
+            windows_file_menu::show(paths, owner, point)
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, engine, locations, point);
+        Err("Windows에서 제공하는 메뉴입니다.".into())
+    }
+}
+
 #[tauri::command]
 async fn ed_request(
     window: tauri::WebviewWindow,
@@ -333,6 +376,7 @@ async fn ed_request(
                 | "quickPathFormats"
                 | "openWithApps"
                 | "documentPreview"
+                | "versions"
                 | "apps"
                 | "launchApp"
                 | "list"
@@ -367,9 +411,10 @@ async fn ed_request(
     #[cfg(all(windows,feature="smoke-test"))]
     if window.label()=="main"&&kind=="smokeShellNew"{
         match payload["action"].as_str(){
-            Some("next")=>{windows_new_menu::test_choice(payload["verb"].as_str().ok_or("검증 명령이 필요합니다.")?)?;return Ok(Value::Null);}
-            Some("status")=>return Ok(json!({"tracked":windows_new_menu::test_tracked()})),
+            Some("next")=>{windows_menu::test_choice(payload["verb"].as_str().ok_or("검증 명령이 필요합니다.")?)?;return Ok(Value::Null);}
+            Some("status")=>return Ok(json!({"tracked":windows_menu::test_tracked()})),
             Some("items")=>{let location:Location=serde_json::from_value(payload["location"].clone()).map_err(|error|error.to_string())?;let engine=engine.inner().clone();return tauri::async_runtime::spawn_blocking(move||windows_new_menu::test_items(&engine,&location).map(|items|json!(items))).await.map_err(|error|error.to_string())?;}
+            Some("close")=>return Ok(json!(windows_file_menu::test_close_window(payload["name"].as_str().unwrap_or("\u{0}")))),
             _=>return Err("지원하지 않는 검증 요청입니다.".into()),
         }
     }
@@ -547,7 +592,11 @@ async fn paste_files(
         engine.wait_roots()?;
         let sequence = file_clipboard::sequence();
         let paths = file_clipboard::read_files(owner)?;
-        if paths.is_empty() { return Err("복사된 파일이 없습니다. Finder 또는 탐색기에서 파일을 먼저 복사해 주세요.".into()); }
+        // 파일이 아니라 글이나 그림을 복사했으면 새 파일로 만든다.
+        if paths.is_empty() {
+            let (name, content) = clipboard_history::file_content(window.app_handle())?.ok_or("붙여넣을 것이 없습니다. 파일이나 글, 캡처한 그림을 먼저 복사해 주세요.")?;
+            return operations::paste_content(&engine, &name, &content, &destination);
+        }
         if let Some(clipboard) = clipboard {
             let selected = clipboard.entries.iter().map(|location| engine.resolve(location)).collect::<Result<Vec<_>, _>>();
             let native = paths.iter().map(|path| path.canonicalize().map_err(|error| error.to_string())).collect::<Result<Vec<_>, _>>()?;
@@ -832,6 +881,7 @@ pub fn run() {
                     Ok("undo") => Some(include_str!("../../scripts/undo-e2e.js")),
                     Ok("documents") => Some(include_str!("../../scripts/documents-e2e.js")),
                     Ok("find") => Some(include_str!("../../scripts/find-e2e.js")),
+                    Ok("work") => Some(include_str!("../../scripts/work-e2e.js")),
                     _ => None,
                 };
                 if let Some(script) = script {
@@ -915,7 +965,7 @@ pub fn run() {
                 let _ = webview.eval(include_str!("../../scripts/windows-ui-smoke.js"));
             }
         })
-        .invoke_handler(tauri::generate_handler![ed_request, connect_location, shell_new_menu, quick_search, copy_files, open_with, zip_to_clipboard, user_action, drag_files, paste_files, import_files, desktop::desktop_control, desktop::quick_control, preferences_control, clipboard_history::clipboard_control, codec::codec_job, codec::codec_cancel])
+        .invoke_handler(tauri::generate_handler![ed_request, connect_location, shell_new_menu, shell_file_menu, quick_search, copy_files, open_with, zip_to_clipboard, user_action, drag_files, paste_files, import_files, desktop::desktop_control, desktop::quick_control, preferences_control, clipboard_history::clipboard_control, codec::codec_job, codec::codec_cancel])
         .register_asynchronous_uri_scheme_protocol("edfile", |context, request, responder| {
             let engine = context.app_handle().state::<Arc<Engine>>().inner().clone();
             std::thread::spawn(move || responder.respond(file_response(&engine, request)));

@@ -160,6 +160,9 @@ pub struct Operation {
     pub rule: Option<RenameRule>,
     pub trash_id: Option<String>,
     pub image: Option<ImageOptions>,
+    // 목록으로 이름을 바꾸거나(고른 순서대로) 폴더를 여러 개 만들 때(‘상위/하위’)의 이름들
+    #[serde(default)]
+    pub names: Vec<String>,
     // 복사·이동할 이름이 겹칠 때의 처리 방법. 없으면 복사는 번호를 붙이고 이동은 멈춘다.
     #[serde(default)]
     pub conflict: crate::transfer::Conflict,

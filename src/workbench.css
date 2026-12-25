@@ -20,24 +20,6 @@
   color: var(--fg);
   font-size: 13px;
 }
-:root[data-theme="dark"] {
-  color-scheme: dark;
-  --canvas: #101820;
-  --surface: #1b2632;
-  --surface-soft: #222f3d;
-  --surface-hover: #2a394a;
-  --fg: #e4edf6;
-  --fg-soft: #bdccdc;
-  --muted: #96aac0;
-  --border: #344556;
-  --accent: #63a9ee;
-  --accent-dark: #3886cf;
-  --accent-soft: #233f5d;
-  --sidebar: #0c141d;
-  --sidebar-text: #ccd9e6;
-  --sidebar-muted: #8da5bb;
-  --shadow: 0 2px 6px #0002;
-}
 body,
 .app-shell {
   background: var(--canvas);
@@ -1091,7 +1073,7 @@ textarea {
   display: flex;
   flex-direction: column;
   width: 320px;
-  max-height: min(720px, calc(100svh - 16px));
+  max-height: min(780px, calc(100svh - 16px));
   padding: 0;
   border: 1px solid var(--border);
   border-radius: 10px;
@@ -1160,8 +1142,8 @@ textarea {
   align-items: center;
   gap: 11px;
   width: 100%;
-  min-height: 32px;
-  padding: 7px 9px;
+  min-height: 30px;
+  padding: 6px 9px;
   font-size: 13px;
   font-weight: 450;
   line-height: 1.3;
@@ -1240,6 +1222,11 @@ textarea {
   font-size: 9px;
   color: var(--muted);
   background: var(--surface-soft);
+}
+
+/* 창이 낮으면 안내 줄을 빼고 메뉴 항목을 더 보여 준다. */
+@media (max-height: 800px) {
+  .file-context-menu > footer { display: none; }
 }
 
 /* 주 메뉴와 하위 메뉴가 맞닿아 포인터를 옮기는 동안 메뉴가 유지된다. */
@@ -1365,18 +1352,18 @@ textarea {
 .toolbox-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 12px;
-  padding: 22px;
+  gap: 10px;
+  padding: 16px 22px;
 }
 .toolbox-grid > button {
   display: flex;
   flex-direction: column;
   position: relative;
   align-items: flex-start;
-  gap: 10px;
+  gap: 7px;
   text-align: left;
-  padding: 17px;
-  min-height: 145px;
+  padding: 13px 15px;
+  min-height: 112px;
   color: var(--fg);
   border: 1px solid var(--border);
   border-radius: 9px;
@@ -1392,11 +1379,11 @@ textarea {
 .toolbox-icon {
   display: grid;
   place-items: center;
-  height: 36px;
-  width: 36px;
+  height: 32px;
+  width: 32px;
   color: #1768ac;
   background: #e8f2fc;
-  border-radius: 9px;
+  border-radius: 8px;
 }
 .tool-duplicates,
 .tool-compare,
@@ -1406,6 +1393,7 @@ textarea {
 }
 .tool-zip,
 .tool-unzip,
+.tool-basket,
 .tool-trashList {
   color: #9a6726;
   background: #faf0df;
@@ -1421,8 +1409,8 @@ textarea {
 }
 .toolbox-arrow {
   position: absolute;
-  right: 15px;
-  top: 20px;
+  right: 13px;
+  top: 15px;
   color: var(--muted);
 }
 .toolbox-footer {
@@ -1902,3 +1890,70 @@ textarea {
 .quick-preview-body .document-table td { padding: 3px 6px; }
 .quick-preview-body .document-status { margin: 0 0 6px; padding: 6px 10px; border-radius: 5px; font-size: 12px; }
 .quick-preview-body .preview-empty { padding: 30px 0; }
+
+/* 글자처럼 보이는 보조 단추 */
+.text-button { padding: 3px 6px; border: 0; border-radius: 4px; background: transparent; color: var(--accent); font: inherit; font-size: 12px; cursor: pointer; }
+.text-button:hover:not(:disabled) { background: var(--accent-soft); }
+.text-button:disabled { opacity: 0.5; cursor: default; }
+
+/* 모음·버전 창: 파일마다 이름과 위치, 수정한 날짜와 크기를 한 줄로 보여 준다. */
+.modal.basket-dialog, .modal.versions-dialog { overflow: hidden; }
+.modal.basket-dialog[open], .modal.versions-dialog[open] { display: flex; flex-direction: column; }
+.basket-dialog > *, .versions-dialog > * { flex: none; }
+.picked-files { list-style: none; margin: 0; padding: 4px 14px; overflow-y: auto; }
+.basket-dialog > .picked-files, .versions-dialog > .picked-files { flex: 0 1 auto; min-height: 90px; }
+.picked-file { display: flex; align-items: center; gap: 11px; padding: 8px 9px; border-bottom: 1px solid var(--border); font-size: 13px; color: var(--fg); }
+.picked-file:last-child { border-bottom: 0; }
+.picked-file:hover { background: var(--surface-soft); }
+.picked-name { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.picked-name strong { font-weight: 550; overflow-wrap: anywhere; }
+.picked-name small { color: var(--muted); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.picked-name em { margin-left: 7px; padding: 1px 7px; border-radius: 9px; background: var(--surface-soft); border: 1px solid var(--border); color: var(--fg-soft); font-size: 11px; font-style: normal; font-weight: 600; white-space: nowrap; }
+.picked-name em.mark-newest { background: var(--accent-soft); border-color: transparent; color: var(--accent); }
+.picked-detail { flex: none; display: flex; flex-direction: column; align-items: flex-end; gap: 2px; font-size: 12px; font-variant-numeric: tabular-nums; }
+.picked-detail small { color: var(--muted); font-size: 11.5px; }
+.picked-buttons { flex: none; display: flex; justify-content: flex-end; min-width: 84px; }
+.picked-buttons .icon-button { width: 28px; height: 28px; }
+.picked-file.missing strong { color: var(--muted); text-decoration: line-through; }
+.basket-summary { display: flex; align-items: center; gap: 12px; padding: 9px 23px; border-top: 1px solid var(--border); color: var(--fg-soft); font-size: 12px; line-height: 1.5; }
+.basket-summary > span:first-child { margin-right: auto; }
+.basket-summary label { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+.basket-dialog > .error-text { padding: 0 23px 10px; font-size: 12px; }
+.basket-actions { flex-direction: column; align-items: stretch; gap: 9px; }
+.basket-actions > div { display: grid; grid-template-columns: 150px repeat(4, minmax(0, 1fr)); align-items: center; gap: 8px; }
+.basket-actions strong { font-size: 12px; font-weight: 600; color: var(--fg-soft); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.basket-actions .button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; white-space: nowrap; }
+.basket-empty { display: flex; flex-direction: column; align-items: center; gap: 9px; padding: 38px 30px 44px; text-align: center; color: var(--fg-soft); font-size: 13px; line-height: 1.7; }
+.basket-empty > svg { color: var(--muted); stroke-width: 1.3; }
+.basket-empty strong { color: var(--fg); }
+.versions-notice { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin: 2px 23px 8px; padding: 10px 13px; border-radius: 7px; background: var(--surface-soft); color: var(--fg-soft); font-size: 12.5px; line-height: 1.6; }
+.versions-notice.newer { background: var(--accent-soft); color: var(--fg); }
+.versions-notice .button { flex: none; display: inline-flex; align-items: center; gap: 5px; }
+@media (max-width: 720px) {
+  .picked-detail { display: none; }
+  .basket-actions > div { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .basket-actions strong { grid-column: 1 / -1; }
+}
+
+/* 다른 앱으로 열기 */
+.app-choices { display: flex; flex-direction: column; gap: 2px; max-height: 60vh; overflow-y: auto; }
+.app-choices button { display: flex; align-items: center; gap: 10px; padding: 9px 11px; border: 0; border-radius: 6px; background: transparent; color: var(--fg); font: inherit; font-size: 13px; text-align: left; cursor: pointer; }
+.app-choices button:hover, .app-choices button:focus-visible { background: var(--accent-soft); }
+.app-choices button span { flex: 1; min-width: 0; }
+.app-choices button span small { display: block; margin-top: 2px; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.app-choices small { color: var(--muted); }
+
+/* 여러 폴더 만들기, 목록으로 이름 바꾸기 */
+.folder-list-form { display: flex; flex-direction: column; gap: 12px; }
+.folder-list-form > p, .rename-list > p { margin: 0; color: var(--fg-soft); }
+.folder-list-form textarea, .rename-list textarea { width: 100%; box-sizing: border-box; padding: 10px 12px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--fg); font: inherit; font-size: 13px; line-height: 1.6; tab-size: 6; resize: vertical; }
+.folder-list-form .error-text { margin: 0; padding-left: 18px; font-size: 12px; line-height: 1.7; }
+.folder-preview { list-style: none; margin: 0; padding: 6px 0; max-height: 34vh; overflow-y: auto; border: 1px solid var(--border); border-radius: 6px; font-size: 12.5px; }
+.folder-preview li { display: flex; align-items: center; gap: 7px; padding: 3px 10px; color: var(--fg); }
+.folder-preview li > svg { flex: none; color: #d99a26; }
+.folder-preview small { color: var(--muted); }
+.rename-modes { display: inline-flex; margin-bottom: 14px; padding: 3px; gap: 3px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface-soft); }
+.rename-modes button { padding: 5px 16px; border: 0; border-radius: 5px; background: transparent; color: var(--fg-soft); font: inherit; font-size: 12.5px; cursor: pointer; }
+.rename-modes button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.rename-list { display: flex; flex-direction: column; gap: 8px; }
+.rename-preview tr.unchanged td { color: var(--muted); }

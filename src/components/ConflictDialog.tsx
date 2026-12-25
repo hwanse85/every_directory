@@ -68,7 +68,7 @@ export function ConflictDialog({ items, moving, onAnswer }: {
         <button className="button secondary" onClick={() => every("replace")}>{many ? "모두 바꾸기" : label("replace", items[0])}</button>
         {many && Object.keys(each).length > 0
           ? <button className="button primary" onClick={() => onAnswer(Object.fromEntries(items.map((item) => [item.key, each[item.key] ?? "both"])))}>고른 대로 진행</button>
-          : <button className="button primary" autoFocus onClick={() => every("both")}>{many ? "모두 둘 다 보관" : "둘 다 보관"}</button>}
+          : <button className="button primary" data-autofocus onClick={() => every("both")}>{many ? "모두 둘 다 보관" : "둘 다 보관"}</button>}
       </footer>
     </Modal>
   );

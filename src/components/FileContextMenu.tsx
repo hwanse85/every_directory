@@ -8,6 +8,7 @@ import {
   type KeyboardEvent,
 } from "react";
 import {
+  AppWindow,
   Archive,
   ArchiveRestore,
   ArrowLeft,
@@ -30,15 +31,21 @@ import {
   FolderOpen,
   FolderPlus,
   FolderSearch,
+  FolderTree,
   GitCompareArrows,
   HardDrive,
   Hash,
   Image,
   Info,
+  Layers,
   Link,
   ListChecks,
+  Mail,
+  Network,
+  PackagePlus,
   PanelTop,
   Pencil,
+  Quote,
   RefreshCw,
   ScanEye,
   Scissors,
@@ -81,7 +88,9 @@ export function FileContextMenu({
   onClose,
   pasteLabel = "현재 폴더에 붙여넣기",
   onWindowsNew,
+  onWindowsMenu,
   undo,
+  searching = false,
 }: {
   x: number;
   y: number;
@@ -93,8 +102,12 @@ export function FileContextMenu({
   onClose: () => void;
   pasteLabel?: string;
   onWindowsNew?:(point:{x:number;y:number})=>void;
+  // 문서 보안·압축 프로그램이 더한 항목까지 있는 Windows 탐색기 메뉴(Windows에서만)
+  onWindowsMenu?: () => void;
   // 되돌릴 수 있는 마지막 파일 작업. 빈 곳을 눌렀을 때만 보여 준다.
   undo?: { label: string; run: () => void };
+  // 검색 결과에서 연 메뉴인지. 지금 폴더에 만드는 일은 탐색창에서만 한다.
+  searching?: boolean;
 }) {
   const layer = useRef<HTMLDivElement>(null);
   const menu = useRef<HTMLDivElement>(null);
@@ -109,6 +122,7 @@ export function FileContextMenu({
   const single = count === 1;
   const file = single && entries[0].kind === "file";
   const many = count > 1;
+  const terminal: Item = { action: "terminal", label: "여기서 터미널 열기", icon: Terminal, disabled: !isDesktop };
   const groups: Record<string, { title: string; items: Item[] }> = {
     main: {
       title: count
@@ -125,6 +139,7 @@ export function FileContextMenu({
           shortcut: "Enter",
           disabled: !single,
         },
+        ...(isDesktop && file ? [{ action: "openWith" as const, label: "다른 앱으로 열기…", icon: AppWindow }] : []),
         {
           action: "preview",
           label: "빠른 미리보기",
@@ -175,6 +190,11 @@ export function FileContextMenu({
           shortcut: many ? undefined : "F2",
           disabled: !count,
         },
+        ...(isDesktop && count ? [
+          { action: "collect" as const, label: "모음에 담기", icon: PackagePlus, shortcut: `${mod}B`, separator: true },
+          { action: "sendZip" as const, label: "압축해서 복사 (메일 첨부용)", icon: Mail },
+          { group: "versions", label: "버전", icon: Layers },
+        ] : []),
         {
           group: "transfer",
           label: "다른 탐색창으로",
@@ -195,12 +215,7 @@ export function FileContextMenu({
           separator: true,
         },
         { group: "view", label: "보기·선택", icon: ListChecks },
-        {
-          action: "terminal",
-          label: "여기서 터미널 열기",
-          icon: Terminal,
-          disabled: !isDesktop,
-        },
+        ...(count ? [] : [terminal]),
         {
           action: "reveal",
           label: mac ? "Finder에서 보기" : "파일 탐색기에서 보기",
@@ -223,6 +238,14 @@ export function FileContextMenu({
           danger: true,
           separator: true,
         },
+        ...(onWindowsMenu ? [{ run: onWindowsMenu, label: "Windows 메뉴 더 보기…", icon: AppWindow, shortcut: "⇧오른쪽 클릭", separator: true }] : []),
+      ],
+    },
+    versions: {
+      title: "버전",
+      items: [
+        { action: "versions", label: "버전 모아 보기…", icon: Layers, disabled: !single },
+        { action: "nextVersion", label: "새 버전으로 복제", icon: CopyPlus, shortcut: mac ? "⌘⇧D" : "Ctrl+⇧D" },
       ],
     },
     transfer: {
@@ -267,6 +290,11 @@ export function FileContextMenu({
           icon: Folder,
           shortcut: `${mod}⇧C`,
         },
+        ...(isDesktop ? [
+          { action: "copyQuotedPath" as const, label: "따옴표로 감싼 경로", icon: Quote },
+          { action: "copyNetworkPath" as const, label: "네트워크 경로(\\\\서버\\공유)", icon: Network },
+          { action: "copyFileUrl" as const, label: "file:// 주소", icon: Link },
+        ] : []),
         {
           action: "copyRelativePath",
           label: "연결 폴더 기준 상대 경로",
@@ -351,6 +379,7 @@ export function FileContextMenu({
           label: "파일 목록 내보내기…",
           icon: Download,
         },
+        ...(count ? [terminal] : []),
         {
           action: "trashList",
           label: "앱 휴지통·복원…",
@@ -370,6 +399,7 @@ export function FileContextMenu({
           shortcut: `${mod}⇧N`,
         },
         { action: "mkfile", label: "새 텍스트 파일", icon: FilePlus2 },
+        ...(isDesktop && !searching ? [{ action: "mkdirs" as const, label: "여러 폴더 만들기…", icon: FolderTree }] : []),
       ],
     },
     view: {
@@ -499,6 +529,7 @@ export function FileContextMenu({
       if (event.shiftKey && key === "c") action = "copyPath";
       else if (event.shiftKey && key === "n") action = "mkdir";
       else if (event.shiftKey && key === "i") action = "invertSelection";
+      else if (event.shiftKey && key === "d") action = "nextVersion";
       else if (event.shiftKey && (key === "." || event.code === "Period"))
         action = "toggleHidden";
       else if (!event.shiftKey)
@@ -508,6 +539,7 @@ export function FileContextMenu({
             x: "cut",
             v: "paste",
             d: "duplicate",
+            b: "collect",
             i: "properties",
             a: "selectAll",
             r: "refresh",
@@ -588,7 +620,7 @@ export function FileContextMenu({
             8,
             Math.min(
               y,
-              window.innerHeight - Math.min(720, window.innerHeight - 16),
+              window.innerHeight - Math.min(780, window.innerHeight - 16),
             ),
           ),
         }}
@@ -609,7 +641,7 @@ export function FileContextMenu({
         <div className="context-items" onScroll={() => closeSubmenu()}>
           {groups.main.items.map((item) => (
             <button
-              key={item.action ?? item.group}
+              key={item.action ?? item.group ?? item.label}
               role="menuitem"
               className={`${item.separator ? "menu-separator" : ""} ${item.danger ? "menu-danger" : ""}`}
               disabled={item.disabled}

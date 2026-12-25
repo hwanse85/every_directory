@@ -1,5 +1,5 @@
 import {usePreferences,visibleFile,updatePreferences} from "../preferences";
-import { writeClipboard, isDesktop, importDroppedFiles, supportsWindowsNew, windowsNewMenu } from "../client";
+import { writeClipboard, isDesktop, importDroppedFiles, windowsShell, windowsNewMenu } from "../client";
 import type { FileDrag } from "../fileDrag";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
@@ -35,6 +35,7 @@ import type {
   ExplorerPane,
   ExplorerTab,
   FileEntry,
+  FileTool,
   Location,
   FileClipboard,
   ToolRequest,
@@ -97,6 +98,10 @@ interface Props {
   undo?: { label: string; run: () => void };
   // 이 폴더와 그 아래에서 찾기. text를 주면 그 검색어로 바로 찾는다.
   onSearchHere: (location: Location, text?: string) => void;
+  // 모음에 담기·버전 보기처럼 탐색창과 검색 결과가 함께 쓰는 작업
+  onFileTool: (action: FileTool, entries: FileEntry[]) => void;
+  // 고른 항목의 Windows 탐색기 메뉴 열기(Windows에서만)
+  onWindowsMenu?: (locations: Location[], point: { x: number; y: number }) => void;
 }
 
 // 새로 만든 항목이 목록에 나타나길 기다리는 시간. 느린 디스크·네트워크 드라이브에서도 이름 입력칸을 연다.
@@ -130,6 +135,8 @@ export function Explorer({
   onRevealLocation,
   undo,
   onSearchHere,
+  onFileTool,
+  onWindowsMenu,
 }: Props) {
   const tab = pane.tabs.find((t) => t.id === pane.activeTab) ?? pane.tabs[0];
   const location = tab.history[tab.cursor];
@@ -264,6 +271,12 @@ export function Explorer({
   const [nativeCreating, setNativeCreating] = useState(false);
   const currentLocation = useRef(location);
   currentLocation.current = location;
+  // 고른 항목(없으면 지금 폴더)의 메뉴를 연다. Windows에서 Shift를 누르고 열면 탐색기 메뉴가 바로 뜬다.
+  function openMenu(entries: FileEntry[], x: number, y: number, shift = false) {
+    if (shift && onWindowsMenu) onWindowsMenu(entries.length ? entries : [location], { x, y });
+    else setContext({ x, y });
+  }
+  // Windows의 새로 만들기 메뉴를 열고, 만든 항목을 고른 뒤 바로 이름을 입력하게 한다.
   async function createNative(point: {x: number; y: number}) {
     if (nativeCreating || !root || root.demo) return;
     const destination = {...location};
@@ -1167,6 +1180,7 @@ export function Explorer({
         }}
         onCreated={(name, rename) => { createdName.current = { name, at: performance.now(), rename }; }}
         onRename={root && !root.demo ? startRename : undefined}
+        onFileTool={onFileTool}
         extra={<div className="explorer-view-controls" ref={flyoutRef} aria-label={`탐색창 ${number} 보기 설정`}>
           <button className={`tree-toggle ${tree ? "chosen" : ""}`} aria-label="폴더 트리 표시" aria-pressed={tree} title="폴더 트리(탐색 창) 표시" onClick={() => setTree(!tree)}><FolderTreeIcon size={14} /><span>트리</span></button>
           <div className="command-flyout">
@@ -1202,7 +1216,7 @@ export function Explorer({
           event.preventDefault();
           setSelection([]);
           setSelected(undefined);
-          setContext({ x: event.clientX, y: event.clientY });
+          openMenu([], event.clientX, event.clientY, event.shiftKey);
         }}
       >
         {tree && <>
@@ -1250,7 +1264,7 @@ export function Explorer({
           onOpen={openEntry}
           onContextMenu={
             root && !root.demo
-              ? (_entry, x, y) => setContext({ x, y })
+              ? (entry, x, y, shift) => openMenu(selection.some((item) => item.id === entry.id) ? selection : [entry], x, y, shift)
               : undefined
           }
         />
@@ -1265,7 +1279,8 @@ export function Explorer({
           onClose={closeContext}
           onAction={(action) => setLocalTool({ action, id: performance.now() })}
           undo={undo}
-          onWindowsNew={supportsWindowsNew&&!nativeCreating&&root&&!root.demo?(point)=>void createNative(point):undefined}
+          onWindowsNew={windowsShell&&!nativeCreating&&root&&!root.demo?(point)=>void createNative(point):undefined}
+          onWindowsMenu={onWindowsMenu && (() => openMenu(selection, context.x, context.y, true))}
         />
       )}
       {analysis && (

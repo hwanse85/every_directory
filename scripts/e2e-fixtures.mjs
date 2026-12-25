@@ -190,6 +190,25 @@ export async function prepare(root, suite) {
     await writeFile(path.join(outside, "바깥 보고서.txt"), "바깥");
     return;
   }
+  if (suite === "work") {
+    // 며칠 전에 고친 파일로 만들어 최신순을 확인할 수 있게 한다.
+    const write = async (name, days, text = name) => {
+      const file = path.join(root, name);
+      await mkdir(path.dirname(file), { recursive: true });
+      await writeFile(file, text);
+      const at = new Date(Date.now() - days * 86_400_000);
+      await utimes(file, at, at);
+    };
+    await write("업무/계약/용역 계약서_v1.txt", 30, "계약 v1");
+    await write("업무/계약/용역 계약서_v2.txt", 10, "계약 v2");
+    await write("업무/계약/주간보고_2026-03-02.txt", 9);
+    await write("업무/보고/용역 계약서_최종.txt", 2, "계약 최종");
+    await write("도면/배관도.txt", 5);
+    await write("모을 곳/안내.txt", 3);
+    await write("새 과제/안내.txt", 3);
+    for (const number of [1, 2, 3]) await write(`사진/IMG_0${number}.jpg`, number, `사진 ${number}`);
+    return;
+  }
   if (suite === "undo") {
     const write = async (name, text) => { await mkdir(path.dirname(path.join(root, name)), { recursive: true }); await writeFile(path.join(root, name), text); };
     for (const folder of ["옮기기/대상", "충돌/받은 폴더"]) await mkdir(path.join(root, folder), { recursive: true });

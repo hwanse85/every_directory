@@ -69,15 +69,17 @@ import type {
   QuickAccess,
   QuickSuggestions,
   SearchMode,
+  VersionList,
 } from "../types";
 import { FileIcon } from "./FileIcon";
+import { modifiedText } from "./FileRow";
 import { fileDragErrorEvent, startFileDrag } from "../fileDrag";
 import "../quick-search.css";
 
 type Action =
   | "open" | "reveal" | "main" | "copy" | "path" | "destination" | "favorite"
-  | "preview" | "openWith" | "formats" | "zip" | "split" | "rename" | `user:${number}`;
-// 작업 메뉴에서 고르는 하위 목록(열 앱, 경로 형식)
+  | "preview" | "openWith" | "formats" | "zip" | "split" | "rename" | "collect" | "versions" | `user:${number}`;
+// 작업 메뉴에서 고르는 하위 목록(열 앱, 경로 형식, 같은 문서의 버전)
 type Choices = { title: string; items: { label: string; detail?: string; value: string }[]; choose: (value: string, label: string) => Promise<void> };
 // 빠른 검색에 함께 보여 주는 설치된 앱
 type QuickApp = { name: string; stem: string; path: string };
@@ -94,6 +96,7 @@ const emptyAccess: QuickAccess = {
   favorites: [],
   opened: [],
   recent: [],
+  basket: [],
 };
 
 // 검색 결과에서 바로 파일 작업을 실행하는 독립 검색창이다.
@@ -173,6 +176,7 @@ export default function QuickSearch() {
     access.favorites.some(
       (f) => f.rootId === entry.rootId && f.path === entry.path,
     );
+  const collected = !!entry && access.basket.some((item) => item.rootId === entry.rootId && item.path === entry.path);
   const actions: { id: Action; title: string; key?: string }[] = [
     {
       id: "open",
@@ -190,6 +194,8 @@ export default function QuickSearch() {
     { id: "path", title: "전체 경로 복사", key: `${modifier}+Shift+C` },
     { id: "formats", title: "경로 형식 복사…" },
     { id: "zip", title: "압축해서 보내기 (ZIP을 클립보드에)" },
+    { id: "collect", title: collected ? "모음에서 빼기" : "모음에 담기", key: `${modifier}+B` },
+    { id: "versions", title: "버전 모아 보기…" },
     { id: "destination", title: "다른 폴더로 복사…" },
     { id: "main", title: "Every Directory에서 위치 열기" },
     { id: "split", title: "탐색창 두 곳에 나란히 열기" },
@@ -457,6 +463,32 @@ export default function QuickSearch() {
         setView("results");
         setMessage(`‘${name}’을(를) 복사했습니다. 메일·메신저 창에 붙여넣어 보내세요.`);
         await record(target);
+      } else if (action === "collect") {
+        const next = await quickAccess(collected ? "discard" : "collect", { locations: [location] });
+        setAccess(next);
+        setView("results");
+        setMessage(collected ? "모음에서 뺐습니다." : `모음에 담았습니다. 모두 ${next.basket.length}개 · 메인 창의 ‘모음’에서 한 번에 보내세요.`);
+      } else if (action === "versions") {
+        const found = await client.request<VersionList>("versions", location);
+        if (found.entries.length < 2) {
+          setView("results");
+          setMessage("이름이 비슷한 다른 버전은 없습니다.");
+          return;
+        }
+        openChoices({
+          title: `‘${found.title}’ 버전 ${found.total}개 · 최근에 고친 순서`,
+          items: found.entries.map((version, index) => ({
+            label: `${version.name}${index === 0 ? " (최신)" : ""}`,
+            detail: `${modifiedText(version)} · ${locationLabel(roots.find((root) => root.id === version.rootId), version.parent)}`,
+            value: String(index),
+          })),
+          choose: async (index) => {
+            const version = found.entries[Number(index)];
+            await client.request("operation", { action: "open", entries: [{ rootId: version.rootId, path: version.path }] });
+            await record(version);
+            await quickControl("hide");
+          },
+        });
       } else if (action === "split") {
         await quickControl("revealSplit", location);
         await record(target);
@@ -737,6 +769,9 @@ export default function QuickSearch() {
         return;
       event.preventDefault();
       void run(event.shiftKey ? "path" : "copy");
+    } else if ((event.metaKey || event.ctrlKey) && !event.shiftKey && event.key.toLowerCase() === "b" && entry) {
+      event.preventDefault();
+      void run("collect");
     }
   }
 

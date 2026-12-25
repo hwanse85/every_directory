@@ -50,7 +50,8 @@ interface Props {
   caseSensitive?:boolean;
   onSelect: (entry: FileEntry, multi?:boolean) => void;
   onOpen: (entry: FileEntry) => void;
-  onContextMenu?: (entry: FileEntry, x: number, y: number) => void;
+  // shift는 Shift를 누른 채 연 오른쪽 단추 메뉴
+  onContextMenu?: (entry: FileEntry, x: number, y: number, shift?: boolean) => void;
   resetKey?: string;
   columnLayoutKey?: string;
   sortState?: TableSort | null;
@@ -547,7 +548,7 @@ export function FileTable({
                   if (!onContextMenu) return;
                   event.preventDefault();
                   if (!selectedIds?.includes(entry.id)) selectEntry(entry);
-                  onContextMenu(entry, event.clientX, event.clientY);
+                  onContextMenu(entry, event.clientX, event.clientY, event.shiftKey);
                 }}
                 onKeyDown={(e) => {
                   if(e.nativeEvent.isComposing||e.nativeEvent.keyCode===229)return;

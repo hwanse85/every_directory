@@ -50,31 +50,23 @@ pub fn unused(path: &Path) -> Result<(), String> {
         Ok(())
     }
 }
+// 이름을 확장자(점 포함) 앞에서 나눈다. 폴더 이름은 나누지 않는다.
+fn name_parts(path: &Path) -> Option<(String, String)> {
+    let name = path.file_name()?.to_string_lossy();
+    let extension = path.extension().filter(|_| path.is_file()).map(|extension| format!(".{}", extension.to_string_lossy())).unwrap_or_default();
+    Some((name[..name.len() - extension.len()].to_owned(), extension))
+}
 // 파일 확장자와 폴더 이름을 보존하고 디스크 및 이번 작업의 예약 이름을 모두 확인한다.
 pub(crate) fn copy_target(
     source: &Path,
     destination: &Path,
     reserved: &mut HashSet<String>,
 ) -> Result<PathBuf, String> {
-    let name = source
-        .file_name()
-        .ok_or("드라이브 전체는 복사할 수 없습니다.")?
-        .to_string_lossy();
-    validate_name(&name)?;
-    let (stem, extension) = if source.is_file() {
-        (
-            source.file_stem().unwrap().to_string_lossy().to_string(),
-            source
-                .extension()
-                .map(|ext| format!(".{}", ext.to_string_lossy()))
-                .unwrap_or_default(),
-        )
-    } else {
-        (name.to_string(), String::new())
-    };
+    let (stem, extension) = name_parts(source).ok_or("드라이브 전체는 복사할 수 없습니다.")?;
+    validate_name(&format!("{stem}{extension}"))?;
     for number in 0..=99999 {
         let candidate = if number == 0 {
-            name.to_string()
+            format!("{stem}{extension}")
         } else {
             format!("{stem} ({number}){extension}")
         };
@@ -232,6 +224,25 @@ pub fn paste_external(engine: &Arc<Engine>, paths: &[PathBuf], location: &Locati
     })
 }
 
+// 클립보드의 그림이나 글을 폴더에 새 파일로 만든다. 같은 이름이 있으면 번호를 붙인다.
+pub fn paste_content(engine: &Arc<Engine>, name: &str, content: &[u8], location: &Location) -> Result<Value, String> {
+    perform(engine, |log| {
+        let destination = engine.resolve(location)?;
+        if !destination.is_dir() {
+            return Err("붙여넣을 폴더를 선택해 주세요.".into());
+        }
+        let staging = tempfile::Builder::new().prefix(".ed-work-").tempdir_in(&destination).map_err(|e| e.to_string())?;
+        let output = staging.path().join(name);
+        fs::write(&output, content).map_err(|e| e.to_string())?;
+        let target = copy_target(&output, &destination, &mut HashSet::new())?;
+        move_unused(&output, &target)?;
+        let name = target.file_name().unwrap().to_string_lossy().into_owned();
+        log.label = undo::label(std::slice::from_ref(&target), "붙여넣기");
+        log.add(Change::Created(target));
+        Ok(json!({"count":1, "names":[name], "cut":false, "created":true}))
+    })
+}
+
 // 선택한 파일을 저장 대화상자의 새 경로에 사본으로 저장한다.
 pub fn save_copy(engine: &Engine, location: &Location, destination: &Path) -> Result<(), String> {
     let source = engine.resolve(location)?;
@@ -348,6 +359,54 @@ pub fn rename_names(sources: &[PathBuf], rule: &RenameRule) -> Result<Vec<String
     }
     Ok(names)
 }
+// 목록으로 받은 새 이름이 고른 항목과 하나씩 짝이 맞고 겹치지 않는지 확인한다.
+fn listed_names(sources: &[PathBuf], names: &[String]) -> Result<Vec<String>, String> {
+    if names.len() != sources.len() {
+        return Err(format!("고른 항목은 {}개인데 새 이름은 {}개입니다.", sources.len(), names.len()));
+    }
+    let mut unique = HashSet::new();
+    for name in names {
+        validate_name(name).map_err(|error| format!("{name}: {error}"))?;
+        if !unique.insert(name.nfc().collect::<String>().to_lowercase()) {
+            return Err(format!("변경 후 이름이 중복됩니다: {name}"));
+        }
+    }
+    Ok(names.to_vec())
+}
+// 목록에 적은 폴더를 한 번에 만든다. ‘상위/하위’는 차례로 만들고 이미 있는 폴더는 그대로 둔다.
+fn make_folders(destination: &Path, names: &[String], log: &mut Log) -> Result<Value, String> {
+    if names.is_empty() || names.len() > 1000 {
+        return Err("만들 폴더를 1~1,000개 적어 주세요.".into());
+    }
+    // 하나라도 만들 수 없으면 시작하기 전에 알린다.
+    let mut paths: Vec<PathBuf> = vec![];
+    let mut seen = HashSet::new();
+    for name in names {
+        let mut path = destination.to_path_buf();
+        for part in name.split('/') {
+            validate_name(part).map_err(|error| format!("{name}: {error}"))?;
+            path.push(part);
+            if fs::symlink_metadata(&path).is_ok_and(|metadata| !metadata.is_dir()) {
+                return Err(format!("{name}: 같은 이름의 파일이 이미 있습니다."));
+            }
+            if seen.insert(path.clone()) {
+                paths.push(path.clone());
+            }
+        }
+    }
+    let mut created = vec![];
+    let result = paths.iter().filter(|path| !path.is_dir()).try_for_each(|path| {
+        fs::create_dir(path).map_err(|error| format!("{}: {error}", path.file_name().unwrap().to_string_lossy()))?;
+        log.add(Change::Created(path.clone()));
+        created.push(path.clone());
+        Ok::<_, String>(())
+    });
+    log.label = undo::label(&created, "폴더 만들기");
+    result?;
+    // 화면에서 고를 수 있게 지금 폴더 바로 아래에 만든 이름을 돌려준다.
+    let top: Vec<_> = created.iter().filter(|path| path.parent() == Some(destination)).map(|path| path.file_name().unwrap().to_string_lossy()).collect();
+    Ok(json!({"count":created.len(), "existing":paths.len() - created.len(), "names":top}))
+}
 // 여러 항목을 한꺼번에 옮기거나 이름을 바꾼다. 서로 이름을 맞바꿀 수 있고, 하나라도 실패하면 모두 제자리로 돌린다.
 pub(crate) fn relocate(pairs: &[(PathBuf, PathBuf)]) -> Result<(), String> {
     let same = |first: &Path, second: &Path| first == second || first.canonicalize().is_ok_and(|first| second.canonicalize().is_ok_and(|second| first == second));
@@ -385,13 +444,20 @@ pub(crate) fn relocate(pairs: &[(PathBuf, PathBuf)]) -> Result<(), String> {
     }
     Ok(())
 }
-// ZIP을 생성하면서 링크와 특수 파일을 거부한다.
+// ZIP을 생성하면서 링크와 특수 파일을 거부한다. 여러 폴더에서 고른 항목의 이름이 겹치면 번호를 붙인다.
 pub(crate) fn zip_sources(sources: &[PathBuf], output: &Path) -> Result<(), String> {
     let mut writer = ZipWriter::new(File::create(output).map_err(|e| e.to_string())?);
     let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
     let mut names = HashSet::new();
+    let mut tops = HashSet::new();
     for source in sources {
-        let base = source.parent().ok_or("원본 경로가 올바르지 않습니다.")?;
+        let (stem, extension) = name_parts(source).ok_or("원본 경로가 올바르지 않습니다.")?;
+        let mut top = format!("{stem}{extension}");
+        let mut number = 1;
+        while !tops.insert(top.nfc().collect::<String>().to_lowercase()) {
+            top = format!("{stem} ({number}){extension}");
+            number += 1;
+        }
         for item in WalkDir::new(source)
             .follow_links(false)
             .into_iter()
@@ -409,12 +475,8 @@ pub(crate) fn zip_sources(sources: &[PathBuf], output: &Path) -> Result<(), Stri
             if item.file_name() == ".every-directory-trash" {
                 continue;
             }
-            let name = item
-                .path()
-                .strip_prefix(base)
-                .unwrap()
-                .to_string_lossy()
-                .replace('\\', "/");
+            let inside = item.path().strip_prefix(source).unwrap().to_string_lossy().replace('\\', "/");
+            let name = if inside.is_empty() { top.clone() } else { format!("{top}/{inside}") };
             if !names.insert(name.to_lowercase()) {
                 return Err("압축할 이름이 중복됩니다.".into());
             }
@@ -892,23 +954,32 @@ fn change(engine: &Engine, request: &Operation, log: &mut Log) -> Result<Value, 
         return Err("한 번에 200개까지 선택해 주세요.".into());
     }
     let sources = outermost(request.entries.iter().map(|location| engine.resolve(location)).collect::<Result<Vec<_>, _>>()?);
-    if sources.is_empty() && !["mkdir", "mkfile"].contains(&action) {
+    if sources.is_empty() && !["mkdir", "mkdirs", "mkfile"].contains(&action) {
         return Err("파일이나 폴더를 선택해 주세요.".into());
     }
-    if ["move", "trash", "rename", "batchRename", "duplicate"].contains(&action) {
+    if ["move", "trash", "rename", "batchRename", "duplicate", "nextVersion"].contains(&action) {
         for source in &sources {
             protect(engine, source)?;
         }
     }
-    if action == "duplicate" {
-        log.label = undo::label(&sources, "사본 만들기");
+    if ["duplicate", "nextVersion"].contains(&action) {
+        let version = action == "nextVersion";
+        log.label = undo::label(&sources, if version { "새 버전 만들기" } else { "사본 만들기" });
         let mut names = vec![];
         for source in &sources {
             let parent = source.parent().ok_or("상위 폴더가 없습니다.")?;
-            let target = duplicate_target(source, parent)?;
+            let target = if version {
+                parent.join(crate::versions::next_name(source, chrono::Local::now().date_naive())?)
+            } else {
+                duplicate_target(source, parent)?
+            };
             let staging = tempfile::Builder::new().prefix(".ed-work-").tempdir_in(parent).map_err(|e| e.to_string())?;
             let output = staging.path().join("result");
             copy_node(source, &output)?;
+            if version && output.is_file() {
+                // Windows의 복사는 수정한 날짜까지 옮긴다. 새 버전이 가장 최근 파일로 보이게 지금 시각으로 바꾼다.
+                let _ = File::options().write(true).open(&output).and_then(|file| file.set_modified(std::time::SystemTime::now()));
+            }
             move_unused(&output, &target)?;
             names.push(target.file_name().unwrap().to_string_lossy().to_string());
             log.add(Change::Created(target));
@@ -933,8 +1004,10 @@ fn change(engine: &Engine, request: &Operation, log: &mut Log) -> Result<Value, 
                 return Err("이름을 바꿀 항목 하나를 선택해 주세요.".into());
             }
             vec![request.name.clone().ok_or("새 이름을 입력해 주세요.")?]
-        } else {
+        } else if request.names.is_empty() {
             rename_names(&sources, request.rule.as_ref().ok_or("이름 변경 규칙이 없습니다.")?)?
+        } else {
+            listed_names(&sources, &request.names)?
         };
         for name in &names {
             validate_name(name)?;
@@ -955,6 +1028,9 @@ fn change(engine: &Engine, request: &Operation, log: &mut Log) -> Result<Value, 
         let moving = action == "move";
         log.label = undo::label(&sources, if moving { "이동" } else { "복사" });
         return transfer::run(engine, &sources, &destination, moving, &request.conflict, log);
+    }
+    if action == "mkdirs" {
+        return make_folders(&destination, &request.names, log);
     }
     if !["mkdir", "mkfile", "zip", "unzip", "resizeImages"].contains(&action) {
         return Err("지원하지 않는 파일 작업입니다.".into());

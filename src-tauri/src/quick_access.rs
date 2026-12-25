@@ -37,7 +37,12 @@ pub struct QuickAccess {
     pub opened: Vec<QuickItem>,
     pub recent: Vec<String>,
     pub picks: Vec<Pick>,
+    // 여러 폴더에서 모아 둔 항목(모음)
+    pub basket: Vec<QuickItem>,
 }
+
+// 한 번에 다룰 수 있는 파일 수와 같게 둔다.
+const BASKET_LIMIT: usize = 200;
 
 // 고른 기록은 이만큼만 남기고 오래 쓰지 않은 것부터 지운다.
 const PICK_LIMIT: usize = 1000;
@@ -211,6 +216,23 @@ pub fn request(engine: &Engine, payload: Value) -> Result<Value, String> {
             record_query(&mut access, payload["query"].as_str().unwrap_or(""));
         }
         "query" => record_query(&mut access, payload["query"].as_str().unwrap_or("")),
+        // 모음에 담기: 이미 담긴 항목은 한 번만 두고, 넘치면 하나도 담지 않는다.
+        "collect" => {
+            for value in payload["locations"].as_array().ok_or("모음에 담을 항목을 선택해 주세요.")? {
+                let added = item(engine, value.clone())?;
+                if !access.basket.iter().any(|b| b.root_id == added.root_id && b.path == added.path) {
+                    access.basket.push(added);
+                }
+            }
+            if access.basket.len() > BASKET_LIMIT {
+                return Err(format!("모음에는 {BASKET_LIMIT}개까지 담을 수 있습니다. 필요 없는 항목을 빼고 다시 담아 주세요."));
+            }
+        }
+        "discard" => {
+            let locations: Vec<Location> = serde_json::from_value(payload["locations"].clone()).map_err(|e| e.to_string())?;
+            access.basket.retain(|b| !locations.iter().any(|l| l.root_id == b.root_id && l.path == b.path));
+        }
+        "clearBasket" => access.basket.clear(),
         "clearRecent" => {
             access.opened.clear();
             access.recent.clear();

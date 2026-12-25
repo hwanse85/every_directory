@@ -121,7 +121,16 @@ export interface QuickAccess {
   favorites: Favorite[];
   opened: (Favorite & { openedAt: number })[];
   recent: string[];
+  // 여러 폴더에서 모아 둔 항목(모음)
+  basket: Favorite[];
 }
+
+// 같은 문서로 보이는 파일들. 최근에 고친 것이 앞에 오고, newer는 고른 파일보다 최근에 고친 수다.
+export interface VersionList { title: string; entries: FileEntry[]; total: number; newer: number }
+// 파일을 열 수 있는 앱(macOS)
+export interface AppChoice { name: string; path: string; default: boolean }
+// 고른 항목을 모으거나 보내는 작업. 탐색창과 검색 결과가 함께 쓴다.
+export type FileTool = "collect" | "versions" | "openWith" | "sendZip" | "copyQuotedPath" | "copyFileUrl" | "copyNetworkPath";
 
 // 본문 색인 상태(문서 수·크기·남은 문서)
 export interface ContentStatus {
@@ -243,15 +252,20 @@ export interface ToolRequest {
     | "compare"
     | "exportList"
     | "uuencode"
-    | "uudecode";
+    | "uudecode"
+    | "mkdirs"
+    | "nextVersion"
+    | FileTool;
 }
 
 export type FileAction =
   | "undo"
   | "redo"
   | "mkdir"
+  | "mkdirs"
   | "mkfile"
   | "duplicate"
+  | "nextVersion"
   | "terminal"
   | "rename"
   | "batchRename"
@@ -272,6 +286,8 @@ export interface FileOperation {
   entries?: Location[];
   destination?: Location;
   name?: string;
+  // 목록으로 이름 바꾸기의 새 이름들, 또는 한꺼번에 만들 폴더들
+  names?: string[];
   rule?: RenameRule;
   trashId?: string;
   image?: ImageResizeOptions;
@@ -290,6 +306,10 @@ export interface ConflictItem { key: string; name: string; source: ConflictSide 
 export interface OperationResult {
   count?: number;
   skipped?: number;
+  // 여러 폴더 만들기에서 이미 있어 그대로 둔 폴더 수
+  existing?: number;
+  // 글이나 그림을 붙여넣어 새 파일을 만들었는지
+  created?: boolean;
   names?: string[];
   label?: string;
   undo?: string;

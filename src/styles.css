@@ -3363,7 +3363,7 @@ h2 {
   top: 0;
 }
 .rename-preview td:last-child {
-  color: #5e79a8;
+  color: var(--accent);
 }
 .trash-list {
   max-height: 330px;
