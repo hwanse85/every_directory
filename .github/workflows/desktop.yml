@@ -19,6 +19,12 @@ jobs:
           workspaces: src-tauri
       - run: npm ci
       - run: npm run test:rust
+      # 작업 폴더(D:)와 임시 폴더(C:)가 다른 드라이브라 실제로 드라이브 사이를 옮기고, 관리 공유를 네트워크 드라이브로 연결해 본다.
+      - name: Two Windows drives and a mapped network drive
+        if: runner.os == 'Windows'
+        env:
+          ED_CROSS_VOLUME_DIRECTORY: ${{ github.workspace }}
+        run: cargo test --manifest-path src-tauri/Cargo.toml --test native_transfer_volumes --test network_drives -- --ignored --nocapture --test-threads=1
       - name: Windows dependency notices
         if: runner.os == 'Windows'
         run: npm run licenses:check -- --native
@@ -73,3 +79,14 @@ jobs:
             src-tauri/target/release/bundle/**/*.dmg
             src-tauri/target/release/bundle/**/*.msi
             src-tauri/target/release/bundle/**/*-setup.exe
+      # 항목 30만 개 색인의 시간과 메모리를 기록으로 남긴다. 러너 속도가 제각각이라 값으로 실패시키지는 않는다.
+      - name: Index cost on Windows
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          cargo build --manifest-path src-tauri/Cargo.toml --release --example index_cost
+          tool=src-tauri/target/release/examples/index_cost.exe
+          $tool make "$RUNNER_TEMP/index-cost"
+          $tool measure "$RUNNER_TEMP/index-cost/data"
+          $tool update "$RUNNER_TEMP/index-cost"
+          $tool body "$RUNNER_TEMP/index-cost/data"

@@ -21,6 +21,12 @@ pub struct Kept {
     // 앱 휴지통에 넣었으면 화면에 보여 줄 정보
     pub item: Option<TrashItem>,
 }
+impl Kept {
+    // 휴지통이 없는 드라이브(네트워크·USB)라 완전히 지워졌거나, 휴지통 안의 자리를 알 수 없어 앱에서 되살릴 수 없는지
+    pub fn lost(&self) -> bool {
+        self.stored.as_os_str().is_empty()
+    }
+}
 
 // 루트 안에 앱 휴지통을 안전하게 생성한다.
 fn folder(root: &Path) -> Result<PathBuf, String> {
@@ -68,7 +74,7 @@ pub fn put(engine: &Engine, path: &Path) -> Result<Kept, String> {
 
 // 보관한 항목을 원래 자리로 되돌린다. 원래 폴더가 없어졌으면 다시 만든다.
 pub fn restore(kept: &Kept) -> Result<(), String> {
-    if kept.stored.as_os_str().is_empty() {
+    if kept.lost() {
         return Err("운영체제 휴지통에서 직접 복원해 주세요.".into());
     }
     if fs::symlink_metadata(&kept.stored).map_err(|_| "휴지통에서 이미 비웠거나 복원한 항목입니다.")?.file_type().is_symlink() {
@@ -95,7 +101,7 @@ pub fn find(engine: &Engine, id: &str) -> Result<Kept, String> {
         return Err("복구 경로가 올바르지 않습니다.".into());
     }
     let original = Path::new(&root.absolute_path).join(relative);
-    crate::operations::validate_name(&original.file_name().ok_or("복구 파일명이 없습니다.")?.to_string_lossy())?;
+    crate::operations::keep_name(&original.file_name().ok_or("복구 파일명이 없습니다.")?.to_string_lossy())?;
     // 원래 폴더(없어졌으면 남아 있는 가장 가까운 상위 폴더)가 링크를 거쳐 밖으로 나가지 않는지 확인한다.
     let nearest = relative.ancestors().skip(1).find(|parent| fs::symlink_metadata(Path::new(&root.absolute_path).join(parent)).is_ok()).unwrap_or(Path::new(""));
     engine.resolve(&crate::model::Location { root_id: root.id.clone(), path: nearest.to_string_lossy().replace('\\', "/") })?;
@@ -158,7 +164,11 @@ pub fn put_system(paths: &[PathBuf]) -> (Vec<Kept>, Result<(), String>) {
     // 휴지통이 없는 네트워크 드라이브에서는 묻지 않고 영구 삭제하지 않도록 Windows가 먼저 확인을 받게 한다.
     operation.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOF_NOERRORUI | FOF_SILENT) as u16;
     let code = unsafe { SHFileOperationW(&mut operation) };
-    let result = if code != 0 || operation.fAnyOperationsAborted != 0 { Err(format!("휴지통으로 옮기지 못했습니다(오류 {code}).")) } else { Ok(()) };
+    let result = match code {
+        0 if operation.fAnyOperationsAborted != 0 => Err("삭제를 멈췄습니다.".into()),
+        0 => Ok(()),
+        _ => Err(format!("휴지통으로 옮기지 못했습니다(오류 {code}). 다른 프로그램에서 열려 있는지 확인해 주세요.")),
+    };
     // 중간에 멈췄어도 이미 옮겨진 항목은 되돌릴 수 있게 찾아 둔다.
     let mut found = recycled(&plain, started);
     let kept = paths

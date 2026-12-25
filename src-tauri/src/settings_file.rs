@@ -112,7 +112,7 @@ pub fn initial<T: Serialize + DeserializeOwned>(usual: T, section: &str, valid: 
 }
 
 // 파일에 적힌 값만 하나씩 덮어쓴다. 잘못 적은 값이 있어도 나머지는 살린다.
-fn merge<T: Serialize + DeserializeOwned>(mut value: T, given: &Value, valid: fn(&T) -> bool) -> T {
+pub(crate) fn merge<T: Serialize + DeserializeOwned>(mut value: T, given: &Value, valid: fn(&T) -> bool) -> T {
     for (key, item) in given.as_object().into_iter().flatten() {
         let mut next = json!(value);
         next[key] = item.clone();

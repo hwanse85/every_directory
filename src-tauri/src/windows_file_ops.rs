@@ -54,10 +54,10 @@ fn validate_source(source: &Path) -> Result<(), String> {
     for item in walkdir::WalkDir::new(source).follow_links(false) {
         let item = item.map_err(|error| error.to_string())?;
         if item.file_type().is_symlink() {
-            return Err("심볼릭 링크는 파일 작업에서 제외합니다.".into());
+            return Err(crate::operations::link_error(item.path(), "복사하거나 옮길"));
         }
         if !item.file_type().is_file() && !item.file_type().is_dir() {
-            return Err("일반 파일과 폴더만 처리할 수 있습니다.".into());
+            return Err(format!("일반 파일과 폴더만 처리할 수 있습니다: {}", item.file_name().to_string_lossy()));
         }
     }
     Ok(())
@@ -71,14 +71,19 @@ pub(crate) fn transfer(plans: &[(PathBuf, PathBuf)], moving: bool) -> Result<(),
     if plans.is_empty() {
         return Ok(());
     }
-    let plans = plans.to_vec();
+    let batch = plans.to_vec();
     // Tauri commands run on arbitrary worker threads. IFileOperation requires an STA.
-    std::thread::Builder::new()
+    let result = std::thread::Builder::new()
         .name("windows-file-operation".into())
-        .spawn(move || perform(&plans, moving))
+        .spawn(move || perform(&batch, moving))
         .map_err(|error| error.to_string())?
         .join()
-        .map_err(|_| "Windows 파일 작업 스레드가 종료되었습니다.".to_string())?
+        .map_err(|_| "Windows 파일 작업 스레드가 종료되었습니다.".to_string())?;
+    // Windows does not say which item stopped the batch. Name the first one that is not finished.
+    result.map_err(|error| match plans.iter().find(|(source, target)| fs::symlink_metadata(target).is_err() || (moving && source.exists())) {
+        Some((source, _)) => format!("{}: {error}", source.file_name().unwrap_or_default().to_string_lossy()),
+        None => error,
+    })
 }
 
 fn perform(plans: &[(PathBuf, PathBuf)], moving: bool) -> Result<(), String> {

@@ -51,7 +51,7 @@ use crate::{
 use serde_json::{json, Value};
 use std::{
     fs::{self, File},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{Read, Seek, SeekFrom},
     path::Path,
     sync::Arc,
 };
@@ -186,7 +186,7 @@ pub fn dispatch(engine: &Arc<Engine>, kind: &str, payload: Value) -> Result<Valu
                 let store=engine.store.lock().unwrap();
                 let mut map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
                 for (term, path) in hits {
-                    if let Some(id) = store.index.id_for_path(&path) {
+                    for id in store.index.ids_for_path(&path) {
                         let text = map.entry(id).or_default();
                         text.push(' ');
                         text.push_str(&term);
@@ -241,12 +241,7 @@ pub fn dispatch(engine: &Arc<Engine>, kind: &str, payload: Value) -> Result<Valu
             {
                 return Err("CSV·TXT·TSV·HTML·JSON 파일로 최대 4MB까지 저장할 수 있습니다.".into());
             }
-            let parent=destination.parent().ok_or("저장 폴더가 올바르지 않습니다.")?;
-            let mut file=tempfile::NamedTempFile::new_in(parent).map_err(|error|error.to_string())?;
-            file.write_all(content.as_bytes())
-                .map_err(|e| e.to_string())?;
-            file.as_file().sync_all().map_err(|error|error.to_string())?;
-            file.persist_noclobber(destination).map_err(|error|format!("저장하지 못했습니다. 다른 파일명을 선택해 주세요: {error}"))?;
+            transfer::save(engine, destination, |output| fs::write(output, content).map_err(|error| operations::explain(error, destination, destination)))?;
             Ok(json!({"count":1}))
         }
         "directories" => {

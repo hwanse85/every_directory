@@ -147,12 +147,13 @@ fn decode_file(source: &Path, output: &mut impl Write, tick: &mut dyn FnMut(u64)
     Err(if header.is_some() { "end 줄이 없습니다. 파일이 중간에 끊겼을 수 있습니다." } else { "begin 줄을 찾지 못했습니다. uuencode 파일이 아닙니다." }.into())
 }
 
-// 작업 하나를 끝까지 실행한다. 결과는 같은 폴더의 임시 파일에 쓴 뒤 다 되면 새 이름으로 옮긴다.
-fn run(engine: &Arc<Engine>, kind: &str, source: &Path, target: &Path, progress: &mut Progress, cancelled: &dyn Fn() -> bool) -> Result<(), String> {
+// 작업 하나를 끝까지 실행하고, 되돌릴 때 보여 줄 작업 이름을 돌려준다. 결과는 같은 폴더의 임시 폴더에 쓴 뒤 다 되면 새 이름으로 옮긴다.
+fn run(engine: &Arc<Engine>, kind: &str, source: &Path, target: &Path, progress: &mut Progress, cancelled: &dyn Fn() -> bool) -> Result<String, String> {
     let folder = target.parent().ok_or("저장할 폴더가 없습니다.")?;
-    let mut staging = tempfile::Builder::new().prefix(".ed-work-").tempfile_in(folder).map_err(|e| e.to_string())?;
+    let staging = crate::transfer::staging(folder)?;
+    let output = staging.path().join("result");
     {
-        let mut writer = BufWriter::with_capacity(1 << 16, staging.as_file_mut());
+        let mut writer = BufWriter::with_capacity(1 << 16, File::create(&output).map_err(|e| e.to_string())?);
         // 진행률 전송과 취소 확인을 한곳에서 한다.
         let mut tick = |done: u64| -> Result<(), String> {
             if cancelled() { return Err("cancelled".into()); }
@@ -163,9 +164,9 @@ fn run(engine: &Arc<Engine>, kind: &str, source: &Path, target: &Path, progress:
             if source.is_dir() {
                 // 폴더는 ZIP 하나로 묶어 그 ZIP을 인코딩한다. 디코딩하면 같은 ZIP이 나온다.
                 tick(0)?;
-                let packed = tempfile::Builder::new().prefix(".ed-work-").suffix(".zip").tempfile_in(folder).map_err(|e| e.to_string())?;
-                crate::operations::zip_sources(&[source.to_path_buf()], packed.path())?;
-                let size = packed.as_file().metadata().map_err(|e| e.to_string())?.len();
+                let packed = staging.path().join("packed.zip");
+                crate::operations::zip_sources(&[source.to_path_buf()], &packed)?;
+                let size = packed.metadata().map_err(|e| e.to_string())?.len();
                 let header = format!("{}.zip", source.file_name().unwrap_or_default().to_string_lossy());
                 let mut tick = |done: u64| -> Result<(), String> {
                     if cancelled() { return Err("cancelled".into()); }
@@ -174,7 +175,7 @@ fn run(engine: &Arc<Engine>, kind: &str, source: &Path, target: &Path, progress:
                     Ok(())
                 };
                 tick(0)?;
-                encode_file(packed.path(), &header, &mut writer, &mut tick)?;
+                encode_file(&packed, &header, &mut writer, &mut tick)?;
             } else {
                 encode_file(source, &source.file_name().unwrap_or_default().to_string_lossy(), &mut writer, &mut tick)?;
             }
@@ -183,16 +184,14 @@ fn run(engine: &Arc<Engine>, kind: &str, source: &Path, target: &Path, progress:
         }
         writer.flush().map_err(|e| e.to_string())?;
     }
-    if std::fs::symlink_metadata(target).is_ok() {
-        return Err(format!("같은 이름이 이미 있습니다: {}", target.file_name().unwrap_or_default().to_string_lossy()));
-    }
-    staging.persist_noclobber(target).map_err(|e| e.error.to_string())?;
+    crate::operations::move_unused(&output, target)?;
+    let label = undo::label(&[target.to_path_buf()], "만들기");
     let _ = crate::operations::perform(engine, |log| {
-        log.label = undo::label(&[target.to_path_buf()], "만들기");
+        log.label = label.clone();
         log.add(undo::Change::Created(target.to_path_buf()));
         Ok(json!({}))
     });
-    Ok(())
+    Ok(label)
 }
 
 // uuencode·uudecode 작업을 시작하고 작업 번호를 돌려준다. 결과 파일은 원본과 같은 폴더에 만든다.
@@ -225,12 +224,12 @@ pub fn codec_job(window: tauri::WebviewWindow, engine: State<'_, Arc<Engine>>, j
         let result = run(&engine, &action, &path, &target, &mut progress, &cancelled);
         jobs.cancelled.lock().unwrap().remove(&id);
         let (state, message) = match &result {
-            Ok(()) => ("done", String::new()),
+            Ok(_) => ("done", String::new()),
             Err(error) if error == "cancelled" => ("cancelled", String::new()),
             Err(error) => ("error", error.clone()),
         };
         let total = progress.total;
-        let _ = app.emit("ed-job", json!({"id":id,"kind":action,"name":name,"done":if state=="done"{total}else{0},"total":total,"state":state,"message":message,"output":target}));
+        let _ = app.emit("ed-job", json!({"id":id,"kind":action,"name":name,"done":if state=="done"{total}else{0},"total":total,"state":state,"message":message,"output":target,"undo":result.ok()}));
     });
     Ok(id)
 }

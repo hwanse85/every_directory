@@ -53,6 +53,20 @@ impl Store {
 // 다시 읽은 결과. 다시 읽은 상대 경로와 그 아래 항목만 든 표.
 type Gathered = Vec<(Vec<String>, Table)>;
 
+// 연결 폴더 전체를 디스크에서 읽는 작업 하나. 읽는 동안에도 파일 작업을 할 수 있게,
+// 그사이 바뀐 경로를 모아 두었다가 결과를 반영한 뒤 그곳만 다시 읽는다.
+struct Reading {
+    number: u64,
+    base: PathBuf,
+    changed: HashSet<PathBuf>,
+}
+
+// 앱을 켠 뒤 첫 화면이 뜰 시간을 주고, 꺼져 있던 동안 바뀐 파일을 찾기 시작할 때까지의 시간
+const START_DELAY: Duration = Duration::from_secs(3);
+// 변경 알림을 한데 모으는 시간. 알림이 이만큼 끊기거나, 계속 이어져도 최대 시간이 지나면 반영한다.
+const QUIET: Duration = Duration::from_millis(180);
+const LONGEST: Duration = Duration::from_secs(1);
+
 // 시작 단계. 연결 폴더 목록을 읽으면 탐색창을, 색인까지 읽으면 검색을 쓸 수 있다.
 #[derive(Default)]
 struct Startup {
@@ -79,8 +93,11 @@ pub struct Engine {
     watchers: Mutex<HashMap<String, RecommendedWatcher>>,
     // 주기 확인 스레드가 돌고 있는 네트워크 연결 폴더 id. 다시 색인해도 스레드를 하나만 둔다.
     pollers: Mutex<HashSet<String>>,
-    // 연결 폴더별 색인 변경 횟수. 잠금 밖에서 읽은 결과가 그사이 낡았는지 확인한다.
-    changes: Mutex<HashMap<String, u64>>,
+    // 새로 색인하기는 한 번에 하나씩만 한다.
+    scans: Mutex<()>,
+    // 지금 폴더 전체를 읽고 있는 작업들
+    readings: Mutex<Vec<Reading>>,
+    next_reading: AtomicU64,
     pub instance: String,
     // 색인을 읽는 동안 바뀐 경로. 다 읽으면 None이 되고, 그 뒤로는 바로 반영한다.
     waiting: Mutex<Option<Vec<PathBuf>>>,
@@ -177,8 +194,7 @@ impl Engine {
         std::thread::Builder::new().name("index-startup".into()).spawn(move || {
             if import_legacy { crate::import_legacy(&worker.data); }
             if worker.load().is_err() { return; }
-            // 첫 화면이 뜰 시간을 준 뒤에 시작한다.
-            std::thread::sleep(Duration::from_secs(3));
+            std::thread::sleep(START_DELAY);
             for root in worker.roots() {
                 if !remote(&root) { worker.reread(&root); }
             }
@@ -205,7 +221,9 @@ impl Engine {
             checkpoint_write: Mutex::new(()),
             watchers: Mutex::new(HashMap::new()),
             pollers: Mutex::new(HashSet::new()),
-            changes: Mutex::new(HashMap::new()),
+            scans: Mutex::new(()),
+            readings: Mutex::default(),
+            next_reading: AtomicU64::new(0),
             instance: Uuid::new_v4().to_string(),
             waiting: Mutex::new(Some(vec![])),
             startup: Mutex::default(),
@@ -242,7 +260,8 @@ impl Engine {
         index_file::remove_leftovers(&self.data);
         let listed = index_file::listed_roots(&self.data);
         let current = listed.is_some();
-        if let Some(roots) = listed {
+        // 항목을 읽기 전에 연결 폴더부터 알려 탐색창을 바로 쓰게 한다.
+        if let Some(roots) = listed.or_else(|| index_file::legacy_roots(&self.data)) {
             self.open_roots(roots);
         }
         // 이전 형식이나 망가진 연결 폴더 목록은 고치지 않고 오류로 알린다(사용자 설정을 잃지 않게).
@@ -256,7 +275,7 @@ impl Engine {
             Err(_) if current => return Ok(true),
             Err(error) => return Err(error),
         };
-        if !current {
+        if !self.startup.lock().unwrap().roots {
             self.open_roots(tables.iter().map(|table| table.root.clone()).collect());
         }
         let mut index = Index { tables, ..Default::default() };
@@ -411,6 +430,38 @@ impl Engine {
         });
     }
 
+    // 폴더 전체를 읽기 시작한다고 적는다. 같은 폴더를 먼저 읽던 작업에는 폴더 전체가 바뀐 것으로 남긴다.
+    fn start_reading(&self, base: &Path) -> u64 {
+        let number = self.next_reading.fetch_add(1, Ordering::SeqCst);
+        let mut readings = self.readings.lock().unwrap();
+        for other in readings.iter_mut().filter(|other| other.base == base) {
+            other.changed.insert(base.into());
+        }
+        readings.push(Reading { number, base: base.into(), changed: HashSet::new() });
+        number
+    }
+
+    // 폴더 전체 읽기를 마치고, 읽는 동안 바뀐 경로를 돌려준다.
+    fn end_reading(&self, number: u64) -> HashSet<PathBuf> {
+        let mut readings = self.readings.lock().unwrap();
+        let place = readings.iter().position(|reading| reading.number == number);
+        place.map(|at| readings.swap_remove(at).changed).unwrap_or_default()
+    }
+
+    // 바뀐 경로를 그 폴더를 읽고 있는 작업에 알린다.
+    fn note(&self, paths: &[PathBuf]) {
+        for reading in self.readings.lock().unwrap().iter_mut() {
+            reading.changed.extend(paths.iter().filter(|path| path.starts_with(&reading.base)).cloned());
+        }
+    }
+
+    // 진행 표시를 지운다. 새로 색인하는 폴더가 있으면 그 표시를 남긴다.
+    fn clear_progress(&self) {
+        if self.busy.load(Ordering::SeqCst) == 0 {
+            *self.progress.lock().unwrap() = None;
+        }
+    }
+
     // 폴더를 순회하며 표에 항목을 더하고, 읽지 못했거나 링크라서 건너뛴 수를 돌려준다.
     fn collect(&self, table: &mut Table, start: &Path) -> usize {
         let root = table.root.clone();
@@ -454,17 +505,17 @@ impl Engine {
         skipped
     }
 
-    // 새 폴더를 인덱싱하고 완료된 결과만 반영한다.
+    // 폴더 전체를 새로 색인한다. 오래 걸릴 수 있으므로 읽는 동안에는 파일 작업을 막지 않는다.
     pub fn scan(self: &Arc<Self>, payload: &Value) -> Result<Root, String> {
-        let _operation = self.operations.lock().unwrap();
+        let _scan = self.scans.lock().unwrap();
         self.busy.fetch_add(1, Ordering::SeqCst);
-        let result = self.scan_locked(payload);
+        let result = self.scan_folder(payload);
         self.busy.fetch_sub(1, Ordering::SeqCst);
-        *self.progress.lock().unwrap() = None;
+        self.clear_progress();
         result
     }
-    // 직렬 작업 안에서 폴더 전체를 갱신한다.
-    fn scan_locked(self: &Arc<Self>, payload: &Value) -> Result<Root, String> {
+    // 폴더를 처음부터 읽어 색인을 만들고, 다 읽은 결과만 반영한다.
+    fn scan_folder(self: &Arc<Self>, payload: &Value) -> Result<Root, String> {
         let existing = payload
             .get("id")
             .and_then(Value::as_str)
@@ -486,6 +537,7 @@ impl Engine {
             .roots()
             .into_iter()
             .find(|r| Path::new(&r.absolute_path) == absolute);
+        let connected = old.is_some();
         let excluded_paths=if let Some(rules)=payload.get("excludedPaths"){
             let rules:Vec<String>=serde_json::from_value(rules.clone()).map_err(|_|"제외 폴더 목록이 올바르지 않습니다.")?;
             if rules.len()>128{return Err("제외 폴더는 연결 폴더당 128개까지 지정할 수 있습니다.".into());}
@@ -518,7 +570,8 @@ impl Engine {
         }
         *self.progress.lock().unwrap() =
             Some(json!({"rootId":root.id,"count":0,"directory":root.name}));
-        let new_root = existing.is_none() && !self.roots().iter().any(|r| r.id == root.id);
+        // 감시를 먼저 시작해야 읽는 동안 바뀐 파일도 알 수 있다.
+        let reading = self.start_reading(&absolute);
         self.watch(&root);
         // 드라이브 전체를 연결했고 관리자 권한이 있으면 NTFS MFT를 한 번에 읽고, 아니면 폴더를 순회한다.
         let fast = if crate::ntfs::eligible(&absolute) {
@@ -539,16 +592,41 @@ impl Engine {
         };
         root.count = table.records.len();
         table.root = root.clone();
-        if let Err(error) = self.replace_table(&root.id, Some(table)) {
-            // 처음 연결하다 저장에 실패하면 미리 시작한 감시·주기 확인을 거둔다.
-            if new_root {
+        self.land(table, connected, reading)?;
+        Ok(root)
+    }
+
+    // 다 읽은 표에 읽는 동안 바뀐 곳을 반영해 색인에 넣는다. 파일 작업은 이때만 잠깐 기다린다.
+    fn land(self: &Arc<Self>, mut table: Table, connected: bool, reading: u64) -> Result<(), String> {
+        let root = table.root.clone();
+        let operation = self.operations.lock().unwrap();
+        let mut changed = self.end_reading(reading);
+        // 알림이 넘쳐 무엇이 바뀌었는지 모를 때는 아는 곳만 맞춰 넣고, 뒤에서 전체를 한 번 더 읽는다.
+        let again = changed.remove(Path::new(&root.absolute_path));
+        // 읽는 동안 연결을 해제했으면 되살리지 않는다.
+        let landed = if connected && self.root_by_id(&root.id).is_none() {
+            Err("색인하는 동안 연결이 해제되었습니다.".into())
+        } else {
+            self.catch_up(&mut table, &changed);
+            self.replace_table(&root.id, Some(table))
+        };
+        if let Err(error) = landed {
+            // 연결되지 않은 폴더면 미리 시작한 감시·주기 확인을 거둔다.
+            if self.root_by_id(&root.id).is_none() {
                 self.watchers.lock().unwrap().remove(&root.id);
                 self.pollers.lock().unwrap().remove(&root.id);
             }
             return Err(error);
         }
-        self.mark_changed(&root.id);
-        Ok(root)
+        drop(operation);
+        if again {
+            let engine = self.clone();
+            std::thread::spawn(move || engine.reread(&root));
+            return Ok(());
+        }
+        // 감시를 시작하지 못했으면 한 번 더 해 보고, 그래도 안 되면 연결 폴더에 이유를 남긴다.
+        self.watch(&root);
+        Ok(())
     }
 
     // 원본 파일은 남기고 연결 정보만 제거한다.
@@ -557,7 +635,6 @@ impl Engine {
         self.replace_table(id, None)?;
         self.watchers.lock().unwrap().remove(id);
         self.pollers.lock().unwrap().remove(id);
-        self.mark_changed(id);
         Ok(())
     }
 
@@ -637,12 +714,21 @@ impl Engine {
             waiting.extend_from_slice(paths);
             return Ok(());
         }
-        let gathered = self.gather(paths)?;
-        self.apply(gathered)
+        self.note(paths);
+        self.apply(self.gather(&self.roots(), paths))
     }
 
-    // 변경된 경로를 디스크에서 다시 읽는다. 색인은 바꾸지 않는다.
-    fn gather(&self, paths: &[PathBuf]) -> Result<Gathered, String> {
+    // 폴더 전체를 읽는 동안 바뀐 곳만 다시 읽어 표를 지금 디스크와 맞춘다.
+    // 낡은 모습이 잠깐이라도 검색에 나오지 않게, 표를 색인에 넣기 전에 한다.
+    fn catch_up(&self, table: &mut Table, changed: &HashSet<PathBuf>) {
+        for (relatives, fresh) in self.gather(&[table.root.clone()], &Vec::from_iter(changed.iter().cloned())) {
+            let (removed, entries) = table.diff(&relatives, &fresh);
+            table.update(removed.iter().map(String::as_str), &entries);
+        }
+    }
+
+    // 연결 폴더마다 변경된 경로를 디스크에서 다시 읽는다. 색인은 바꾸지 않는다.
+    fn gather(&self, roots: &[Root], paths: &[PathBuf]) -> Gathered {
         let paths: Vec<PathBuf> = paths
             .iter()
             .map(|path| {
@@ -665,11 +751,11 @@ impl Engine {
             })
             .collect();
         let mut gathered = vec![];
-        for root in self.roots() {
+        for root in roots {
             let base = Path::new(&root.absolute_path);
             let mut changed: Vec<PathBuf> = paths
                 .iter()
-                .filter(|p| p.starts_with(base) && !excluded(p, &self.data)&&!user_excluded(&root,p))
+                .filter(|p| p.starts_with(base) && !excluded(p, &self.data)&&!user_excluded(root,p))
                 .cloned()
                 .collect();
             if changed.is_empty() {
@@ -696,7 +782,7 @@ impl Engine {
             }
             gathered.push((relatives, table));
         }
-        Ok(gathered)
+        gathered
     }
 
     // 다시 읽은 항목과 색인을 비교해 바뀐 부분만 기록하고 반영한다.
@@ -726,45 +812,27 @@ impl Engine {
         }
         store.version += 1;
         drop(store);
-        for root in &mutation.roots {
-            self.mark_changed(&root.id);
-        }
         self.schedule_checkpoint();
         Ok(())
     }
 
     // 연결 폴더 전체를 다시 읽어 색인과 맞춘다. 읽는 동안에는 파일 작업을 막지 않고, 반영할 때만 잠깐 막는다.
     fn reread(self: &Arc<Self>, root: &Root) {
+        // 제외 폴더 등이 바뀌었을 수 있어 지금의 연결 폴더 정보로 읽는다.
+        let Some(root) = self.root_by_id(&root.id) else { return };
         let path = PathBuf::from(&root.absolute_path);
-        // 읽는 사이 같은 폴더의 색인이 바뀌었으면(파일 작업·실시간 알림) 낡은 결과로 덮지 않고 다시 읽는다.
-        for _ in 0..3 {
-            let before = self.change_count(&root.id);
-            let gathered = self.gather(std::slice::from_ref(&path));
-            // 동시에 도는 새 폴더 색인이 없을 때만 진행 표시를 지운다.
-            if self.busy.load(Ordering::SeqCst) == 0 {
-                *self.progress.lock().unwrap() = None;
-            }
-            // 읽는 도중 연결이 끊겼으면 읽지 못한 항목을 지운 것으로 처리하지 않도록 버린다.
-            let Ok(gathered) = gathered else { return };
-            if !path.is_dir() {
-                return;
-            }
-            let _operation = self.operations.lock().unwrap();
-            if self.change_count(&root.id) == before {
-                let _ = self.apply(gathered);
-                return;
-            }
+        let reading = self.start_reading(&path);
+        let mut gathered = self.gather(&[root], std::slice::from_ref(&path));
+        self.clear_progress();
+        let _operation = self.operations.lock().unwrap();
+        let changed = self.end_reading(reading);
+        // 읽는 도중 연결이 끊겼으면 읽지 못한 항목을 지운 것으로 처리하지 않도록 버린다.
+        // 같은 폴더를 더 늦게 읽기 시작한 작업이 있으면 그 결과가 더 새것이므로 맡긴다.
+        if !path.is_dir() || changed.contains(&path) {
+            return;
         }
-    }
-
-    // 연결 폴더의 색인 변경 횟수를 늘린다.
-    fn mark_changed(&self, id: &str) {
-        *self.changes.lock().unwrap().entry(id.to_owned()).or_default() += 1;
-    }
-
-    // 연결 폴더의 현재 색인 변경 횟수를 읽는다.
-    fn change_count(&self, id: &str) -> u64 {
-        self.changes.lock().unwrap().get(id).copied().unwrap_or_default()
+        gathered.iter_mut().for_each(|(_, table)| self.catch_up(table, &changed));
+        let _ = self.apply(gathered);
     }
 
     // 운영체제 변경 이벤트를 묶어 증분 갱신한다.
@@ -841,6 +909,7 @@ impl Engine {
             watchers.insert(root.id.clone(), watcher);
         }
         let engine = Arc::downgrade(self);
+        let root = root.clone();
         let root_path = PathBuf::from(&root.absolute_path);
         std::thread::spawn(move || {
             while let Ok(event) = rx.recv() {
@@ -861,19 +930,22 @@ impl Engine {
                         Err(_) => paths.push(root_path.clone()),
                     };
                 push_event(event, &mut paths);
-                while let Ok(event) = rx.recv_timeout(Duration::from_millis(180)) {
+                // 계속 쓰이는 파일(로그 등)이 있어도 다른 변경이 밀리지 않게 끝을 정해 둔다.
+                let limit = Instant::now() + LONGEST;
+                while paths.len() <= 1000 && Instant::now() < limit {
+                    let Ok(event) = rx.recv_timeout(QUIET) else { break };
                     push_event(event, &mut paths);
-                    if paths.len() > 1000 {
-                        break;
-                    }
                 }
                 paths.retain(|p| !excluded(p, &engine.data));
-                if paths.is_empty() {
-                    continue;
+                if paths.contains(&root_path) {
+                    // 알림이 넘치면 전체를 다시 읽는다. 오래 걸릴 수 있어 파일 작업을 막지 않는 방법을 쓴다.
+                    engine.reread(&root);
+                } else if !paths.is_empty() {
+                    let operation = engine.operations.lock().unwrap();
+                    let _ = engine.refresh(&paths);
+                    drop(operation);
+                    engine.clear_progress();
                 }
-                let _operation = engine.operations.lock().unwrap();
-                let _ = engine.refresh(&paths);
-                *engine.progress.lock().unwrap() = None;
             }
         });
     }
@@ -890,9 +962,14 @@ impl Engine {
     // 공유 폴더를 읽는 동안에는 파일 작업 잠금을 잡지 않고, 반영할 때만 잠깐 잡는다.
     fn poll_remote(engine: std::sync::Weak<Self>, root: Root) {
         let minimum = Duration::from_secs(crate::volumes::NETWORK_REFRESH_MINUTES as u64 * 60);
-        let mut interval = minimum;
+        // 앱이 꺼져 있던 동안의 변경은 색인을 읽은 뒤 바로 확인한다. 지금 처음 색인하는 폴더는 다음 차례부터 본다.
+        let mut interval = match engine.upgrade() {
+            Some(engine) if engine.wait_ready().is_err() => return,
+            Some(engine) if engine.root_by_id(&root.id).is_some() => START_DELAY,
+            _ => minimum,
+        };
         loop {
-            std::thread::sleep(interval);
+            std::thread::sleep(std::mem::replace(&mut interval, minimum));
             let Some(engine) = engine.upgrade() else { break };
             // 연결을 해제하면 끝낸다. 첫 색인이 아직 끝나지 않았으면 다음 차례에 확인하고,
             // 색인 중인 작업도 없는데 연결 폴더가 없으면(첫 색인 실패) 끝낸다.
@@ -1058,6 +1135,27 @@ mod startup_tests {
     }
 
     #[test]
+    fn folders_from_an_older_version_are_shown_before_its_entries_are_read() {
+        // 이전 형식은 항목까지 다 읽으려면 오래 걸린다. 항목이 망가져 끝내 읽지 못해도 연결 폴더는 먼저 연다.
+        let temp = tempfile::tempdir().unwrap();
+        let (files, data) = (temp.path().join("files"), temp.path().join("data"));
+        fs::create_dir_all(&files).unwrap();
+        fs::create_dir(&data).unwrap();
+        fs::write(files.join("원본.txt"), "내용").unwrap();
+        let root = json!({"id":"r","name":"files","absolutePath":files.canonicalize().unwrap(),"count":1,"lastIndexed":1,"skipped":0});
+        let old = |entries: Value| json!({"format":1,"snapshots":[{"root":root,"entries":entries}]}).to_string();
+        fs::write(data.join("index.json"), old(json!([{"항목":"아님"}]))).unwrap();
+        let engine = Engine::prepare(data.clone()).unwrap();
+        assert!(engine.load().is_err());
+        assert_eq!(engine.list(&Location { root_id: "r".into(), path: String::new() }).unwrap()[0].name, "원본.txt");
+        assert!(crate::dispatch(&engine, "remove", json!("r")).is_err());
+        // 정상 파일이면 항목까지 옮기고, 다음부터는 새 형식으로 읽는다.
+        fs::write(data.join("index.json"), old(json!([{"id":"r:원본.txt","rootId":"r","name":"원본.txt","path":"원본.txt","parent":"","kind":"file","extension":"txt","size":6,"modified":1}]))).unwrap();
+        assert_eq!(crate::dispatch(&Engine::new(data.clone()).unwrap(), "search", json!({"query": "원본"})).unwrap()["total"], 1);
+        assert_eq!(index_file::listed_roots(&data).unwrap().len(), 1);
+    }
+
+    #[test]
     fn broken_folder_list_is_preserved_and_reported() {
         let temp = tempfile::tempdir().unwrap();
         let data = temp.path().join("data");
@@ -1104,6 +1202,178 @@ mod startup_tests {
         let names = |engine: &Engine| { let mut names: Vec<String> = engine.store.lock().unwrap().index.entries().map(|entry| entry.path).collect(); names.sort(); names };
         engine.reread(&engine.roots()[0]);
         assert_eq!(names(&engine), vec!["업무", "업무/그대로.txt", "업무/새 파일.txt"]);
+    }
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use super::*;
+
+    // 파일 두 개와 빈 폴더 하나를 연결한 엔진
+    fn connected(temp: &Path) -> (Arc<Engine>, Root) {
+        let files = temp.join("files");
+        fs::create_dir_all(files.join("보관")).unwrap();
+        for name in ["원본.txt", "지울 파일.txt"] {
+            fs::write(files.join(name), "내용").unwrap();
+        }
+        let engine = Engine::new(temp.join("data")).unwrap();
+        let root = engine.scan(&json!({"absolutePath": files})).unwrap();
+        (engine, root)
+    }
+
+    // 색인에 든 모든 경로
+    fn paths(engine: &Engine) -> Vec<String> {
+        let mut paths: Vec<String> = engine.store.lock().unwrap().index.entries().map(|entry| entry.path).collect();
+        paths.sort();
+        paths
+    }
+
+    // 조건이 맞을 때까지 기다린다.
+    fn wait(what: &str, check: impl Fn() -> bool) {
+        let limit = Instant::now() + Duration::from_secs(20);
+        while !check() {
+            assert!(Instant::now() < limit, "시간 초과: {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    // 폴더를 다 읽었지만 아직 반영하지 않은 상태를 만든다.
+    fn read_folder(engine: &Engine, root: &Root) -> (Table, u64) {
+        let base = PathBuf::from(&root.absolute_path);
+        let reading = engine.start_reading(&base);
+        let mut table = Table::new(root.clone());
+        engine.collect(&mut table, &base);
+        (table, reading)
+    }
+
+    #[test]
+    fn file_work_does_not_wait_while_a_folder_is_indexed() {
+        let temp = tempfile::tempdir().unwrap();
+        let (engine, root) = connected(temp.path());
+        // 진행 표시를 잡아 두어 색인이 끝나지 못하게 한다.
+        let hold = engine.progress.lock().unwrap();
+        let scanning = {
+            let (engine, id) = (engine.clone(), root.id.clone());
+            std::thread::spawn(move || engine.scan(&json!({"id": id})))
+        };
+        wait("색인 시작", || engine.busy.load(Ordering::SeqCst) > 0);
+        let (tx, rx) = mpsc::channel();
+        let (worker, id) = (engine.clone(), root.id.clone());
+        std::thread::spawn(move || {
+            tx.send(crate::dispatch(&worker, "operation", json!({"action":"copy","entries":[{"rootId":id,"path":"원본.txt"}],"destination":{"rootId":id,"path":"보관"}})))
+        });
+        rx.recv_timeout(Duration::from_secs(10)).expect("색인하는 동안에도 복사가 끝난다").unwrap();
+        assert!(!scanning.is_finished());
+        drop(hold);
+        scanning.join().unwrap().unwrap();
+        assert_eq!(paths(&engine), ["보관", "보관/원본.txt", "원본.txt", "지울 파일.txt"]);
+    }
+
+    #[test]
+    fn changes_made_while_indexing_are_kept() {
+        let temp = tempfile::tempdir().unwrap();
+        let (engine, root) = connected(temp.path());
+        let (table, reading) = read_folder(&engine, &root);
+        // 이미 읽고 지나간 폴더에서 복사하고 지운다.
+        for work in [
+            json!({"action":"copy","entries":[{"rootId":root.id,"path":"원본.txt"}],"destination":{"rootId":root.id,"path":"보관"}}),
+            json!({"action":"trash","entries":[{"rootId":root.id,"path":"지울 파일.txt"}]}),
+        ] {
+            crate::dispatch(&engine, "operation", work).unwrap();
+        }
+        let version = engine.store.lock().unwrap().version;
+        engine.land(table, true, reading).unwrap();
+        assert_eq!(paths(&engine), ["보관", "보관/원본.txt", "원본.txt"]);
+        // 낡은 모습을 먼저 넣고 고치면 두 번 바뀐다. 바로잡은 결과를 한 번만 넣어야 검색에서 파일이 사라져 보이지 않는다.
+        assert_eq!(engine.store.lock().unwrap().version, version + 1);
+        // 알림이 넘쳐 무엇이 바뀌었는지 모르면 폴더 전체를 다시 읽는다. 감시를 꺼서 알림 없이도 찾는지 본다.
+        engine.watchers.lock().unwrap().clear();
+        let (table, reading) = read_folder(&engine, &root);
+        fs::write(Path::new(&root.absolute_path).join("알림 없이 생긴 파일.txt"), "1").unwrap();
+        engine.end_reading(engine.start_reading(Path::new(&root.absolute_path)));
+        engine.land(table, true, reading).unwrap();
+        wait("전체 다시 읽기", || paths(&engine).contains(&"알림 없이 생긴 파일.txt".to_owned()));
+    }
+
+    #[test]
+    fn files_restored_while_the_folder_is_reread_stay_in_the_index() {
+        let temp = tempfile::tempdir().unwrap();
+        let (engine, root) = connected(temp.path());
+        engine.watchers.lock().unwrap().clear();
+        let file = Path::new(&root.absolute_path).join("지울 파일.txt");
+        fs::remove_file(&file).unwrap();
+        engine.refresh(std::slice::from_ref(&file)).unwrap();
+        // 파일 작업이 도는 동안 폴더 전체를 다시 읽는다. 파일이 없던 때의 모습을 읽고 작업이 끝나기를 기다린다.
+        let operation = engine.operations.lock().unwrap();
+        *engine.progress.lock().unwrap() = Some(Value::Null);
+        let reading = {
+            let (engine, root) = (engine.clone(), root.clone());
+            std::thread::spawn(move || engine.reread(&root))
+        };
+        wait("폴더 읽기", || engine.progress.lock().unwrap().is_none());
+        fs::write(&file, "되살림").unwrap();
+        engine.refresh(std::slice::from_ref(&file)).unwrap();
+        let version = engine.store.lock().unwrap().version;
+        drop(operation);
+        reading.join().unwrap();
+        assert_eq!(paths(&engine), ["보관", "원본.txt", "지울 파일.txt"]);
+        assert_eq!(engine.store.lock().unwrap().version, version, "낡은 모습이 색인에 들어갔다");
+    }
+
+    #[test]
+    fn a_folder_disconnected_while_indexing_stays_disconnected() {
+        let temp = tempfile::tempdir().unwrap();
+        let (engine, root) = connected(temp.path());
+        let (table, reading) = read_folder(&engine, &root);
+        engine.remove(&root.id).unwrap();
+        assert!(engine.land(table, true, reading).is_err());
+        assert!(engine.roots().is_empty() && engine.watchers.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn files_created_all_the_time_do_not_hold_back_other_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let (engine, root) = connected(temp.path());
+        let base = PathBuf::from(&root.absolute_path);
+        let done = Arc::new(AtomicBool::new(false));
+        // 다른 프로그램이 짧은 간격으로 파일을 계속 만들어 알림이 끊기지 않는다.
+        let writer = {
+            let (base, done) = (base.clone(), done.clone());
+            std::thread::spawn(move || {
+                for number in 0.. {
+                    if done.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    fs::write(base.join(format!("기록 {number}.log")), "1").unwrap();
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+            })
+        };
+        std::thread::sleep(Duration::from_millis(400));
+        fs::write(base.join("새 문서.txt"), "1").unwrap();
+        let started = Instant::now();
+        wait("새 문서가 색인에 나타남", || paths(&engine).contains(&"새 문서.txt".to_owned()));
+        done.store(true, Ordering::SeqCst);
+        writer.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(6), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn network_folders_are_checked_right_after_start() {
+        let temp = tempfile::tempdir().unwrap();
+        let (engine, root) = connected(temp.path());
+        let data = engine.data.clone();
+        drop(engine);
+        // 저장된 연결 폴더를 네트워크 폴더로 바꾸고, 앱이 꺼져 있는 동안 다른 PC가 파일을 바꾼 것처럼 한다.
+        let list = data.join("index.json");
+        let mut saved: Value = serde_json::from_slice(&fs::read(&list).unwrap()).unwrap();
+        saved["snapshots"][0]["root"]["volume"] = json!("network");
+        write_json(&list, &saved).unwrap();
+        fs::remove_file(Path::new(&root.absolute_path).join("지울 파일.txt")).unwrap();
+        let engine = Engine::new(data).unwrap();
+        assert_eq!(engine.roots()[0].refresh_minutes, Some(crate::volumes::NETWORK_REFRESH_MINUTES));
+        assert!(paths(&engine).contains(&"지울 파일.txt".to_owned()));
+        wait("첫 확인", || paths(&engine) == ["보관", "원본.txt"]);
     }
 }
 

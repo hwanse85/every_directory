@@ -10,6 +10,8 @@ use std::{io::Write, path::Path, time::Duration};
 
 const MAGIC: &[u8] = b"EDINDEX1";
 pub const FILE: &str = "index.bin";
+// 항목을 이만큼씩 묶어 길이와 함께 적는다. 읽을 때 묶음을 나눠 여러 코어로 되살린다.
+const BLOCK: usize = 4096;
 
 // 저장 파일에서 읽은 색인. 세대와 순번은 변경 기록(index-journal.jsonl)을 이어 붙일 위치다.
 #[derive(Default)]
@@ -69,14 +71,20 @@ pub fn encode(tables: &[&Table], generation: &str, sequence: u64) -> Vec<u8> {
             put_text(&mut out, crate::table::split(&folder.path).1);
         }
         put(&mut out, table.records.len() as u64);
-        for record in &table.records {
-            put(&mut out, numbers[record.folder as usize] as u64);
-            out.push(record.flags & STORED);
-            put_text(&mut out, &record.name);
-            put(&mut out, record.size);
-            put(&mut out, record.modified);
-            put(&mut out, record.created);
-            put(&mut out, record.accessed);
+        for block in table.records.chunks(BLOCK) {
+            let start = out.len();
+            out.extend_from_slice(&[0; 4]);
+            for record in block {
+                put(&mut out, numbers[record.folder as usize] as u64);
+                out.push(record.flags & STORED);
+                put_text(&mut out, &record.name);
+                put(&mut out, record.size);
+                put(&mut out, record.modified);
+                put(&mut out, record.created);
+                put(&mut out, record.accessed);
+            }
+            let length = (out.len() - start - 4) as u32;
+            out[start..start + 4].copy_from_slice(&length.to_le_bytes());
         }
     }
     let mut crc = flate2::Crc::new();
@@ -123,18 +131,37 @@ impl<'a> Reader<'a> {
             table.add_folder(parent, &path);
         }
         let count = self.number()? as usize;
-        table.records.reserve(count.min(self.bytes.len() / 8));
-        for _ in 0..count {
-            let folder = self.number()? as u32;
-            table.folders.get(folder as usize)?;
-            let flags = self.take(1)?[0];
-            let name = self.text()?;
-            let record = Record::new(name, folder, flags, self.number()?, self.number()?, self.number()?, self.number()?);
+        let mut blocks = vec![];
+        for _ in 0..count.div_ceil(BLOCK) {
+            let length = u32::from_le_bytes(self.take(4)?.try_into().ok()?);
+            blocks.push(self.take(length as usize)?);
+        }
+        table.reserve(count.min(blocks.len() * BLOCK));
+        // 이름을 비교용 값으로 바꾸는 일이 대부분이라 묶음을 나눠 함께 한다.
+        let threads = std::thread::available_parallelism().map_or(1, |count| count.get()).min(8);
+        let records = |blocks: &[&[u8]]| blocks.iter().map(|block| Reader { bytes: block }.records()).collect::<Option<Vec<_>>>();
+        let parts = std::thread::scope(|scope| {
+            let parts: Vec<_> = blocks.chunks(blocks.len().div_ceil(threads).max(1)).map(|part| scope.spawn(move || records(part))).collect();
+            parts.into_iter().map(|part| part.join().ok().flatten()).collect::<Option<Vec<_>>>()
+        })?;
+        for record in parts.into_iter().flatten().flatten() {
+            table.folders.get(record.folder as usize)?;
             table.push_record(record);
         }
         table.settle();
         table.root.count = table.records.len();
-        Some(table)
+        (table.records.len() == count).then_some(table)
+    }
+    // 묶음 하나의 항목을 모두 읽는다.
+    fn records(&mut self) -> Option<Vec<Record>> {
+        let mut records = Vec::with_capacity(BLOCK);
+        while !self.bytes.is_empty() {
+            let folder = self.number()? as u32;
+            let flags = self.take(1)?[0];
+            let name = self.text()?;
+            records.push(Record::new(name, folder, flags, self.number()?, self.number()?, self.number()?, self.number()?));
+        }
+        Some(records)
     }
 }
 
@@ -192,13 +219,24 @@ pub fn read_legacy(data: &Path) -> Result<Saved, String> {
 struct Listing {
     format: u8,
     storage: String,
-    snapshots: Vec<Listed>,
+    snapshots: Vec<Listed<[u8; 0]>>,
 }
 
 #[derive(Serialize, Deserialize)]
-struct Listed {
+struct Listed<Entries> {
     root: Root,
-    entries: [u8; 0],
+    entries: Entries,
+}
+
+// 이전 형식의 index.json에서 연결 폴더 목록만 먼저 읽는다. 항목은 건너뛰므로 전체를 읽는 것보다 훨씬 빠르다.
+pub fn legacy_roots(data: &Path) -> Option<Vec<Root>> {
+    #[derive(Deserialize)]
+    struct Legacy {
+        format: u8,
+        snapshots: Vec<Listed<serde::de::IgnoredAny>>,
+    }
+    let legacy: Legacy = serde_json::from_slice(&std::fs::read(data.join("index.json")).ok()?).ok()?;
+    (legacy.format == 1).then(|| legacy.snapshots.into_iter().map(|item| item.root).collect())
 }
 
 // 색인과 연결 폴더 목록을 저장한다.
@@ -280,6 +318,22 @@ mod tests {
     }
 
     #[test]
+    fn large_index_is_restored_in_the_same_order() {
+        // 묶음(4,096개)을 여러 개로 나눠 여러 코어로 읽어도 항목과 순서가 그대로다.
+        let mut source = Table::new(Root { id: "r".into(), ..Default::default() });
+        for n in 0..BLOCK as u64 * 3 + 5 {
+            let folder = source.folder(&format!("부서 {}/자료", n % 9));
+            source.push_record(Record::new(&format!("보고서 {n}.HWP"), folder, 0, n, n * 3, n, 0));
+        }
+        let bytes = encode(&[&source, &table()], "g", 0);
+        let restored = decode(&bytes).unwrap().tables;
+        let entries = |table: &Table| table.records.iter().map(|record| table.entry(record)).collect::<Vec<_>>();
+        assert!(entries(&restored[0]) == entries(&source) && entries(&restored[1]) == entries(&table()));
+        assert_eq!(restored[0].find("부서 4/자료/보고서 4.HWP").unwrap().lower(), "보고서 4.hwp");
+        assert_eq!(restored[0].root.count, BLOCK * 3 + 5);
+    }
+
+    #[test]
     fn folder_listing_is_kept_for_startup_and_older_versions() {
         let temp = tempfile::tempdir().unwrap();
         let source = table();
@@ -289,9 +343,10 @@ mod tests {
         // 이전 버전의 자료형으로도 읽힌다.
         let old: DiskIndex = serde_json::from_slice(&std::fs::read(temp.path().join("index.json")).unwrap()).unwrap();
         assert_eq!((old.format, old.snapshots[0].root.id.as_str(), old.snapshots[0].entries.len()), (1, "r", 0));
-        // 이전 버전이 다시 쓴 파일은 목록으로 보지 않는다.
+        // 이전 버전이 다시 쓴 파일은 목록으로 보지 않는다. 그래도 연결 폴더는 항목보다 먼저 알 수 있다.
         crate::store::write_json(&temp.path().join("index.json"), &old).unwrap();
         assert!(listed_roots(temp.path()).is_none());
+        assert_eq!(legacy_roots(temp.path()).unwrap()[0].id, "r");
     }
 
     #[test]

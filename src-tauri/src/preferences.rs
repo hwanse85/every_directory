@@ -119,18 +119,15 @@ impl PreferenceStore {
     pub fn load(data: &std::path::Path) -> Result<Self, String> {
         let path = data.join("preferences.json");
         let mut warning = None;
+        let valid = |p: &Preferences| p.validate().is_ok();
+        // 저장한 설정이 없거나 읽을 수 없을 때 쓰는 값. 부서 기본 설정이 있으면 그 값을 따른다.
+        let usual = || crate::settings_file::initial(Preferences::default(), "preferences", valid);
         let value = match std::fs::read(&path) {
-            Ok(bytes) => match serde_json::from_slice::<Preferences>(&bytes)
-                .ok()
-                .filter(|p| p.validate().is_ok())
-            {
-                Some(p) => p,
-                None => {
-                    warning=Some("사용자 설정 파일이 손상되어 기본값을 적용했습니다. 기존 파일은 저장 전까지 유지됩니다.".into());
-                    Preferences::default()
-                }
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => crate::settings_file::initial(Preferences::default(), "preferences", |p| p.validate().is_ok()),
+            Ok(bytes) => serde_json::from_slice(&bytes).ok().filter(valid).unwrap_or_else(|| {
+                warning = Some("사용자 설정 파일이 손상되어 읽을 수 없는 값은 기본값으로 바꿨습니다. 기존 파일은 저장 전까지 유지됩니다.".into());
+                crate::settings_file::merge(usual(), &serde_json::from_slice(&bytes).unwrap_or_default(), valid)
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => usual(),
             Err(e) => return Err(e.to_string()),
         };
         Ok(Self {
@@ -174,6 +171,26 @@ mod tests {
         bad.clipboard_days = 0;
         assert!(store.save(bad).is_err());
         assert_eq!(store.value.lock().unwrap().clipboard_keyword, "clips");
+    }
+
+    // 설정 파일이 깨져도 읽을 수 있는 값은 살리고, 저장하기 전까지 원래 파일을 그대로 둔다.
+    #[test]
+    fn damaged_file_keeps_readable_values() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("preferences.json");
+        for (content, days, hidden) in [
+            (r#"{"clipboardDays":999,"showHidden":true}"#, 10, true),
+            (r#"{"clipboardDays":"열흘","showHidden":true}"#, 10, true),
+            (r#"{"clipboardDays":30,"showHidd"#, 10, false),
+            ("", 10, false),
+        ] {
+            std::fs::write(&file, content).unwrap();
+            let store = PreferenceStore::load(folder.path()).unwrap();
+            let value = store.value.lock().unwrap().clone();
+            assert_eq!((value.clipboard_days, value.show_hidden), (days, hidden), "{content}");
+            assert!(store.warning.lock().unwrap().is_some());
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), content);
+        }
     }
 
     // 이전 버전 설정 파일에 없는 검색 선택 따라가기는 꺼진 값으로 읽는다.

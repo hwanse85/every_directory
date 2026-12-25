@@ -29,6 +29,8 @@ use windows::{
 pub struct NewResult {
     pub invoked: bool,
     pub created: Vec<Location>,
+    // 되돌릴 수 있으면 작업 이름
+    pub undo: Option<String>,
 }
 // 셸을 쓰는 동안만 COM을 준비한다.
 struct Apartment;
@@ -123,8 +125,9 @@ pub fn show(
                 command.map(|_| serde_json::json!({}))
             });
             *engine.progress.lock().unwrap() = None;
-            result?;
+            let undo = result?["undo"].as_str().map(str::to_owned);
             Ok(NewResult {
+                undo,
                 invoked: true,
                 created: created
                     .iter()

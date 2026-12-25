@@ -1,8 +1,9 @@
 use crate::{
     model::{Entry, Root, SearchOptions, SearchResult},
-    query::{Item, Query},
-    table::{Record, Table, DIRECTORY, DOTTED, HIDDEN, READONLY, RECYCLED, TEMPORARY},
+    query::{squeeze, Item, Query},
+    table::{letters, Record, Table, DIRECTORY, DOTTED, HIDDEN, READONLY, RECYCLED, TEMPORARY},
 };
+use memchr::memmem::Finder;
 use regex::{Regex, RegexBuilder};
 use std::{
     cmp::{Ordering, Reverse},
@@ -346,7 +347,7 @@ struct Hit {
 struct Part<'a> {
     number: usize,
     table: &'a Table,
-    // 지금 폴더에서 찾을 때 폴더별로 그 안쪽인지 표시한 값
+    // 표의 일부 폴더에서만 찾을 때 폴더별로 찾을 곳인지 표시한 값
     scope: Option<Vec<bool>>,
     // (폴더 번호, 이름) → 같은 검색어로 자주 고른 순위
     boosts: HashMap<(u32, &'a str), usize>,
@@ -364,6 +365,8 @@ struct Scan<'a> {
     needs_content: bool,
     // 검색어를 그대로 이은 값. 이름에 통째로 있으면 앞에 둔다.
     phrase: String,
+    // phrase에서 띄어쓰기·구분 기호를 뺀 값과 그 글자 표시. 한 글자나 초성이면 비어 있다.
+    squeezed: (String, u64),
     content: &'a HashMap<String, String>,
 }
 
@@ -381,7 +384,7 @@ impl<'a> Scan<'a> {
         }
         let sensitive = options.case_sensitive && options.mode != "initials";
         let query: String = options.query.nfc().collect();
-        let mut scan = Self { options, expression: None, regex: None, sensitive, letters: vec![(0, 0)], needs_path: options.full_path, needs_content: options.search_content, phrase: String::new(), content };
+        let mut scan = Self { options, expression: None, regex: None, sensitive, letters: vec![(0, 0)], needs_path: options.full_path, needs_content: options.search_content, phrase: String::new(), squeezed: Default::default(), content };
         if options.mode == "regex" {
             let regex = RegexBuilder::new(&query).case_insensitive(!sensitive).size_limit(4_000_000).build();
             scan.regex = Some(regex.map_err(|e| format!("정규식 오류: {e}. 전후방 탐색과 역참조는 지원하지 않습니다."))?);
@@ -394,7 +397,12 @@ impl<'a> Scan<'a> {
         }
         scan.needs_path |= expression.uses_path();
         scan.needs_content |= expression.uses_content();
-        scan.phrase = expression.words().join(" ");
+        scan.phrase = normalize(&expression.words().join(" "));
+        // 초성은 이름에 그대로 적혀 있을 때만 앞에 둔다.
+        let squeezed = squeeze(&scan.phrase);
+        if squeezed.chars().nth(1).is_some() && !squeezed.contains(|c| ('ㄱ'..='ㅎ').contains(&c)) {
+            scan.squeezed = (squeezed.clone(), letters(&squeezed));
+        }
         scan.expression = Some(expression);
         Ok(scan)
     }
@@ -411,13 +419,23 @@ impl<'a> Scan<'a> {
     }
 
     // 검색어 전체가 이름에 그대로 있으면 앞에 둔다: 같음 > 앞부분 > 포함 > 그 밖(초성·경로·본문).
-    fn phrase_rank(&self, name: &str) -> u64 {
+    fn phrase_rank(&self, record: &Record) -> u64 {
         if self.phrase.is_empty() {
             return 0;
         }
-        match name.find(&self.phrase) {
-            Some(0) if [name.len(), name.rfind('.').unwrap_or(name.len())].contains(&self.phrase.len()) => 0,
-            Some(0) => 1,
+        let name = record.lower();
+        let stem = name.rfind('.').unwrap_or(name.len());
+        if let Some(at) = name.find(&self.phrase) {
+            return if at > 0 { 2 } else { u64::from(![name.len(), stem].contains(&self.phrase.len())) };
+        }
+        let (squeezed, letters) = &self.squeezed;
+        if squeezed.is_empty() || letters & !record.letters != 0 {
+            return 3;
+        }
+        // ‘계약 검토’로 찾은 ‘계약_검토.docx’처럼 띄어쓰기와 구분 기호만 다르면 같은 이름으로 본다.
+        let value = squeeze(name);
+        match value.find(squeezed) {
+            Some(0) => u64::from(![value.len(), squeeze(&name[..stem]).len()].contains(&squeezed.len())),
             Some(_) => 2,
             None => 3,
         }
@@ -463,10 +481,12 @@ impl<'a> Scan<'a> {
         let score = if let Some(regex) = &self.regex {
             (regex.is_match(name) || (self.options.full_path && regex.is_match(buffer))).then_some(0)?
         } else {
-            let content = if self.needs_content && !self.content.is_empty() { self.content.get(&part.table.id(record)).map(String::as_str) } else { None };
+            let content = if self.needs_content && !record.directory() && !self.content.is_empty() { self.content.get(&part.table.id(record)).map(String::as_str) } else { None };
             self.expression.as_ref()?.matches(&Item {
                 name,
                 path: buffer,
+                letters: record.letters,
+                path_letters: record.letters | folder.letters,
                 full_path: self.options.full_path,
                 original: &record.name,
                 directory: record.directory(),
@@ -483,7 +503,7 @@ impl<'a> Scan<'a> {
             })?
         };
         let boost = part.boosts.get(&(record.folder, &*record.name)).copied().unwrap_or(0xffff);
-        Some(self.phrase_rank(record.lower()) << 48 | (boost.min(0xffff) as u64) << 32 | score as u64)
+        Some(self.phrase_rank(record) << 48 | (boost.min(0xffff) as u64) << 32 | score as u64)
     }
 }
 
@@ -640,8 +660,7 @@ impl Index {
     ) -> Result<SearchResult, String> {
         let start = Instant::now();
         let deadline = start + limit_time;
-        let mut scan = Scan::new(options, content)?;
-        scan.phrase = normalize(&scan.phrase);
+        let scan = Scan::new(options, content)?;
         let parts = self.parts(options, boosts);
         let chunks: Vec<(&Part, usize)> = parts.iter().flat_map(|part| (0..part.table.records.len()).step_by(CHUNK).map(move |first| (part, first))).collect();
         let offset = if boosts.is_some() { 0 } else { options.offset.unwrap_or(0) };
@@ -738,18 +757,44 @@ impl Index {
                         Some(((table.folder_id(parent)?, name), *rank))
                     })
                     .collect();
-                Part { number, table, scope: folder.map(|folder| table.inside(&[folder])), boosts }
+                let scope = match folder {
+                    Some(folder) => Some(table.inside(&[folder])),
+                    None if options.root_id.is_empty() => self.own_folders(table),
+                    None => None,
+                };
+                Part { number, table, scope, boosts }
             })
             .collect()
     }
 
-    // 연결 폴더 실제 경로로 항목 id를 찾는다(Spotlight 결과를 색인 항목에 맞출 때 쓴다).
-    pub fn id_for_path(&self, path: &Path) -> Option<String> {
-        self.tables.iter().find_map(|table| {
-            let relative = path.strip_prefix(&table.root.absolute_path).ok()?.to_string_lossy().replace('\\', "/");
-            Some(format!("{}:{relative}", table.root.id))
-        })
+    // 연결 폴더 안의 폴더를 또 연결하면 같은 파일이 두 표에 든다. 한 번만 나오게, 안쪽 표에도 있는 폴더를 뺀 나머지를 표시한다.
+    // 겹친 연결 폴더가 없으면 None이다.
+    fn own_folders(&self, table: &Table) -> Option<Vec<bool>> {
+        let inner: Vec<(String, &Table)> = self
+            .tables
+            .iter()
+            .filter_map(|other| Some((relative(&table.root, Path::new(&other.root.absolute_path))?, other)))
+            .filter(|(path, other)| !path.is_empty() && !other.records.is_empty())
+            .collect();
+        let shared = |folder: &str| {
+            inner.iter().any(|(path, other)| match folder.strip_prefix(path.as_str()) {
+                Some("") => true,
+                Some(rest) => rest.strip_prefix('/').is_some_and(|rest| other.folder_id(rest).is_some()),
+                None => false,
+            })
+        };
+        (!inner.is_empty()).then(|| table.folders.iter().map(|folder| !shared(&folder.path)).collect())
     }
+
+    // 실제 경로에 해당하는 항목 id를 모두 찾는다(Spotlight 결과를 색인 항목에 맞출 때 쓴다). 연결 폴더가 겹치면 여러 개다.
+    pub fn ids_for_path<'a>(&'a self, path: &'a Path) -> impl Iterator<Item = String> + 'a {
+        self.tables.iter().filter_map(|table| Some(format!("{}:{}", table.root.id, relative(&table.root, path)?)))
+    }
+}
+
+// 연결 폴더 안의 실제 경로를 상대 경로로 바꾼다. 밖의 경로면 None이다.
+fn relative(root: &Root, path: &Path) -> Option<String> {
+    Some(path.strip_prefix(&root.absolute_path).ok()?.to_string_lossy().replace('\\', "/"))
 }
 
 // 결과 가운데 본문이 일치한 항목마다 검색어가 나온 문장을 잘라 보여 준다.
@@ -757,7 +802,8 @@ fn snippets(scan: &Scan, entries: &[Entry]) -> HashMap<String, String> {
     let Some(expression) = scan.expression.as_ref().filter(|_| scan.needs_content) else {
         return HashMap::new();
     };
-    let words = expression.content_words();
+    // 한 글자는 본문에서 찾지 않는다.
+    let words: Vec<Finder> = expression.content_words().into_iter().filter(|word| word.chars().nth(1).is_some()).map(Finder::new).collect();
     entries
         .iter()
         .filter_map(|entry| Some((entry.id.clone(), snippet(scan.content.get(&entry.id)?, &words)?)))
@@ -765,8 +811,8 @@ fn snippets(scan: &Scan, entries: &[Entry]) -> HashMap<String, String> {
 }
 
 // 본문에서 처음 나온 검색어의 앞뒤를 잘라 낸다. 띄어쓰기 자리에서 자르고 잘린 쪽에 …를 붙인다.
-fn snippet(text: &str, words: &[&str]) -> Option<String> {
-    let at = words.iter().filter(|word| word.chars().count() >= 2).filter_map(|word| text.find(word)).min()?;
+fn snippet(text: &str, words: &[Finder]) -> Option<String> {
+    let at = words.iter().filter_map(|word| word.find(text.as_bytes())).min()?;
     let from = text[..at].char_indices().rev().take(24).last().map_or(at, |(i, _)| i);
     let from = if from == 0 { 0 } else { text[from..at].find(' ').map_or(from, |space| from + space + 1) };
     let to = text[at..].char_indices().nth(90).map_or(text.len(), |(i, _)| at + i);

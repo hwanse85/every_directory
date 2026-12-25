@@ -1,10 +1,10 @@
 // 찾기 다듬기 회귀 시험: 관련도 순서, 폴더 안에서 찾기, 기간, 하이픈 없는 문서 번호, 본문과 일치한 문장, 최근 문서
 use every_directory_lib::{
-    model::{Entry, SearchOptions, SearchResult},
+    model::{Entry, Root, SearchOptions, SearchResult},
     search::Index,
 };
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::{collections::HashMap, path::Path};
 
 // "폴더/이름"과 수정 시각으로 색인 항목을 만든다. 이름에 점이 없으면 폴더다.
 fn entry(path: &str, modified: u64) -> Entry {
@@ -64,6 +64,71 @@ fn best_matches_come_first_and_newer_files_win_ties() {
     assert_eq!(initials.total, 6);
     // 열을 골라 정렬하면 그 순서를 따른다.
     assert_eq!(names(&search(&index, json!({"query": "계약", "sortBy": "modified"})))[0], "계약.hwp");
+}
+
+#[test]
+fn literal_matches_come_before_initials() {
+    // 초성만 맞는 이름이 더 최근이어도, 친 글자가 그대로 있는 이름이 정확히 일치 > 앞부분 > 포함 순서로 앞에 온다.
+    let index = index(&[
+        ("개인 약속.txt", 999),
+        ("기안 용지.xlsx", 998),
+        ("색인 ㄱㅇ 목록.txt", 3),
+        ("ㄱㅇ 색인표.txt", 2),
+        ("ㄱㅇ.txt", 1),
+    ]);
+    assert_eq!(names(&search(&index, json!({"query": "ㄱㅇ"}))), ["ㄱㅇ.txt", "ㄱㅇ 색인표.txt", "색인 ㄱㅇ 목록.txt", "개인 약속.txt", "기안 용지.xlsx"]);
+}
+
+#[test]
+fn separators_do_not_push_a_matching_name_back() {
+    // 띄어쓰기와 _ - . 만 다른 이름은 친 글자 그대로인 이름과 같은 자리에 온다.
+    let index = index(&[
+        ("검토 의견 계약.hwp", 999),
+        ("계약서 검토.hwp", 998),
+        ("변경_계약-검토 요청.hwp", 5),
+        ("계약 검토 결과.hwp", 4),
+        ("계약_검토_의견.hwp", 3),
+        ("계약_검토.docx", 2),
+        ("계약 검토.hwp", 1),
+    ]);
+    let expected = ["계약_검토.docx", "계약 검토.hwp", "계약 검토 결과.hwp", "계약_검토_의견.hwp", "변경_계약-검토 요청.hwp"];
+    assert_eq!(names(&search(&index, json!({"query": "계약 검토"})))[..5], expected);
+    assert_eq!(names(&search(&index, json!({"query": "계약검토"}))), expected);
+}
+
+#[test]
+fn overlapping_connected_folders_show_a_file_once() {
+    // 바깥 폴더(업무)와 그 안의 폴더(업무/계약)를 둘 다 연결했다. 안쪽에서는 ‘비공개’를 색인에서 뺐다.
+    let mut index = Index::default();
+    index.set_roots([("outer", "/자료/업무"), ("inner", "/자료/업무/계약")].map(|(id, path)| Root { id: id.into(), absolute_path: path.into(), ..Default::default() }));
+    let item = |root: &str, path: &str| Entry { id: format!("{root}:{path}"), root_id: root.into(), ..entry(path, 1) };
+    index.replace(vec![
+        item("outer", "계약"),
+        item("outer", "계약/용역 계약서.hwp"),
+        item("outer", "계약/2026"),
+        item("outer", "계약/2026/물품 계약서.hwp"),
+        item("outer", "계약/비공개/비공개 계약서.hwp"),
+        item("outer", "계약금/계약금 내역.xlsx"),
+        item("inner", "용역 계약서.hwp"),
+        item("inner", "2026"),
+        item("inner", "2026/물품 계약서.hwp"),
+    ]);
+    let found = |options: Value| {
+        let mut ids: Vec<String> = search(&index, options).entries.into_iter().map(|entry| entry.id).collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(found(json!({"query": "계약"})), ["inner:2026/물품 계약서.hwp", "inner:용역 계약서.hwp", "outer:계약", "outer:계약/비공개/비공개 계약서.hwp", "outer:계약금/계약금 내역.xlsx"]);
+    // 바깥 폴더를 골라 찾으면 그 안의 것을 모두 보여 준다.
+    assert_eq!(found(json!({"query": "계약서", "rootId": "outer"})).len(), 3);
+    assert_eq!(found(json!({"query": "계약서", "rootId": "outer", "folder": "계약/2026"})), ["outer:계약/2026/물품 계약서.hwp"]);
+    // Spotlight가 알려 준 파일은 겹친 연결 폴더 모두의 항목으로 본다.
+    assert_eq!(index.ids_for_path(Path::new("/자료/업무/계약/2026/물품 계약서.hwp")).collect::<Vec<_>>(), ["outer:계약/2026/물품 계약서.hwp", "inner:2026/물품 계약서.hwp"]);
+    // 안쪽 폴더를 아직 색인하지 못했으면 바깥 폴더의 것을 그대로 보여 준다.
+    let mut index = Index::default();
+    index.set_roots([("outer", "/자료/업무"), ("inner", "/자료/업무/계약")].map(|(id, path)| Root { id: id.into(), absolute_path: path.into(), ..Default::default() }));
+    index.replace(vec![item("outer", "계약/용역 계약서.hwp")]);
+    assert_eq!(search(&index, json!({"query": "계약서"})).total, 1);
 }
 
 #[test]

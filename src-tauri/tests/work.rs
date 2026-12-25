@@ -106,6 +106,28 @@ fn gathers_versions_newest_first() {
 
 // 버전이 아주 많아 고른 파일이 목록에서 잘려도 더 새 버전이 몇 개인지 알린다.
 #[test]
+fn shows_a_file_once_when_connected_folders_overlap() {
+    let desk = Desk::new(&[("계약/사업계획서_v1.hwp", "1"), ("계약/사업계획서_v2.hwp", "2"), ("보관/사업계획서_v3.hwp", "3"), ("계약/사업계획서 요약.hwp", "4")]);
+    // 연결 폴더 안의 폴더를 따로 또 연결했다.
+    let inner = desk.engine.scan(&json!({"absolutePath": desk.root.join("계약")})).unwrap().id;
+    for (id, path, names) in [
+        (&desk.id, "계약/사업계획서_v2.hwp", ["계약/사업계획서_v1.hwp", "계약/사업계획서_v2.hwp", "보관/사업계획서_v3.hwp"]),
+        (&inner, "사업계획서_v2.hwp", ["보관/사업계획서_v3.hwp", "사업계획서_v1.hwp", "사업계획서_v2.hwp"]),
+    ] {
+        let found = dispatch(&desk.engine, "versions", json!({"rootId": id, "path": path})).unwrap();
+        let mut paths: Vec<&str> = found["entries"].as_array().unwrap().iter().map(|entry| entry["path"].as_str().unwrap()).collect();
+        paths.sort();
+        assert_eq!((paths, found["total"].as_u64()), (names.to_vec(), Some(3)));
+        assert_eq!(found["similar"].as_array().unwrap().len(), 1);
+    }
+    // 전체에서 찾을 때도 한 번만 나오고, 폴더를 골라 찾으면 그 폴더의 것으로 나온다.
+    let search = |options: serde_json::Value| dispatch(&desk.engine, "search", options).unwrap();
+    assert_eq!(search(json!({"query": "사업계획서"}))["total"], 4);
+    assert_eq!(search(json!({"query": "사업계획서", "rootId": desk.id}))["total"], 4);
+    assert_eq!(search(json!({"query": "사업계획서", "rootId": inner}))["total"], 3);
+}
+
+#[test]
 fn counts_newer_versions_beyond_the_list() {
     let files: Vec<(String, u64)> = (1..=230).map(|number| (format!("일지_v{number}.txt"), 231 - number)).collect();
     let desk = Desk::new(&files.iter().map(|(name, _)| (name.as_str(), "일지")).collect::<Vec<_>>());

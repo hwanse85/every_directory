@@ -3,60 +3,100 @@ use crate::{
     model::{Entry, Location},
     search::normalize,
     store::Engine,
-    table::{extension, letters, TEMPORARY},
+    table::{extension, letters, Record, Table, TEMPORARY},
 };
 use chrono::{Datelike, NaiveDate};
-use regex::Regex;
+use regex::{Captures, Regex};
 use serde_json::{json, Value};
-use std::{path::Path, sync::LazyLock};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+    path::{Path, PathBuf},
+    sync::LazyLock,
+};
+use unicode_normalization::UnicodeNormalization;
 
 // 한 번에 보여 주는 버전 수
 const LIMIT: usize = 200;
+// 이름이 비슷해 확인이 필요한 파일을 보여 주는 수
+const SIMILAR: usize = 10;
 // 형식이 달라도 같은 문서로 보는 확장자 묶음. PDF는 어느 묶음이든 함께 보여 준다.
 const FAMILIES: [&str; 4] = ["hwp hwpx hwt doc docx docm odt rtf", "xls xlsx xlsm xlsb csv ods cell", "ppt pptx pptm pps ppsx odp show", "dwg dxf dgn"];
-// 이름 앞뒤에서 떼어 내는 날짜: 2026-03-01 · 20260301 · 260301 · 26.3.1 · 2026년 3월 1일
-const DATE: &str = r"(?:(?:19|20)\d{2}[-_. ]?(?:0[1-9]|1[0-2])[-_. ]?(?:0[1-9]|[12]\d|3[01])|[123]\d(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])|(?:20)?\d{2}[-.]\d{1,2}[-.]\d{1,2}|(?:(?:20)?\d{2}년\s*)?\d{1,2}월\s*\d{1,2}일)";
+// 날짜 표기
+const DATE: &str = concat!(
+    r"(?:(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])",                                   // 20260301
+    r"|(?:19|20)\d{2}_(?:0[1-9]|1[0-2])_(?:0[1-9]|[12]\d|3[01])",                                   // 2026_03_01
+    r"|[123]\d(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])",                                            // 260301
+    r"|(?:19|20)?\d{2}- ?(?:1[0-2]|0?[1-9])- ?(?:3[01]|[12]\d|0?[1-9])",                            // 2026-03-01
+    r"|(?:19|20)?\d{2}\. ?(?:1[0-2]|0?[1-9])\. ?(?:3[01]|[12]\d|0?[1-9])",                          // 26.3.1 · 2026. 3. 1
+    r"|(?:(?:19|20)?\d{2}년\s*)?(?:1[0-2]|0?[1-9])월\s*(?:3[01]|[12]\d|0?[1-9])일)",                 // 2026년 3월 1일
+);
 // 버전·상태 표시. 구분자 없이 한글 바로 뒤에 붙어 있어도 표시로 본다.
-const MARK: &str = r"(?:v|ver|version|rev)[. ]?\d+(?:\.\d+)*[a-z]?|[(\[]\d{1,3}[)\]]|(?:사본|복사본|copy)[\s(]*\d*|(?:최*종|최최종)\s*(?:수정)?(?:본|안|판)?\d*|수정\s*(?:본|안|최종본?)\d*|(?:개정|검토|보완|확정|초|교정)(?:본|안|판)\d*|(?:제?\d{1,2}차)\s*(?:수정|검토|보완|개정|초|제출)*(?:본|안)?|final|draft";
-// 구분자가 앞에 있을 때만 표시로 보는 말. ‘계약 변경’처럼 문서 이름의 일부일 수 있는 말은 밑줄·괄호 뒤에서만 뗀다.
-const LOOSE: &str = r"r\d{1,3}|수정|최신|백업|backup|bak|old|new|구버전|신버전";
-const STRICT: &str = r"검토|보완|개정|변경|확정|완료|완성|제출|배포|회신|승인|결재|서명|날인|작성|수정중|작성중|검토중|제출용|배포용|인쇄용|원본";
+const MARK: &str = concat!(
+    r"(?:v|ver|version|rev)[. ]?\d+(?:\.\d+)*[a-z]?|rev[. ]?[a-z]",                                 // v2 · Rev.3 · Rev.A
+    r"|[(\[]\d{1,3}[)\]]|(?:의\s*)?(?:사본|복사본|copy)[\s(]*\d*",                                   // (1) · 복사본 (2)
+    r"|(?:(?:이게|진짜|찐|정말|레알|리얼)[\s_]*)*최+종(?:본|안|판)?\d*",                              // 최종2 · 최최종 · 진짜진짜 최종본
+    r"|재?수정(?:본|안|판)\d*|재?수정\d+|초안\d*|(?:final|draft)\d*",                                // 수정본 · 수정2 · 초안
+    r"|(?:개정|검토|보완|확정|교정|완성|제출|배포|승인|서명|날인|결재|스캔|인쇄)(?:본|안|판)\d*",      // 확정안 · 제출본
+    r"|(?:개정\s*)?제?\d{1,2}[차판]\s*(?:수정|검토|보완|개정|초|제출|최종)*(?:본|안)?",                // 2차 수정 · 제3판
+);
+// 구분자가 앞에 있을 때만 표시로 보는 말
+const LOOSE: &str = r"r\d{1,3}|재?수정|최신(?:본|판|버전)?|(?:백업|backup|bak|old|new)\d*|구버전|신버전|복사|마지막(?:본|안)?\d*";
+// 밑줄·괄호 뒤에서만 떼는 말. ‘계약 변경’처럼 문서 이름의 일부일 수 있다.
+const STRICT: &str = concat!(
+    r"(?:재?검토|보완|개정|변경|확정|완성|재?제출|배포|회신|승인|결재|서명|날인|직인|재?작성|재?수정|발송|송부|공유|인쇄|출력|스캔|교정|편집|취합)(?:본|안|판|용|중|완료|완|요청)?\d*",
+    r"|(?:회의|발표|보고|내부|외부|대외|고객|보관|참고|게시)용|(?:작업|진행)중|완료?|원본|임시(?:저장)?|[가시]안\d*|진짜|찐|정말|이게",
+    r"|(?:재?검토|수정|보완|피드백|지적|자문)?\s*(?:의견|사항|내용)?\s*반영(?:본|안|중|완료)?\d*",       // 검토의견 반영
+    r"|(?:팀장|부장|과장|차장|실장|처장|본부장|센터장|소장|원장|대리|주임|이사|상무|전무|사장)(?:님)?\s*(?:검토|수정|의견|확인|피드백|승인|지시|요청|보완)(?:본|안|사항|내용|반영|완료)*", // 팀장님 검토
+);
 
-// 이름 끝의 표시 하나. 1: 구분자, 2: 한글 뒤에 붙어도 되는 표시, 3: 구분자가 있어야 하는 표시, 4: 밑줄·괄호 뒤에서만 인정하는 표시
-static TAIL: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"([\s_\-.,+~·(\[]*)(?:({DATE}(?:[-_ ]\d{{4}}(?:\d{{2}})?)?|{MARK})|({LOOSE})|({STRICT}))[\s)\]]*$")).unwrap());
-// ‘보고서_0315’처럼 한글 이름 뒤의 월일 네 자리
-static MONTH_DAY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[가-힣]([\s_(]+)((?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01]))[\s)]*$").unwrap());
-// 이름 앞의 날짜와 ‘[최종]’ 같은 표시
-static HEAD: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"^(?:{DATE}[\s_\-.]+|[(\[](?:{DATE}|{MARK}|{LOOSE}|{STRICT})[)\]][\s_\-.]*|(?:최종|수정|초안|사본|복사본)[_\-]+)")).unwrap());
+// 이름 끝의 표시 하나. day는 0301 · 3.1처럼 날짜일 수도 번호일 수도 있는 숫자다.
+static TAIL: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?i)(?P<gap>[\s_\-.,+~·(\[]*)(?:(?P<date>{DATE})(?:[-_ ]\d{{4}}(?:\d{{2}})?)?|(?P<mark>{MARK})|(?P<loose>{LOOSE})|(?P<strict>{STRICT})|(?P<day>(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])|\d{{1,2}}\.\d{{1,2}}))[\s)\].]*$")).unwrap());
+// 이름 앞의 날짜와 ‘[최종]’ · ‘사본 - ’ 같은 표시
+static HEAD: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?i)^(?:{DATE}[\s_\-.]+|[(\[](?:{DATE}|{MARK}|{LOOSE}|{STRICT})[)\]][\s_\-.]*|(?:(?:진짜|찐)?최+종|수정|초안|사본|복사본)\d*\s*[_\-]+\s*|(?:사본|복사본|copy of)\s+)")).unwrap());
+// 두 자리 연도로 적은 날짜: 260301 · 26.3.1 · 26년 3월 1일
+static SHORT_YEAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\d{2})(?:\d{4}$|\D+\d{1,2}\D+\d)").unwrap());
+// v20260301처럼 날짜 앞에 붙은 버전 표시
+static VERSION_WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(?:^|[^a-z0-9])(?:v|ver|version|rev)\.?$").unwrap());
+
+// 날짜처럼 보여도 문서 번호의 일부(4500260301 · A-260301)일 수 있는지 앞 글자로 판단한다.
+fn numbered(before: &str, date: &str) -> bool {
+    let joined = before.ends_with(|c: char| c.is_ascii_alphanumeric()) && !VERSION_WORD.is_match(before);
+    joined || SHORT_YEAR.is_match(date) && before.strip_suffix('-').is_some_and(|rest| rest.ends_with(|c: char| c.is_ascii_alphanumeric()))
+}
+
+// 이름 끝의 표시 하나를 떼어 낸다. 표시가 아니면 None이다.
+fn strip(rest: &str) -> Option<&str> {
+    let found = TAIL.captures(rest)?;
+    let (gap, before) = (&found["gap"], &rest[..found.get(0)?.start()]);
+    let last = before.chars().last()?;
+    let fits = if let Some(date) = found.name("date") {
+        !numbered(&rest[..date.start()], date.as_str())
+    } else if let Some(mark) = found.name("mark") {
+        // dev2 · ABC1처럼 영문·숫자에 바로 붙은 글자는 이름의 일부다.
+        !gap.is_empty() || !last.is_ascii_alphanumeric() || mark.as_str().starts_with(['(', '['])
+    } else if found.name("loose").is_some() {
+        !gap.is_empty()
+    } else if found.name("strict").is_some() {
+        gap.contains(['_', '-', '(', '['])
+    } else {
+        // 0301은 한글 이름 뒤에서만, 3.1은 밑줄·괄호 뒤에서만 날짜로 본다. ‘그림 3.1’은 번호다.
+        let near = if found["day"].contains('.') { "_([" } else { "_([ " };
+        ('가'..='힣').contains(&last) && gap.contains(|c| near.contains(c))
+    };
+    // 앞에도 표시가 있으면 이어서 적은 표시로 본다: 최종 확정 · v2최종 · v2_0301
+    (fits || strip(before).is_some()).then_some(before)
+}
 
 // 확장자를 뺀 이름에서 버전·날짜·사본 표시를 떼어 낸 문서 이름을 구한다.
 fn title(stem: &str) -> String {
+    let named = |rest: &str| key(rest).chars().count() >= 2;
     let mut rest = stem;
-    loop {
-        let next = if let Some(found) = MONTH_DAY.captures(rest) {
-            &rest[..found.get(1).unwrap().start()]
-        } else if let Some(found) = TAIL.captures(rest) {
-            let separator = &found[1];
-            let before = &rest[..found.get(0).unwrap().start()];
-            // dev2·ABC1처럼 영문·숫자에 바로 붙은 글자는 이름의 일부다.
-            let attached = separator.is_empty() && (found.get(2).is_none() || before.chars().last().is_none_or(|c| c.is_ascii_alphanumeric()));
-            if attached || (found.get(4).is_some() && !separator.contains(['_', '-', '(', '['])) {
-                break;
-            }
-            before
-        } else {
-            break;
-        };
-        if key(next).chars().count() < 2 {
-            break;
-        }
+    while let Some(next) = strip(rest).filter(|next| named(next)) {
         rest = next;
     }
-    while let Some(found) = HEAD.find(rest) {
-        if key(&rest[found.end()..]).chars().count() < 2 {
-            break;
-        }
-        rest = &rest[found.end()..];
+    while let Some(next) = HEAD.find(rest).map(|found| &rest[found.end()..]).filter(|next| named(next)) {
+        rest = next;
     }
     rest.trim_matches(|c: char| c.is_whitespace() || "_-.,+~·".contains(c)).to_owned()
 }
@@ -66,7 +106,7 @@ fn key(title: &str) -> String {
     title.chars().filter(|c| c.is_alphanumeric()).collect()
 }
 
-// 확장자를 뺀 소문자 이름
+// 확장자를 뺀 이름
 fn stem(name: &str, directory: bool) -> &str {
     match extension(name) {
         "" => name,
@@ -88,34 +128,49 @@ fn related(first: &str, second: &str) -> bool {
 }
 
 // 고른 파일과 같은 문서의 버전을 연결 폴더 전체와 지금 폴더에서 찾아 최신순으로 돌려준다.
+// 문서 이름 뒤에 다른 말이 더 붙어 같은 문서인지 알 수 없는 파일은 similar에 따로 담는다.
 pub fn list(engine: &Engine, location: &Location) -> Result<Value, String> {
     let chosen = crate::quick_access::entry(engine, location)?;
     let directory = chosen.kind == "directory";
-    let title = title(&normalize(stem(&chosen.name, directory)));
-    let key = key(&title);
+    let title = title(&stem(&chosen.name, directory).nfc().collect::<String>());
+    let key = key(&normalize(&title));
     let bits = letters(&key);
-    // 표시를 떼기 전에도 문서 이름의 글자는 차례대로 들어 있으므로, 그런 이름만 자세히 비교한다.
-    let same = |name: &str, folder: bool, extension: &str| {
-        folder == directory && (directory || related(&chosen.extension, extension)) && {
-            let stem = stem(name, folder);
-            self::key(stem).contains(&key) && self::key(&self::title(stem)) == key
+    // 같은 문서면 Some(true), 이름만 비슷하면 Some(false)다. 표시를 떼기 전에도 문서 이름의 글자는 차례대로 들어 있으므로, 그런 이름만 자세히 비교한다.
+    let compare = |name: &str, folder: bool, extension: &str| {
+        if folder != directory || !(directory || related(&chosen.extension, extension)) {
+            return None;
         }
+        let stem = stem(name, folder);
+        if !self::key(stem).contains(&key) {
+            return None;
+        }
+        let other = self::key(&self::title(stem));
+        other.starts_with(&key).then_some(other == key)
     };
     let mut found: Vec<Entry> = vec![];
-    {
+    let similar: Vec<Entry> = {
         let store = engine.store.lock().unwrap();
+        let mut near: Vec<(&Table, &Record)> = vec![];
         for table in &store.index.tables {
             for record in &table.records {
-                if record.flags & TEMPORARY == 0 && bits & !record.letters == 0 && same(record.lower(), record.directory(), record.extension()) {
-                    found.push(table.entry(record));
+                if record.flags & TEMPORARY != 0 || bits & !record.letters != 0 {
+                    continue;
+                }
+                match compare(record.lower(), record.directory(), record.extension()) {
+                    Some(true) => found.push(table.entry(record)),
+                    Some(false) => near.push((table, record)),
+                    None => {}
                 }
             }
         }
-    }
+        near.sort_by_key(|(table, record)| (std::cmp::Reverse(record.modified), table.root.id != chosen.root_id));
+        let mut seen = HashSet::new();
+        near.iter().filter(|(table, record)| seen.insert(table.file(record))).take(SIMILAR).map(|(table, record)| table.entry(record)).collect()
+    };
     // 방금 만들었거나 색인하지 않은 폴더의 파일도 빠지지 않게 지금 폴더는 디스크에서 읽는다.
     let folder = Location { root_id: chosen.root_id.clone(), path: chosen.parent.clone() };
     for entry in engine.list(&folder).unwrap_or_default() {
-        if !crate::visibility::temporary(&entry.name) && same(&normalize(&entry.name), entry.kind == "directory", &entry.extension) {
+        if !crate::visibility::temporary(&entry.name) && compare(&normalize(&entry.name), entry.kind == "directory", &entry.extension) == Some(true) {
             found.retain(|old| old.id != entry.id);
             found.push(entry);
         }
@@ -123,21 +178,45 @@ pub fn list(engine: &Engine, location: &Location) -> Result<Value, String> {
     if found.iter().all(|entry| entry.id != chosen.id) {
         found.push(chosen.clone());
     }
+    // 연결 폴더가 겹치거나 ‘이 PC’에서 고르면 같은 파일이 두 번 나온다. 고른 파일이 있는 쪽의 것을 남긴다.
+    let mut bases: HashMap<String, PathBuf> = HashMap::new();
+    let mut file = |entry: &Entry| {
+        let base = || engine.root_by_id(&entry.root_id).map(|root| crate::file_clipboard::path_text(Path::new(&root.absolute_path)).into()).unwrap_or_default();
+        bases.entry(entry.root_id.clone()).or_insert_with(base).join(&entry.path)
+    };
+    found.sort_by_key(|entry| entry.root_id != chosen.root_id);
+    let mut seen = HashSet::new();
+    found.retain(|entry| seen.insert(file(entry)));
     found.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| b.name.cmp(&a.name)));
     let total = found.len();
     // 고른 파일보다 최근에 고친 버전 수. 목록을 자르기 전에 센다.
     let newer = found.iter().position(|entry| entry.id == chosen.id).unwrap_or(0);
     found.truncate(LIMIT);
-    Ok(json!({"title": title, "entries": found, "total": total, "newer": newer}))
+    Ok(json!({"title": title, "entries": found, "total": total, "newer": newer, "similar": similar}))
 }
 
-// 이름 속 버전 번호(마지막 것): v2 · Ver 1.2 · Rev.3 · R1
-static NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(?:^|[^a-z0-9])(?:v|ver|version|rev|r)[. ]?(\d{1,4}(?:\.\d{1,4})*)(?:$|[^0-9a-z])").unwrap());
-// 3차 수정 · 2차안. ‘3차원’처럼 다른 낱말이면 쓰지 않는다.
-static ROUND: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\d{1,3})\s*차(?:\s*(?:수정|검토|보완|개정|초안|제출|본|안)|$|[^가-힣])").unwrap());
+// 이름 속 버전 번호: v2 · Ver 1.2 · Rev.3 · R1
+static NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(?:^|[^a-z0-9])(?:v|ver|version|rev|r)[. ]?(\d{1,4}(?:\.\d{1,4})*)").unwrap());
+// 도면의 Rev.A
+static LETTER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(?:^|[^a-z0-9])rev[. ]?([a-y])(?:$|[^0-9a-z])").unwrap());
+// 3차 수정 · 2차안 · 제3판. ‘3차원’처럼 다른 낱말이면 쓰지 않는다.
+static ROUND: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\d{1,3})\s*([차판])(?:\s*(?:수정|검토|보완|개정|초안|제출|최종|본|안)|$|[^가-힣])").unwrap());
+// 최종2 · 수정본3 · final2
+static ENDING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(?:최종|수정|초안|검토|보완|개정|확정|시안|final|draft)(?:본|안|판)?(\d{1,3})(?:$|[^0-9a-z가-힣])").unwrap());
 // 이름 끝의 (2)
 static COUNT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[(\[](\d{1,3})[)\]]\s*$").unwrap());
 static ANY_DATE: LazyLock<Regex> = LazyLock::new(|| Regex::new(DATE).unwrap());
+// ‘보고서_0315’처럼 이름 끝에 적은 월일 네 자리
+static MONTH_DAY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:^|[가-힣])[\s_(]+((?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01]))[\s)]*$").unwrap());
+
+// 이름 속의 날짜들. 문서 번호·전화번호·프로그램 버전일 수 있는 숫자는 빼므로, 새 이름을 지을 때 번호를 바꾸지 않는다.
+fn dates(text: &str, today: NaiveDate) -> impl Iterator<Item = Range<usize>> + '_ {
+    ANY_DATE.find_iter(text).filter(move |found| {
+        // 두 자리 연도는 최근 10년 안일 때만 날짜로 본다(10.3.1은 프로그램 버전일 때가 많다).
+        let recent = SHORT_YEAR.captures(found.as_str()).is_none_or(|year| (-1..=10).contains(&(today.year() - 2000 - year[1].parse::<i32>().unwrap_or(0))));
+        recent && !text[found.end()..].starts_with(|c: char| c.is_ascii_digit()) && !numbered(&text[..found.start()], found.as_str())
+    }).map(|found| found.range())
+}
 
 // 같은 폴더에서 앞부분(prefix)이 같은 이름들의 번호 가운데 가장 큰 값. unit은 번호 바로 뒤에 와야 하는 글자다.
 fn largest(prefix: &str, unit: Option<char>, siblings: &[String]) -> u64 {
@@ -177,34 +256,51 @@ fn today_like(old: &str, today: NaiveDate) -> String {
     out + rest
 }
 
+// 이름 속 마지막 날짜를 오늘로 바꾼다. 날짜가 없으면 None이다.
+fn renew(text: &str, today: NaiveDate) -> Option<String> {
+    let range = dates(text, today).last().or_else(|| MONTH_DAY.captures(text)?.get(1).map(|found| found.range()))?;
+    Some(format!("{}{}{}", &text[..range.start], today_like(&text[range.clone()], today), &text[range.end..]))
+}
+
+// Rev.A의 다음 글자. 같은 폴더에 Rev.C까지 있으면 D로 만든다.
+fn next_letter(stem: &str, siblings: &[String]) -> Option<String> {
+    let letter = LETTER.captures_iter(stem).last()?.get(1)?;
+    let prefix = normalize(&stem[..letter.start()]);
+    let used = siblings.iter().filter_map(|name| {
+        let mut rest = name.strip_prefix(prefix.as_str())?.chars();
+        let used = rest.next().filter(char::is_ascii_lowercase)?;
+        (!rest.next().is_some_and(|c| c.is_ascii_alphanumeric())).then_some(used)
+    });
+    let last = used.chain(letter.as_str().to_ascii_lowercase().chars()).max().filter(|last| *last < 'z')?;
+    let next = (last as u8 + 1) as char;
+    let next = if letter.as_str().starts_with(|c: char| c.is_ascii_uppercase()) { next.to_ascii_uppercase() } else { next };
+    Some(format!("{}{next}{}", &stem[..letter.start()], &stem[letter.end()..]))
+}
+
 // 다음 버전 이름(확장자 제외). 버전 번호가 있으면 하나 올리고 그 뒤의 날짜를 오늘로 바꾼다.
 // 번호가 없으면 날짜를 오늘로 바꾸고, 날짜도 없거나 이미 오늘이면 _v2를 붙인다.
 // siblings는 같은 폴더의 소문자 이름들이다. v2를 골라도 v5가 이미 있으면 v6을 만든다.
 fn next_stem(stem: &str, today: NaiveDate, siblings: &[String]) -> String {
-    let number = NUMBER.captures_iter(stem).last().map(|found| (found, None))
-        .or_else(|| ROUND.captures_iter(stem).last().map(|found| (found, Some('차'))))
+    // v20260301의 2026처럼 뒤에 글자가 이어지는 숫자는 번호가 아니다.
+    let whole = |found: &Captures| !stem[found.get(0).unwrap().end()..].starts_with(|c: char| c.is_ascii_alphanumeric());
+    let number = NUMBER.captures_iter(stem).filter(whole).last().map(|found| (found, None))
+        .or_else(|| ROUND.captures_iter(stem).last().map(|found| { let unit = found[2].chars().next(); (found, unit) }))
+        .or_else(|| ENDING.captures_iter(stem).last().map(|found| (found, None)))
         .or_else(|| COUNT.captures(stem).map(|found| (found, Some(')'))));
     if let Some((number, unit)) = number.and_then(|(found, unit)| Some((found.get(1)?, unit))) {
         // 1.2처럼 나뉜 번호는 마지막 자리만 올린다. 앞자리 0은 그대로 둔다(09 → 10, 007 → 008).
         let start = number.start() + number.as_str().rfind('.').map_or(0, |at| at + 1);
-        let (before, digits) = (&stem[..start], &stem[start..number.end()]);
+        let (before, digits, after) = (&stem[..start], &stem[start..number.end()], &stem[number.end()..]);
         let next = digits.parse().unwrap_or(0).max(largest(before, unit, siblings)) + 1;
-        let after = ANY_DATE.replace(&stem[number.end()..], |found: &regex::Captures| today_like(&found[0], today));
-        return format!("{before}{next:0width$}{after}", width = digits.len());
+        return format!("{before}{next:0width$}{}", renew(after, today).unwrap_or(after.to_owned()), width = digits.len());
     }
-    let date = ANY_DATE.find_iter(stem).last().map(|found| found.range()).or_else(|| MONTH_DAY.captures(stem).and_then(|found| found.get(2)).map(|found| found.range()));
-    if let Some(range) = date {
-        let next = format!("{}{}{}", &stem[..range.start], today_like(&stem[range.clone()], today), &stem[range.end..]);
-        if next != stem {
-            return next;
-        }
-    }
-    format!("{stem}_v2")
+    next_letter(stem, siblings).or_else(|| renew(stem, today).filter(|next| next != stem)).unwrap_or_else(|| format!("{stem}_v2"))
 }
 
 // 비어 있는 다음 버전 이름을 찾는다. v3이 이미 있으면 v4를 쓴다.
 pub fn next_name(source: &Path, today: NaiveDate) -> Result<String, String> {
-    let name = source.file_name().ok_or("파일명이 없습니다.")?.to_string_lossy().into_owned();
+    // 맥에서 만든 이름은 한글 자모가 나뉘어 있어, 합친 뒤에야 ‘3월’ · ‘2차’를 읽을 수 있다.
+    let name: String = source.file_name().ok_or("파일명이 없습니다.")?.to_string_lossy().nfc().collect();
     let mut current = stem(&name, source.is_dir()).to_owned();
     let extension = &name[current.len()..];
     let siblings: Vec<String> = std::fs::read_dir(source.parent().ok_or("상위 폴더가 없습니다.")?)
@@ -215,7 +311,7 @@ pub fn next_name(source: &Path, today: NaiveDate) -> Result<String, String> {
     for _ in 0..1000 {
         current = next_stem(&current, today, &siblings);
         let next = format!("{current}{extension}");
-        crate::operations::validate_name(&next)?;
+        crate::operations::derived_name(&next)?;
         if std::fs::symlink_metadata(source.with_file_name(&next)).is_err() {
             return Ok(next);
         }
@@ -227,45 +323,75 @@ pub fn next_name(source: &Path, today: NaiveDate) -> Result<String, String> {
 mod tests {
     use super::*;
 
-    // 이름에서 떼어 낸 문서 이름이 같은지 본다.
-    fn same(names: &[&str]) {
-        let keys: Vec<String> = names.iter().map(|name| key(&title(&normalize(name)))).collect();
-        assert!(keys.windows(2).all(|pair| pair[0] == pair[1]), "{:?}", names.iter().zip(&keys).collect::<Vec<_>>());
+    // 비교할 때 쓰는 문서 이름
+    fn document(name: &str) -> String {
+        key(&title(&normalize(name)))
     }
 
     #[test]
     fn versions_of_one_document_share_a_title() {
-        same(&[
-            "사업계획서", "사업계획서_v1", "사업계획서 v1.2", "사업계획서v3", "사업계획서_Ver.2", "사업계획서-rev3", "사업계획서_최종", "사업계획서최종본",
-            "사업계획서_최종_수정", "사업계획서_최종수정", "사업계획서_진짜최종".replace("진짜", "최").as_str(), "사업계획서(1)", "사업계획서 (2)", "사업계획서 사본", "사업계획서 - 복사본 (3)",
-            "사업계획서_20260301", "사업계획서_260301", "사업계획서 2026-03-01", "사업계획서_0315", "사업계획서(0315)", "20260301_사업계획서", "[최종] 사업계획서",
-            "사업 계획서_2차 수정", "사업계획서_3차안", "사업계획서_검토", "사업계획서(제출용)", "사업계획서_20260301_1530", "사업계획서_v2_20260301_최종(2)", "사업계획서 초안", "사업계획서_draft", "사업계획서_FINAL",
-        ]);
+        for name in [
+            "사업계획서_v1", "사업계획서 v1.2", "사업계획서v3", "사업계획서_Ver.2", "사업계획서-rev3", "사업계획서_Rev.A", "사업계획서_v20260301", "사업계획서_R1", "사업계획서_v2b",
+            // 최종의 여러 표기
+            "사업계획서_최종", "사업계획서최종본", "사업계획서_최종2", "사업계획서_최최종", "사업계획서_진짜최종", "사업계획서_진짜진짜최종", "사업계획서진짜최종", "사업계획서_진짜_최종", "사업계획서_최종진짜", "사업계획서_찐최종", "사업계획서_최종_진짜최종",
+            "사업계획서_최종_수정", "사업계획서_최종수정", "사업계획서_최종수정본", "사업계획서_최종_수정2", "사업계획서_최종(수정)", "사업계획서_최종(수정2)", "사업계획서_최종 확정", "사업계획서_최종_최종", "사업계획서_이게진짜최종", "사업계획서_마지막", "사업계획서_v2최종",
+            "사업계획서_final", "사업계획서_FINAL2", "사업계획서_final_v2", "사업계획서_final(1)", "사업계획서_draft",
+            // 고친 표시
+            "사업계획서_수정", "사업계획서_수정1", "사업계획서 수정2", "사업계획서_수정본2", "사업계획서수정본", "사업계획서_재수정", "사업 계획서_2차 수정", "사업계획서_3차안", "사업계획서_1차수정본", "사업계획서_제3판", "사업계획서 초안", "사업계획서_초안2",
+            "사업계획서_검토", "사업계획서_검토중", "사업계획서_검토완료", "사업계획서_검토의견 반영", "사업계획서_의견반영", "사업계획서_팀장님 검토", "사업계획서_부장님수정", "사업계획서_작성중",
+            // 쓰임새
+            "사업계획서(제출용)", "사업계획서_제출용_최종", "사업계획서_제출본", "사업계획서_인쇄용", "사업계획서_보고용", "사업계획서_배포본", "사업계획서_서명본", "사업계획서_원본", "사업계획서_백업2", "사업계획서_old", "사업계획서_최신버전",
+            // 사본
+            "사업계획서(1)", "사업계획서 (2)", "사업계획서 사본", "사업계획서의 사본", "사업계획서 - 복사본 (3)", "사업계획서 복사본 2", "사업계획서 copy", "사본 - 사업계획서", "복사본 사업계획서", "Copy of 사업계획서",
+            // 날짜
+            "사업계획서_20260301", "사업계획서_260301", "사업계획서 2026-03-01", "사업계획서_2026_03_01", "사업계획서(2026. 3. 1.)", "사업계획서_26.3.1", "사업계획서_3.1", "사업계획서_0315", "사업계획서(0315)", "사업계획서_3월1일", "사업계획서_20260301_1530",
+            "사업계획서_v2_0301", "사업계획서_0301_v2", "사업계획서_v2_20260301_최종(2)", "20260301_사업계획서", "[최종] 사업계획서", "(최종)사업계획서", "최종_사업계획서", "[수정2]사업계획서",
+        ] {
+            assert_eq!(document(name), "사업계획서", "{name}");
+        }
+        for name in ["report(1)", "report (2)", "Report_v3", "report-rev.B", "Report_2026-03-01", "report_260301", "copy of report"] {
+            assert_eq!(document(name), "report", "{name}");
+        }
+        // 화면에는 원래 대소문자로 보인다.
+        assert_eq!(title("Project Plan_v2"), "Project Plan");
     }
 
     #[test]
     fn different_documents_keep_different_titles() {
-        let titles = ["계약", "계약 변경", "계약 검토", "2025 예산", "2026 예산", "월간보고_2026-03", "월간보고_2026-04", "dev2", "dev3", "ABC-123-MD-045", "ABC-123-MD-0101", "첨부_1", "첨부_2", "3차원 모델", "회의록 제3차 정기"];
-        let keys: Vec<String> = titles.iter().map(|name| key(&title(&normalize(name)))).collect();
-        for (i, first) in keys.iter().enumerate() {
-            assert!(keys[i + 1..].iter().all(|second| second != first), "{} {first}", titles[i]);
+        let names = [
+            "계약", "계약 변경", "계약 검토", "2025 예산", "2026 예산", "월간보고_2026-03", "월간보고_2026-04", "월간보고_2026.05", "dev2", "dev3", "ABC-123-MD-045", "ABC-123-MD-0101", "첨부_1", "첨부_2", "3차원 모델", "회의록 제3차 정기",
+            // 문서 번호
+            "발주서 4500260315", "발주서 4500260316", "세금계산서_2026012345", "세금계산서_2026012346", "도면_A2111301", "도면_A2111302", "MD-A-260301", "MD-A-260302", "공문_2026-0301", "공문_2026-0302",
+            // 사람·언어·장 번호가 다르면 다른 문서다.
+            "근로계약서_홍길동", "근로계약서_김철수", "안내문_영문", "안내문_국문", "그림 3.1", "그림 3.2", "(3.1) 개요", "(3.2) 개요", "업종", "업", "주민등록초본", "주민등록등본",
+        ];
+        for (index, first) in names.iter().enumerate() {
+            for second in &names[index + 1..] {
+                assert_ne!(document(first), document(second), "{first} · {second}");
+            }
         }
         // 표시만으로 된 이름은 그대로 둔다.
-        assert_eq!(title("20260301"), "20260301");
-        assert_eq!(title("v2"), "v2");
+        for name in ["20260301", "v2", "최종", "수정2", "(1)"] {
+            assert_eq!(title(name), name);
+        }
     }
 
     #[test]
     fn next_version_raises_the_number_or_sets_today() {
         let today = NaiveDate::from_ymd_opt(2026, 12, 26).unwrap();
         for (old, new) in [
-            ("계획서_v2", "계획서_v3"), ("계획서v9", "계획서v10"), ("계획서_v09", "계획서_v10"), ("계획서 Ver 1.2", "계획서 Ver 1.3"), ("도면-Rev.3", "도면-Rev.4"), ("도면_R1_승인", "도면_R2_승인"),
-            ("제안서 3차 수정", "제안서 4차 수정"), ("계획서 (2)", "계획서 (3)"), ("계획서_v2_최종", "계획서_v3_최종"),
-            ("보고서_20260301", "보고서_20261226"), ("보고서_260301", "보고서_261226"), ("보고서 2026-03-01", "보고서 2026-12-26"), ("보고서 26.3.1", "보고서 26.12.26"), ("보고서_0301", "보고서_1226"),
-            ("2026년 3월 1일 보고", "2026년 12월 26일 보고"), ("20260301 보고", "20261226 보고"),
+            ("계획서_v2", "계획서_v3"), ("계획서v9", "계획서v10"), ("계획서_v09", "계획서_v10"), ("계획서 Ver 1.2", "계획서 Ver 1.3"), ("도면-Rev.3", "도면-Rev.4"), ("도면_R1_승인", "도면_R2_승인"), ("도면_R1_v2", "도면_R1_v3"),
+            ("도면_Rev.A", "도면_Rev.B"), ("도면 rev b_승인", "도면 rev c_승인"),
+            ("제안서 3차 수정", "제안서 4차 수정"), ("설계기준_제2판", "설계기준_제3판"), ("계획서 (2)", "계획서 (3)"), ("계획서_v2_최종", "계획서_v3_최종"), ("계획서_v2최종", "계획서_v3최종"),
+            ("계획서_최종2", "계획서_최종3"), ("계획서_수정본3", "계획서_수정본4"), ("report_final2", "report_final3"), ("계획서_진짜최종", "계획서_진짜최종_v2"),
+            ("보고서_20260301", "보고서_20261226"), ("보고서_260301", "보고서_261226"), ("보고서 2026-03-01", "보고서 2026-12-26"), ("보고서 26.3.1", "보고서 26.12.26"), ("보고서(2026. 3. 1.)", "보고서(2026. 12. 26.)"), ("보고서_0301", "보고서_1226"),
+            ("2026년 3월 1일 보고", "2026년 12월 26일 보고"), ("20260301 보고", "20261226 보고"), ("보고서_v20260301", "보고서_v20261226"),
             // 번호가 있으면 번호가 버전이다. 번호 앞의 날짜(회의 날짜)는 그대로 두고 뒤의 날짜만 바꾼다.
-            ("회의록_20260301_v2", "회의록_20260301_v3"), ("계획서_v2_20260301", "계획서_v3_20261226"),
-            ("계획서", "계획서_v2"), ("보고서_20261226", "보고서_20261226_v2"), ("3차원 모델", "3차원 모델_v2"), ("dev2", "dev2_v2"),
+            ("회의록_20260301_v2", "회의록_20260301_v3"), ("계획서_v2_20260301", "계획서_v3_20261226"), ("계획서_v2(260301)", "계획서_v3(261226)"), ("계획서_v2_0301", "계획서_v3_1226"),
+            ("계획서", "계획서_v2"), ("보고서_20261226", "보고서_20261226_v2"), ("3차원 모델", "3차원 모델_v2"), ("dev2", "dev2_v2"), ("초안12월", "초안12월_v2"),
+            // 문서 번호·전화번호·프로그램 버전의 숫자는 날짜처럼 보여도 바꾸지 않는다.
+            ("세금계산서_2026012345", "세금계산서_2026012345_v2"), ("발주서 4500260315", "발주서 4500260315_v2"), ("도면_A2111301", "도면_A2111301_v2"), ("공문_설계-2612011234", "공문_설계-2612011234_v2"),
+            ("견적_010-2611-1234", "견적_010-2611-1234_v2"), ("9-111-N-401-001", "9-111-N-401-001_v2"), ("MD-A-260301", "MD-A-260301_v2"), ("공문_2026-0301", "공문_2026-0301_v2"), ("설치 안내_10.3.1", "설치 안내_10.3.1_v2"), ("부품 99-45-78", "부품 99-45-78_v2"),
         ] {
             assert_eq!(next_stem(old, today, &[]), new, "{old}");
         }
@@ -275,11 +401,19 @@ mod tests {
     fn next_name_skips_versions_that_already_exist() {
         let temp = tempfile::tempdir().unwrap();
         let today = NaiveDate::from_ymd_opt(2026, 12, 26).unwrap();
-        for name in ["계획서_v2.hwp", "계획서_v5_최종.hwp", "제안서 1차.hwp", "제안서 3차 수정.hwp", "제안서 2026년.hwp", "안내문.hwp", "보고서_20260301.hwp", "보고서_20261226.hwp"] {
+        for name in ["계획서_v2.hwp", "계획서_v5_최종.hwp", "제안서 1차.hwp", "제안서 3차 수정.hwp", "제안서 2026년.hwp", "안내문.hwp", "보고서_20260301.hwp", "보고서_20261226.hwp", "도면 Rev.A.dwg", "도면 Rev.C_승인.dwg", "도면 Rev.Zone.dwg"] {
             std::fs::write(temp.path().join(name), "x").unwrap();
         }
-        for (old, new) in [("계획서_v2.hwp", "계획서_v6.hwp"), ("제안서 1차.hwp", "제안서 4차.hwp"), ("안내문.hwp", "안내문_v2.hwp"), ("보고서_20260301.hwp", "보고서_20261226_v2.hwp")] {
+        for (old, new) in [("계획서_v2.hwp", "계획서_v6.hwp"), ("제안서 1차.hwp", "제안서 4차.hwp"), ("안내문.hwp", "안내문_v2.hwp"), ("보고서_20260301.hwp", "보고서_20261226_v2.hwp"), ("도면 Rev.A.dwg", "도면 Rev.D.dwg")] {
             assert_eq!(next_name(&temp.path().join(old), today).unwrap(), new);
         }
+        // 맥에서 만들어 한글 자모가 나뉜 이름도 날짜와 차수를 읽고, 새 이름은 합친 글자로 짓는다.
+        for (old, new) in [("2026년 3월 1일 회의.hwp", "2026년 12월 26일 회의.hwp"), ("견적서 2차 수정.hwp", "견적서 3차 수정.hwp")] {
+            let old: String = old.nfd().collect();
+            std::fs::write(temp.path().join(&old), "x").unwrap();
+            assert_eq!(next_name(&temp.path().join(&old), today).unwrap(), new);
+        }
+        let long = format!("{}.hwp", "가".repeat(251));
+        assert!(next_name(&temp.path().join(long), today).unwrap_err().contains("너무 깁니다"));
     }
 }

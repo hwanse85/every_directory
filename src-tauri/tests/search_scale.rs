@@ -114,6 +114,8 @@ fn candidate_planning_preserves_a_direct_match_oracle() {
                     .filter(|entry| {
                         let (name, path) = (normalize(&entry.name), normalize(&entry.path));
                         let item = Item {
+                            // 글자 표시로 미리 거르지 않도록 모든 글자가 있다고 알린다.
+                            letters: u64::MAX, path_letters: u64::MAX,
                             name: &name, path: &path, full_path, original: &entry.name, directory: false, readonly: false, hidden: false, extension: &entry.extension,
                             size: 1, modified: 0, created: 0, accessed: 0, content: None, search_content: false, file: &|| entry.path.clone().into(),
                         };

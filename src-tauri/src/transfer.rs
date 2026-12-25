@@ -1,6 +1,7 @@
 // 복사와 이동. 이름이 겹치면 먼저 알려 주고, 고른 방법대로 바꾸거나 둘 다 두거나 건너뛴다.
 use crate::{
-    operations::{copy_target, explain, move_unused, rename_new, unused, validate_name},
+    operations::{copy_target, explain, keep_name, link_error, move_unused, rename_new, tag_owner, unused},
+    search::normalize,
     store::{millis, Engine},
     trash,
     undo::{Change, Log},
@@ -52,9 +53,12 @@ fn merge(source: &Path, target: &Path, plans: &mut Vec<Plan>) -> Result<(), Stri
     let mut reserved = HashSet::new();
     for item in fs::read_dir(source).map_err(|e| e.to_string())? {
         let from = item.map_err(|e| e.to_string())?.path();
+        if tag_owner(&from, target).is_some() {
+            continue;
+        }
         let kind = fs::symlink_metadata(&from).map_err(|e| e.to_string())?.file_type();
         if kind.is_symlink() {
-            return Err("심볼릭 링크는 파일 작업에서 제외합니다.".into());
+            return Err(link_error(&from, "합칠"));
         }
         let to = target.join(from.file_name().ok_or("파일명이 없습니다.")?);
         match fs::symlink_metadata(&to) {
@@ -80,19 +84,49 @@ fn sweep(folder: &Path, log: &mut Log) {
     }
 }
 
-// 대상 자리를 비우고 준비한 항목을 놓는다. 놓지 못하면 비운 파일을 제자리로 돌린다.
-fn place(engine: &Engine, plan: &Plan, log: &mut Log, put: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
+// 임시 폴더에 준비한 새 항목(ready)을 대상 자리에 놓고 적는다. 있던 파일은 그 직전에 휴지통으로 보내고, 놓지 못하면 제자리로 돌린다.
+fn place(engine: &Engine, ready: &Path, plan: &Plan, done: Change, log: &mut Log) -> Result<(), String> {
     let kept = if plan.replace { Some(trash::put(engine, &plan.target)?) } else { None };
-    if let Err(error) = put(&plan.target) {
-        if let Some(kept) = &kept {
-            trash::restore(kept).map_err(|failed| format!("{error}; 바꾸려던 파일은 휴지통에 있습니다: {failed}"))?;
+    if let Err(error) = move_unused(ready, &plan.target) {
+        if let Some(kept) = kept {
+            if let Err(failed) = trash::restore(&kept) {
+                log.add(Change::Trashed(kept));
+                return Err(format!("{error} 바꾸려던 파일은 휴지통에 있습니다: {failed}"));
+            }
         }
         return Err(error);
     }
+    // 휴지통이 없는 드라이브에서 지워진 파일은 되살릴 수 없으므로, 그 자리에 놓은 일도 되돌리기 목록에 넣지 않는다.
+    let lost = kept.as_ref().is_some_and(trash::Kept::lost);
     if let Some(kept) = kept {
         log.add(Change::Trashed(kept));
     }
+    if lost { log.touch(&done) } else { log.add(done) }
     Ok(())
+}
+
+// 저장 창에서 고른 자리에 파일을 만든다. write가 임시 폴더에 다 쓰면 제자리에 놓고, 창에서 ‘바꾸기’를 고른 기존 파일은 휴지통에 보관한다.
+pub(crate) fn save(engine: &Engine, target: &Path, write: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
+    let (Some(folder), Some(name), true) = (target.parent(), target.file_name(), target.is_absolute()) else {
+        return Err("저장 경로가 올바르지 않습니다.".into());
+    };
+    // 연결 폴더 안인지 알 수 있게 링크를 푼 실제 경로를 쓴다.
+    let folder = crate::volumes::real_path(folder).map_err(|error| explain(error, folder, folder))?;
+    let target = folder.join(name);
+    let there = fs::symlink_metadata(&target).ok();
+    if there.as_ref().is_some_and(|there| !there.is_file()) || target.starts_with(&engine.data) {
+        return Err(format!("이 자리에는 저장할 수 없습니다: {}. 다른 폴더나 이름을 골라 주세요.", target.display()));
+    }
+    let staging = staging(&folder)?;
+    let ready = staging.path().join("result");
+    write(&ready)?;
+    let plan = Plan { source: ready.clone(), target: target.clone(), replace: there.is_some() };
+    place(engine, &ready, &plan, Change::Created(target), &mut Log::default())
+}
+
+// 작업하는 동안 새 항목을 담아 두는 숨은 폴더를 대상 폴더 안에 만든다. 돌려준 값이 사라질 때 안의 항목과 함께 지워진다.
+pub(crate) fn staging(destination: &Path) -> Result<tempfile::TempDir, String> {
+    tempfile::Builder::new().prefix(".ed-work-").tempdir_in(destination).map_err(|error| explain(error, destination, destination))
 }
 
 // 원본을 모두 임시 폴더에 복사한 뒤 한꺼번에 제자리로 옮긴다. 복사하다 실패하면 아무것도 바뀌지 않는다.
@@ -100,14 +134,14 @@ fn copy(engine: &Engine, plans: &[Plan], destination: &Path, log: &mut Log) -> R
     if plans.is_empty() {
         return Ok(());
     }
-    let staging = tempfile::Builder::new().prefix(".ed-work-").tempdir_in(destination).map_err(|e| e.to_string())?;
+    let staging = staging(destination)?;
     let mut names = HashSet::new();
     let copies: Vec<(PathBuf, PathBuf)> = plans
         .iter()
         .enumerate()
         .map(|(number, plan)| {
             let name = plan.target.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            let name = if names.insert(name.to_lowercase()) { name } else { format!("{number}-{name}") };
+            let name = if names.insert(normalize(&name)) { name } else { format!("{number}-{name}") };
             (plan.source.clone(), staging.path().join(name))
         })
         .collect();
@@ -119,58 +153,119 @@ fn copy(engine: &Engine, plans: &[Plan], destination: &Path, log: &mut Log) -> R
         crate::operations::copy_node(source, output)?;
     }
     for (plan, (_, output)) in plans.iter().zip(&copies) {
-        place(engine, plan, log, |target| move_unused(output, target))?;
-        log.add(Change::Created(plan.target.clone()));
+        place(engine, output, plan, Change::Created(plan.target.clone()), log)?;
     }
     Ok(())
 }
 
-// 같은 드라이브에서는 바로 옮기고, 다른 드라이브로 가는 항목은 복사가 끝난 뒤에만 원본을 정리한다.
-fn shift(engine: &Engine, plans: Vec<Plan>, destination: &Path, log: &mut Log) -> Result<(), String> {
-    let mut far = vec![];
-    for plan in plans {
-        let mut crosses = false;
-        let moved = place(engine, &plan, log, |target| {
-            rename_new(&plan.source, target).map_err(|error| {
-                crosses = error.kind() == std::io::ErrorKind::CrossesDevices;
-                explain(error, &plan.source, target)
-            })
-        });
-        match moved {
-            Ok(()) => log.add(Change::Moved(vec![(plan.source, plan.target)])),
-            Err(_) if crosses => far.push(plan),
-            Err(error) => return Err(error),
+// 다른 드라이브로 옮기다 멈춘 항목이 지금 어디에 있는지 살펴 실제로 바뀐 만큼을 돌려준다.
+// 폴더가 양쪽에 나뉘었으면 안쪽 항목까지 하나씩 본다.
+#[cfg(any(windows, test))]
+pub(crate) fn settle(source: &Path, target: &Path) -> Vec<Change> {
+    let there = |path: &Path| fs::symlink_metadata(path).ok();
+    match (there(source), there(target)) {
+        (None, Some(_)) => vec![Change::Moved(vec![(source.into(), target.into())])],
+        (Some(_), Some(arrived)) => {
+            let mut changes = vec![Change::Created(target.into())];
+            if arrived.is_dir() {
+                for item in fs::read_dir(target).into_iter().flatten().flatten() {
+                    changes.extend(settle(&source.join(item.file_name()), &item.path()));
+                }
+            }
+            changes
+        }
+        _ => vec![],
+    }
+}
+
+// 다른 드라이브로 옮긴다. send는 진행 창이 있는 Windows의 이동 기능이다.
+// 도중에 취소하거나 잠긴 파일에서 멈춰도 실제로 옮겨진 만큼을 적어, 남은 파일을 잃지 않고 되돌릴 수 있게 한다.
+#[cfg(any(windows, test))]
+fn carry(engine: &Engine, far: Vec<Plan>, staging: Option<&Path>, log: &mut Log, send: impl Fn(&[(PathBuf, PathBuf)]) -> Result<(), String>) -> Result<(), String> {
+    let (replacing, fresh): (Vec<Plan>, Vec<Plan>) = far.into_iter().partition(|plan| plan.replace);
+    let pairs: Vec<_> = fresh.into_iter().map(|plan| (plan.source, plan.target)).collect();
+    for (_, target) in &pairs {
+        unused(target)?;
+    }
+    if !pairs.is_empty() {
+        let result = send(&pairs);
+        pairs.iter().flat_map(|(source, target)| settle(source, target)).for_each(|change| log.add(change));
+        result?;
+    }
+    // 있던 파일을 바꾸는 항목은 새 파일이 대상 드라이브에 다 온 뒤에 하나씩 바꾼다.
+    for plan in &replacing {
+        let ready = waiting(staging, plan);
+        let result = send(&[(plan.source.clone(), ready.clone())]).and_then(|()| place(engine, &ready, plan, Change::Moved(vec![(plan.source.clone(), plan.target.clone())]), log));
+        if let Err(error) = result {
+            return Err(give_back(&ready, plan, log, error, &send));
         }
     }
-    if far.is_empty() {
-        return Ok(());
+    Ok(())
+}
+
+// 옮기는 항목을 잠시 두는 자리. 바꿀 파일이 없으면 바로 대상 자리다. 도중에 멈춰도 무슨 파일인지 알 수 있게 이름을 그대로 쓴다.
+fn waiting(staging: Option<&Path>, plan: &Plan) -> PathBuf {
+    match (staging, plan.target.file_name()) {
+        (Some(folder), Some(name)) if plan.replace => folder.join(name),
+        _ => plan.target.clone(),
+    }
+}
+
+// 제자리에 놓지 못한 새 파일을 원래 자리로 돌린다. 그것도 안 되면 대상 폴더에 번호를 붙여 남긴다.
+fn give_back(ready: &Path, plan: &Plan, log: &mut Log, error: String, send: &impl Fn(&[(PathBuf, PathBuf)]) -> Result<(), String>) -> String {
+    if fs::symlink_metadata(&plan.source).is_ok() {
+        // 원본이 그대로 있으면 임시 폴더에 온 것은 복사하다 만 파일이다.
+        let _ = fs::remove_file(ready);
+        return error;
+    }
+    if fs::symlink_metadata(ready).is_err() || rename_new(ready, &plan.source).is_ok() || send(&[(ready.into(), plan.source.clone())]).is_ok() {
+        return error;
+    }
+    let folder = plan.target.parent().unwrap_or(&plan.target);
+    match copy_target(&plan.target, folder, &mut HashSet::new()).and_then(|spare| move_unused(ready, &spare).map(|()| spare)) {
+        Ok(spare) => {
+            let name = spare.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            log.add(Change::Moved(vec![(plan.source.clone(), spare)]));
+            format!("{error} 옮기던 파일은 ‘{name}’(으)로 두었습니다.")
+        }
+        Err(_) => format!("{error} 옮기던 파일은 숨은 폴더에 남아 있습니다: {}", ready.display()),
+    }
+}
+
+// 고른 항목을 옮긴다. 있던 파일을 바꿀 때는 새 파일을 먼저 대상 폴더 안의 임시 폴더로 가져와, 옮길 수 없는 파일 때문에 있던 파일만 없어지는 일을 막는다.
+fn shift(engine: &Engine, plans: Vec<Plan>, destination: &Path, log: &mut Log) -> Result<(), String> {
+    let staging = if plans.iter().any(|plan| plan.replace) { Some(staging(destination)?.keep()) } else { None };
+    let result = shift_all(engine, plans, destination, staging.as_deref(), log);
+    // 빈 폴더만 지운다. 제자리로 돌리지 못한 파일이 남아 있으면 그대로 둔다.
+    if let Some(folder) = staging {
+        let _ = fs::remove_dir(folder);
+    }
+    result
+}
+
+// 같은 드라이브에서는 바로 옮기고, 다른 드라이브로 가는 항목은 복사가 끝난 뒤에만 원본을 정리한다.
+fn shift_all(engine: &Engine, plans: Vec<Plan>, destination: &Path, staging: Option<&Path>, log: &mut Log) -> Result<(), String> {
+    let mut far = vec![];
+    for plan in plans {
+        let ready = waiting(staging, &plan);
+        match rename_new(&plan.source, &ready) {
+            Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
+                far.push(plan);
+                continue;
+            }
+            result => result.map_err(|error| explain(error, &plan.source, &plan.target))?,
+        }
+        let done = Change::Moved(vec![(plan.source.clone(), plan.target.clone())]);
+        if !plan.replace {
+            log.add(done);
+        } else if let Err(error) = place(engine, &ready, &plan, done, log) {
+            return Err(give_back(&ready, &plan, log, error, &|_| Err(String::new())));
+        }
     }
     #[cfg(windows)]
     {
         let _ = destination;
-        let mut kept = vec![];
-        for plan in &far {
-            if plan.replace {
-                kept.push(trash::put(engine, &plan.target)?);
-            }
-        }
-        let pairs: Vec<_> = far.iter().map(|plan| (plan.source.clone(), plan.target.clone())).collect();
-        let result = crate::windows_file_ops::transfer(&pairs, true);
-        // 취소하면 일부만 옮겨질 수 있다. 실제로 옮겨진 항목만 적고 나머지는 제자리로 돌린다.
-        for item in kept {
-            if unused(&item.original).is_ok() {
-                trash::restore(&item)?;
-            } else {
-                log.add(Change::Trashed(item));
-            }
-        }
-        for (source, target) in pairs {
-            log.touched.extend([source.clone(), target.clone()]);
-            if target.exists() && !source.exists() {
-                log.add(Change::Moved(vec![(source, target)]));
-            }
-        }
-        result
+        carry(engine, far, staging, log, |pairs| crate::windows_file_ops::transfer(pairs, true))
     }
     #[cfg(not(windows))]
     {
@@ -193,16 +288,19 @@ pub fn run(engine: &Engine, sources: &[PathBuf], destination: &Path, moving: boo
         if source.is_dir() && destination.starts_with(source) {
             return Err("원본 폴더 내부로 복사하거나 이동할 수 없습니다.".into());
         }
+        if tag_owner(source, destination).is_some_and(|owner| sources.contains(&owner)) {
+            continue;
+        }
         let name = source.file_name().ok_or("드라이브 전체는 복사하거나 옮길 수 없습니다.")?.to_string_lossy();
-        validate_name(&name)?;
+        keep_name(&name)?;
         let target = destination.join(&*name);
         let here = source.parent() == Some(destination);
         if moving && here {
             continue;
         }
-        let taken = reserved.contains(&name.to_lowercase());
+        let taken = reserved.contains(&normalize(&name));
         if !taken && unused(&target).is_ok() {
-            reserved.insert(name.to_lowercase());
+            reserved.insert(normalize(&name));
             plans.push(Plan { source: source.clone(), target, replace: false });
             continue;
         }
@@ -214,7 +312,7 @@ pub fn run(engine: &Engine, sources: &[PathBuf], destination: &Path, moving: boo
             Choice::Ask if conflict.all != Some(Choice::Ask) => return Err(format!("이미 존재하는 이름입니다: {}", target.display())),
             Choice::Ask => conflicts.push(describe(source, &target)),
             Choice::Replace if same_kind => {
-                reserved.insert(name.to_lowercase());
+                reserved.insert(normalize(&name));
                 if source.is_dir() {
                     merge(source, &target, &mut plans)?;
                     merged.push(source.clone());
@@ -238,4 +336,121 @@ pub fn run(engine: &Engine, sources: &[PathBuf], destination: &Path, moving: boo
         copy(engine, &plans, destination, log)?;
     }
     Ok(json!({"count": sources.len() - skipped, "skipped": skipped}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{dispatch, operations::perform};
+    use std::{collections::BTreeMap, sync::Arc};
+
+    // 서로 다른 드라이브 역할을 하는 폴더 ‘가’와 ‘나’가 든 연결 폴더
+    struct Desk {
+        _temp: tempfile::TempDir,
+        engine: Arc<Engine>,
+        root: PathBuf,
+    }
+    impl Desk {
+        fn new(files: &[(&str, &str)]) -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap().join("업무");
+            for (path, content) in files {
+                let path = root.join(path);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, content).unwrap();
+            }
+            let engine = Engine::new(temp.path().join("data")).unwrap();
+            engine.scan(&json!({"absolutePath":root})).unwrap();
+            Self { _temp: temp, engine, root }
+        }
+        // 휴지통을 뺀 파일과 내용. 작업 중에 쓰는 숨은 폴더가 남아 있으면 함께 보인다.
+        fn look(&self) -> BTreeMap<String, String> {
+            let text = |path: &Path| if path.is_dir() { "/".into() } else { fs::read_to_string(path).unwrap() };
+            let items = walkdir::WalkDir::new(&self.root).min_depth(1).into_iter().filter_entry(|entry| entry.file_name() != trash::FOLDER);
+            items.map(|entry| entry.unwrap().into_path()).map(|path| (path.strip_prefix(&self.root).unwrap().to_string_lossy().replace('\\', "/"), text(&path))).collect()
+        }
+        // (원본, 대상, 바꾸기)를 다른 드라이브로 옮기듯 send로 옮긴다.
+        fn carry(&self, items: &[(&str, &str, bool)], send: impl Fn(&[(PathBuf, PathBuf)]) -> Result<(), String>) -> Result<Value, String> {
+            let far = items.iter().map(|(source, target, replace)| Plan { source: self.root.join(source), target: self.root.join(target), replace: *replace }).collect();
+            perform(&self.engine, |log| {
+                let folder = staging(&self.root.join("나"))?.keep();
+                let result = carry(&self.engine, far, Some(&folder), log, send);
+                let _ = fs::remove_dir(folder);
+                result.map(|()| json!({"count": 1}))
+            })
+        }
+        fn step(&self, action: &str) {
+            dispatch(&self.engine, "operation", json!({"action":action,"entries":[]})).unwrap();
+        }
+    }
+    // 다른 드라이브로 옮기기를 흉내 낸다. stop으로 끝나는 파일은 복사하다 만 채로 멈춘다.
+    fn send(pairs: &[(PathBuf, PathBuf)], stop: &str) -> Result<(), String> {
+        for (from, to) in pairs {
+            if from.is_dir() {
+                fs::create_dir(to).unwrap();
+                let mut items: Vec<_> = fs::read_dir(from).unwrap().map(|item| item.unwrap().path()).collect();
+                items.sort();
+                send(&items.into_iter().map(|item| (item.clone(), to.join(item.file_name().unwrap()))).collect::<Vec<_>>(), stop)?;
+                fs::remove_dir(from).unwrap();
+            } else if from.ends_with(stop) {
+                fs::write(to, "복사하다 만 내용").unwrap();
+                return Err("다른 프로그램에서 열려 있습니다.".into());
+            } else {
+                fs::rename(from, to).unwrap();
+            }
+        }
+        Ok(())
+    }
+
+    // 폴더를 옮기다 멈추면 파일이 양쪽에 나뉜다. 그래도 실행 취소를 하면 처음과 똑같아진다.
+    #[test]
+    fn a_half_moved_folder_can_be_put_back() {
+        let desk = Desk::new(&[("가/메모.txt", "메모"), ("가/자료/1.txt", "1"), ("가/자료/속/2.txt", "2"), ("가/자료/속/3.txt", "3"), ("가/자료/속/4.txt", "4"), ("나/그대로.txt", "그대로")]);
+        let before = desk.look();
+        let error = desk.carry(&[("가/메모.txt", "나/메모.txt", false), ("가/자료", "나/자료", false)], |pairs| send(pairs, "3.txt")).unwrap_err();
+        assert!(error.contains("열려 있습니다") && error.contains("실행 취소로 되돌릴 수 있습니다"), "{error}");
+        let half = desk.look();
+        assert_eq!((&*half["나/자료/속/2.txt"], &*half["가/자료/속/3.txt"], &*half["가/자료/속/4.txt"]), ("2", "3", "4"));
+        for _ in 0..2 {
+            desk.step("undo");
+            assert_eq!(desk.look(), before);
+            desk.step("redo");
+            assert_eq!(desk.look(), half);
+        }
+    }
+
+    // 있던 파일을 바꾸다 잠긴 파일에서 멈추면 그 파일이 바꾸려던 파일은 제자리에 그대로 있다.
+    #[test]
+    fn a_locked_file_never_costs_the_file_it_would_replace() {
+        let desk = Desk::new(&[("가/1.txt", "새 1"), ("가/2.txt", "새 2"), ("나/1.txt", "옛 1"), ("나/2.txt", "옛 2")]);
+        let before = desk.look();
+        let error = desk.carry(&[("가/1.txt", "나/1.txt", true), ("가/2.txt", "나/2.txt", true)], |pairs| send(pairs, "2.txt")).unwrap_err();
+        assert!(error.contains("실행 취소로 되돌릴 수 있습니다"), "{error}");
+        let mut expected = before.clone();
+        expected.remove("가/1.txt");
+        expected.insert("나/1.txt".into(), "새 1".into());
+        assert_eq!(desk.look(), expected);
+        desk.step("undo");
+        assert_eq!(desk.look(), before);
+    }
+
+    // 있던 파일을 휴지통으로 보낼 수 없으면 옮겨 온 새 파일을 원래 자리로 돌리고, 그럴 수도 없으면 번호를 붙여 남긴다.
+    #[test]
+    fn a_new_file_survives_when_it_cannot_take_its_place() {
+        let desk = Desk::new(&[("가/표.txt", "새 표"), ("나/표.txt", "옛 표")]);
+        let before = desk.look();
+        fs::write(desk.root.join(trash::FOLDER), "폴더가 아님").unwrap();
+        let items = [("가/표.txt", "나/표.txt", true)];
+        let error = desk.carry(&items, |pairs| send(pairs, "없음")).unwrap_err();
+        assert!(!error.contains("실행 취소"), "{error}");
+        assert_eq!(desk.look(), before);
+        // 옮긴 뒤 원래 드라이브가 빠졌다.
+        let away = desk.root.join("가");
+        let error = desk.carry(&items, |pairs| if away.exists() { send(pairs, "없음").map(|()| fs::remove_dir(&away).unwrap()) } else { Err("드라이브가 없습니다.".into()) }).unwrap_err();
+        assert!(error.contains("‘표 (1).txt’"), "{error}");
+        let after = desk.look();
+        assert_eq!((after.len(), &*after["나/표.txt"], &*after["나/표 (1).txt"]), (3, "옛 표", "새 표"));
+        desk.step("undo");
+        assert_eq!(desk.look(), before);
+    }
 }

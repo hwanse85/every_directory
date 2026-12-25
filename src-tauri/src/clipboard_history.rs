@@ -579,71 +579,19 @@ pub fn start(app: &tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-fn save_content(content: &Content, destination: &Path) -> Result<(), String> {
+// 이력 하나를 저장 창에서 고른 자리에 파일로 남긴다. 파일 이력은 고른 폴더에 복사한다.
+fn save_content(engine: &Arc<Engine>, content: &Content, destination: &Path) -> Result<(), String> {
     if content.kind == "files" {
-        if !destination.is_dir() {
-            return Err("저장할 폴더를 선택해 주세요.".into());
-        }
-        let mut reserved = std::collections::HashSet::new();
-        let mut plans = vec![];
-        for name in &content.paths {
-            let source = PathBuf::from(name);
-            if !source.exists() {
-                return Err("원본 파일이 이동되거나 삭제되었습니다.".into());
-            }
-            let file = source.file_name().ok_or("파일 이름이 없습니다.")?;
-            let mut target = destination.join(file);
-            for n in 1..=10000 {
-                if !target.exists() && !reserved.contains(&target) {
-                    break;
-                }
-                let stem = if source.is_dir() {
-                    file.to_string_lossy().into_owned()
-                } else {
-                    source
-                        .file_stem()
-                        .unwrap_or(file)
-                        .to_string_lossy()
-                        .into_owned()
-                };
-                let ext = if source.is_dir() {
-                    String::new()
-                } else {
-                    source
-                        .extension()
-                        .map(|e| format!(".{}", e.to_string_lossy()))
-                        .unwrap_or_default()
-                };
-                target = destination.join(format!("{stem} ({n}){ext}"));
-            }
-            if target.exists() || !reserved.insert(target.clone()) {
-                return Err("사용 가능한 파일 이름이 없습니다.".into());
-            }
-            let canonical = fs::canonicalize(&source).map_err(|e| e.to_string())?;
-            let dest = fs::canonicalize(destination).map_err(|e| e.to_string())?;
-            if dest.starts_with(&canonical) {
-                return Err("원본 폴더 내부에는 사본을 저장할 수 없습니다.".into());
-            }
-            plans.push((source, target));
-        }
-        #[cfg(windows)]
-        return crate::windows_file_ops::transfer(&plans, false);
-        #[cfg(not(windows))]
-        return Err(
-            "파일 이력의 사본 저장은 Windows에서 지원합니다. 파일 복사를 이용해 주세요.".into(),
-        );
+        let folder = fs::canonicalize(destination).ok().filter(|folder| folder.is_dir()).ok_or("저장할 폴더를 선택해 주세요.")?;
+        let sources = content.paths.iter().map(fs::canonicalize).collect::<Result<Vec<_>, _>>().map_err(|_| "원본 파일이 이동되거나 삭제되었습니다.")?;
+        crate::operations::perform(engine, |log| {
+            log.label = crate::undo::label(&sources, "복사");
+            crate::transfer::run(engine, &sources, &folder, false, &Default::default(), log)
+        })?;
+        return Ok(());
     }
-    let bytes = if content.kind == "image" {
-        content.png.as_slice()
-    } else {
-        content.text.as_bytes()
-    };
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(destination)
-        .map_err(|e| format!("덮어쓰지 않고 저장할 수 없습니다: {e}"))?;
-    f.write_all(bytes).map_err(|e| e.to_string())
+    let bytes = if content.kind == "image" { content.png.as_slice() } else { content.text.as_bytes() };
+    crate::transfer::save(engine, destination, |output| fs::write(output, bytes).map_err(|error| crate::operations::explain(error, destination, destination)))
 }
 
 #[tauri::command]
@@ -814,10 +762,7 @@ pub async fn clipboard_control(
         }
         "save" => {
             let c = history.read(id.as_deref().ok_or("항목을 선택해 주세요.")?, &p)?;
-            save_content(
-                &c,
-                Path::new(&destination.ok_or("저장 위치를 선택해 주세요.")?),
-            )?;
+            save_content(app.state::<Arc<Engine>>().inner(), &c, Path::new(&destination.ok_or("저장 위치를 선택해 주세요.")?))?;
             Ok(serde_json::json!({"saved":true}))
         }
         _ => Err("지원하지 않는 클립보드 작업입니다.".into()),
@@ -882,19 +827,29 @@ mod tests {
         assert!(h.payload("../outside").is_err());
     }
     #[test]
-    fn export_never_overwrites_existing_content() {
-        let t = tempfile::tempdir().unwrap();
-        let path = t.path().join("clip.txt");
-        fs::write(&path, "original").unwrap();
-        assert!(save_content(
-            &Content {
-                kind: "text".into(),
-                text: "new".into(),
-                ..Default::default()
-            },
-            &path
-        )
-        .is_err());
-        assert_eq!(fs::read_to_string(path).unwrap(), "original");
+    fn saves_text_and_files_without_losing_anything() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().join("자료");
+        fs::create_dir_all(root.join("받을 곳")).unwrap();
+        fs::write(root.join("메모.txt"), "예전 메모").unwrap();
+        let engine = Engine::new(temp.path().join("data")).unwrap();
+        engine.scan(&serde_json::json!({"absolutePath": root})).unwrap();
+        // 저장 창에서 바꾸기를 고른 파일은 휴지통에 남는다.
+        let text = Content { kind: "text".into(), text: "새 메모".into(), ..Default::default() };
+        save_content(&engine, &text, &root.join("메모.txt")).unwrap();
+        assert_eq!(fs::read_to_string(root.join("메모.txt")).unwrap(), "새 메모");
+        let trashed = crate::trash::list(&engine).unwrap();
+        assert_eq!(trashed.len(), 1);
+        assert_eq!(fs::read_to_string(crate::trash::find(&engine, &trashed[0].id).unwrap().stored).unwrap(), "예전 메모");
+        // 폴더 자리에는 저장하지 않는다.
+        assert!(save_content(&engine, &text, &root.join("받을 곳")).is_err());
+        // 파일 이력은 폴더에 복사하고, 같은 이름은 번호를 붙인다.
+        let files = Content { kind: "files".into(), paths: vec![root.join("메모.txt").to_string_lossy().into()], ..Default::default() };
+        for name in ["메모.txt", "메모 (1).txt"] {
+            save_content(&engine, &files, &root.join("받을 곳")).unwrap();
+            assert_eq!(fs::read_to_string(root.join("받을 곳").join(name)).unwrap(), "새 메모");
+        }
+        fs::remove_file(root.join("메모.txt")).unwrap();
+        assert!(save_content(&engine, &files, &root.join("받을 곳")).unwrap_err().contains("원본 파일"));
     }
 }

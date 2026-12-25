@@ -20,6 +20,8 @@ pub const TEMPORARY: u8 = 16;
 pub const RECYCLED: u8 = 32;
 // 파일에서 읽은 표시. 나머지는 이름에서 다시 구한다.
 pub const STORED: u8 = DIRECTORY | HIDDEN | READONLY;
+// 같은 폴더의 항목을 잇는 사슬의 끝
+const END: u32 = u32::MAX;
 
 // 글자 하나를 64칸 가운데 한 칸으로 바꾼다: 영문 26, 숫자 10, 초성 19, 그 밖의 글자 9칸.
 // 폴더 구분 기호(/)는 이름과 폴더 사이에 나중에 붙으므로 세지 않는다.
@@ -83,6 +85,8 @@ pub struct Folder {
     pub letters: u64,
     // 이 폴더와 상위 폴더의 표시를 합친 값
     pub flags: u8,
+    // 이 폴더에 바로 든 항목 하나의 번호. 나머지는 Table의 links로 잇는다.
+    first: u32,
 }
 
 impl Folder {
@@ -135,6 +139,8 @@ pub struct Table {
     pub root: Root,
     pub folders: Vec<Folder>,
     pub records: Vec<Record>,
+    // 항목마다 같은 폴더에 든 (앞, 뒤) 항목의 번호. 파일 하나가 바뀔 때 그 폴더만 보면 된다.
+    links: Vec<(u32, u32)>,
     ids: HashMap<Arc<str>, u32>,
     // 숨김 속성이 있는 폴더의 경로. 그 아래 항목도 숨김으로 본다.
     hidden: HashSet<Box<str>>,
@@ -145,9 +151,9 @@ pub struct Table {
 impl Table {
     // 빈 표를 만든다. 0번 폴더는 연결 폴더 자신이다.
     pub fn new(root: Root) -> Self {
-        let top = Folder { path: "".into(), lower: None, parent: 0, letters: 0, flags: 0 };
+        let top = Folder { path: "".into(), lower: None, parent: 0, letters: 0, flags: 0, first: END };
         let ids = HashMap::from([(top.path.clone(), 0)]);
-        Self { root, folders: vec![top], records: vec![], ids, hidden: HashSet::new(), stale: false }
+        Self { root, folders: vec![top], records: vec![], links: vec![], ids, hidden: HashSet::new(), stale: false }
     }
 
     // 폴더 경로의 번호를 구한다. 없으면 상위 폴더부터 만든다.
@@ -166,7 +172,7 @@ impl Table {
         let lower = lower(&path);
         let letters = letters(lower.as_deref().unwrap_or(&path));
         let flags = self.folder_flags(parent, &path);
-        self.folders.push(Folder { path: path.clone(), lower, parent, letters, flags });
+        self.folders.push(Folder { path: path.clone(), lower, parent, letters, flags, first: END });
         self.ids.insert(path, id);
         id
     }
@@ -192,16 +198,59 @@ impl Table {
         Record::new(name, folder, stored, entry.size.unwrap_or(0), entry.modified, entry.created.unwrap_or(0), entry.accessed.unwrap_or(0))
     }
 
+    // 더할 항목 수를 알 때 자리를 미리 잡는다.
+    pub fn reserve(&mut self, count: usize) {
+        self.records.reserve_exact(count);
+        self.links.reserve_exact(count);
+    }
+
     // 항목 하나를 더한다. 여러 개를 더한 뒤에는 settle을 부른다.
     pub fn push(&mut self, entry: &Entry) {
         let record = self.compact(entry);
         self.push_record(record);
     }
 
-    // 만들어 둔 항목을 더한다.
+    // 만들어 둔 항목을 더하고 같은 폴더의 항목들 앞에 잇는다.
     pub fn push_record(&mut self, record: Record) {
         self.track_hidden(&record, true);
+        let at = self.records.len() as u32;
+        let first = std::mem::replace(&mut self.folders[record.folder as usize].first, at);
+        if first != END {
+            self.links[first as usize].0 = at;
+        }
+        self.links.push((END, first));
         self.records.push(record);
+    }
+
+    // 항목 하나를 빼고, 마지막 항목을 빈자리로 옮긴다.
+    fn remove_record(&mut self, at: usize) {
+        let (before, after) = self.links[at];
+        self.relink(at, after, before);
+        let last = self.records.len() - 1;
+        if at != last {
+            self.relink(last, at as u32, at as u32);
+        }
+        self.links.swap_remove(at);
+        let old = self.records.swap_remove(at);
+        self.track_hidden(&old, false);
+    }
+
+    // 사슬에서 항목 at을 가리키던 앞 항목은 next를, 뒤 항목은 previous를 가리키게 한다.
+    fn relink(&mut self, at: usize, next: u32, previous: u32) {
+        let (before, after) = self.links[at];
+        match before {
+            END => self.folders[self.records[at].folder as usize].first = next,
+            before => self.links[before as usize].1 = next,
+        }
+        if after != END {
+            self.links[after as usize].0 = previous;
+        }
+    }
+
+    // 폴더에 바로 든 항목의 번호들
+    fn children(&self, folder: u32) -> impl Iterator<Item = usize> + '_ {
+        let index = |at: u32| (at != END).then_some(at as usize);
+        std::iter::successors(index(self.folders[folder as usize].first), move |at| index(self.links[*at].1))
     }
 
     // 숨김 폴더 목록을 맞춘다.
@@ -269,8 +318,7 @@ impl Table {
     // 상대 경로의 항목을 찾는다.
     pub fn find(&self, path: &str) -> Option<&Record> {
         let (parent, name) = split(path);
-        let folder = self.folder_id(parent)?;
-        self.records.iter().find(|record| record.folder == folder && &*record.name == name)
+        self.children(self.folder_id(parent)?).map(|at| &self.records[at]).find(|record| &*record.name == name)
     }
 
     // 폴더마다 주어진 폴더들의 안쪽인지 표시한다.
@@ -312,10 +360,9 @@ impl Table {
             }
         }
         let mut removed = vec![];
-        for record in &self.records {
-            if !inside[record.folder as usize] && !targets.get(&record.folder).is_some_and(|names| names.contains(&*record.name)) {
-                continue;
-            }
+        let below = (0..self.folders.len() as u32).filter(|folder| inside[*folder as usize]).flat_map(|folder| self.children(folder));
+        let named = targets.iter().filter(|(folder, _)| !inside[**folder as usize]).flat_map(|(folder, names)| self.children(*folder).filter(|at| names.contains(&*self.records[*at].name)));
+        for record in below.chain(named).map(|at| &self.records[at]) {
             match incoming.get_mut(&record.folder).and_then(|names| names.remove(&*record.name)) {
                 Some(next) if next.same(record) => {}
                 Some(next) => entries.push(fresh.entry(next)),
@@ -334,8 +381,9 @@ impl Table {
             let record = self.compact(entry);
             incoming.entry(record.folder).or_default().insert(record.name.clone(), record);
         }
+        let touched: HashSet<u32> = removed.keys().chain(incoming.keys()).copied().collect();
         let mut gone = vec![];
-        for i in 0..self.records.len() {
+        for i in touched.into_iter().flat_map(|folder| self.children(folder)).collect::<Vec<_>>() {
             let folder = self.records[i].folder;
             if let Some(next) = incoming.get_mut(&folder).and_then(|names| names.remove(&*self.records[i].name)) {
                 let old = std::mem::replace(&mut self.records[i], next);
@@ -345,10 +393,9 @@ impl Table {
                 gone.push(i);
             }
         }
-        for i in gone.into_iter().rev() {
-            let old = self.records.swap_remove(i);
-            self.track_hidden(&old, false);
-        }
+        // 뒤에서부터 빼야 남은 번호가 그대로다.
+        gone.sort_unstable();
+        gone.into_iter().rev().for_each(|at| self.remove_record(at));
         for record in incoming.into_values().flat_map(HashMap::into_values) {
             self.push_record(record);
         }
@@ -450,5 +497,43 @@ mod tests {
         // 파일 하나만 바뀐 경우에는 같은 폴더의 다른 파일을 지우지 않는다.
         let fresh = Table::new(table.root.clone());
         assert_eq!(table.diff(&["업무/가.txt".into()], &fresh).0, vec!["업무/가.txt"]);
+    }
+
+    #[test]
+    fn folder_links_stay_correct_through_many_changes() {
+        // 더하기·바꾸기·지우기를 섞어 되풀이하며, 단순한 목록에 같은 일을 한 결과와 늘 같은지 본다.
+        let mut table = Table::new(Root { id: "r".into(), ..Default::default() });
+        let mut expected = std::collections::BTreeMap::new();
+        let mut seed = 7u64;
+        let mut random = |limit: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % limit
+        };
+        for round in 0..400 {
+            let mut path = || format!("{}{}.txt", ["", "가/", "가/나/", "다/"][random(4) as usize], random(12));
+            let removed: Vec<String> = (0..round % 5).map(|_| path()).collect();
+            let added: Vec<String> = (0..round % 7).map(|_| path()).filter(|path| !removed.contains(path)).collect();
+            let entries: Vec<Entry> = added.iter().map(|path| Entry { modified: round, ..entry(path, false, false) }).collect();
+            table.update(removed.iter().map(String::as_str), &entries);
+            removed.iter().for_each(|path| { expected.remove(path); });
+            expected.extend(added.into_iter().map(|path| (path, round)));
+            let found: std::collections::BTreeMap<String, u64> = table.records.iter().map(|record| (table.path(record), record.modified)).collect();
+            assert_eq!(found, expected, "{round}번째");
+            assert_eq!(table.records.len(), expected.len());
+            for folder in 0..table.folders.len() as u32 {
+                let mut linked: Vec<usize> = table.children(folder).collect();
+                linked.sort();
+                assert_eq!(linked, (0..table.records.len()).filter(|at| table.records[*at].folder == folder).collect::<Vec<_>>(), "{round}번째 폴더 {folder}");
+            }
+        }
+        assert!(expected.len() > 20);
+        // 다시 읽은 결과가 같으면 바뀐 것이 없고, 폴더를 비우면 그 아래만 지운다.
+        let all: Vec<Entry> = table.records.iter().map(|record| table.entry(record)).collect();
+        let mut fresh = Table::new(table.root.clone());
+        all.iter().for_each(|entry| fresh.push(entry));
+        assert_eq!(table.diff(&["".into()], &fresh), (vec![], vec![]));
+        let mut below = table.diff(&["가".into()], &Table::new(table.root.clone())).0;
+        below.sort();
+        assert_eq!(below, expected.keys().filter(|path| path.starts_with("가/")).cloned().collect::<Vec<_>>());
     }
 }

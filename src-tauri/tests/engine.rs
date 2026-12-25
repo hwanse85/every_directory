@@ -351,6 +351,23 @@ fn image_resize_preserves_original() {
         (640, 360)
     );
 }
+// 휴대폰 사진은 눕혀 저장하고 돌릴 방향만 따로 적는다. 크기를 바꾼 사본도 바로 서 있어야 한다.
+#[test]
+fn resized_photos_stay_upright() {
+    let (_temp, engine, id, root) = fixture();
+    let red = |x: u32| if x < 32 { image::Rgb([200, 0, 0]) } else { image::Rgb([0, 0, 200]) };
+    let mut photo = std::io::Cursor::new(vec![]);
+    image::RgbImage::from_fn(64, 32, |x, _| red(x)).write_to(&mut photo, image::ImageFormat::Jpeg).unwrap();
+    // 파일 앞에 ‘오른쪽으로 90도 돌려서 보라’(방향 6)는 정보를 넣는다.
+    let exif = b"\xff\xe1\x00\x22Exif\0\0MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+    let photo = photo.into_inner();
+    fs::write(root.join("현장.jpg"), [&photo[..2], exif, &photo[2..]].concat()).unwrap();
+    refresh(&engine, &[root.join("현장.jpg")]);
+    op(&engine, &id, "resizeImages", &["현장.jpg"], json!({"destination":{"rootId":id,"path":"대상"},"name":"사진","image":{"width":32,"height":32,"fit":"inside","format":"png","enlarge":false}})).unwrap();
+    let result = image::open(root.join("대상/사진/현장.png")).unwrap().to_rgb8();
+    assert_eq!(result.dimensions(), (16, 32));
+    assert!(result.get_pixel(8, 4)[0] > 150 && result.get_pixel(8, 28)[2] > 150, "왼쪽 절반이 위로 올라와야 한다");
+}
 // 미리보기 범위 응답과 등록되지 않은 파일 차단을 확인한다.
 #[test]
 fn preview_ranges_and_boundary() {
@@ -504,11 +521,11 @@ fn symlinks_are_rejected() {
         })
         .is_err());
 }
-// 사본 저장에서 원본 보존과 기존 파일 보호를 확인한다.
+// 사본 저장은 원본을 그대로 두고, 저장 창에서 바꾸기를 고른 기존 파일은 휴지통에 남긴다.
 #[test]
-fn save_copy_does_not_overwrite() {
-    let (temp, engine, id, root) = fixture();
-    let destination = temp.path().join("사본.txt");
+fn save_copy_keeps_the_replaced_file() {
+    let (_temp, engine, id, root) = fixture();
+    let destination = root.join("사본.txt");
     dispatch(
         &engine,
         "saveCopy",
@@ -517,13 +534,22 @@ fn save_copy_does_not_overwrite() {
     .unwrap();
     assert_eq!(fs::read_to_string(&destination).unwrap(), "alpha");
     assert!(root.join("alpha.txt").exists());
-    assert!(dispatch(
-        &engine,
-        "saveCopy",
-        json!({"location":{"rootId":id,"path":"beta.txt"},"destination":destination})
-    )
-    .is_err());
-    assert_eq!(fs::read_to_string(destination).unwrap(), "alpha");
+    dispatch(&engine, "saveCopy", json!({"location":{"rootId":id,"path":"beta.txt"},"destination":destination})).unwrap();
+    assert_eq!(fs::read(&destination).unwrap(), fs::read(root.join("beta.txt")).unwrap());
+    assert_eq!(kept(&engine, "사본.txt"), "alpha");
+    // 폴더 자리와 앱이 쓰는 폴더에는 저장하지 않는다.
+    fs::create_dir_all(root.join("하위")).unwrap();
+    for place in [root.join("하위"), engine.data.join("preferences.json")] {
+        assert!(dispatch(&engine, "saveCopy", json!({"location":{"rootId":id,"path":"beta.txt"},"destination":place})).unwrap_err().contains("저장할 수 없습니다"));
+    }
+}
+
+// 앱 휴지통에 남은 파일의 내용
+fn kept(engine: &std::sync::Arc<Engine>, name: &str) -> String {
+    let items = dispatch(engine, "trash", json!({})).unwrap();
+    let item = items.as_array().unwrap().iter().find(|item| item["name"] == name).unwrap_or_else(|| panic!("휴지통에 {name} 없음: {items}"));
+    let root = engine.root_by_id(item["rootId"].as_str().unwrap()).unwrap();
+    fs::read_to_string(std::path::Path::new(&root.absolute_path).join(".every-directory-trash").join(item["id"].as_str().unwrap())).unwrap()
 }
 
 // 논리식·속성 필터가 결합되어도 후보 축소로 결과가 누락되지 않는지 확인한다.
@@ -607,11 +633,11 @@ fn open_validates_without_waiting_for_file_operations() {
     assert!(op(&engine, &id, "open", &["alpha.txt", "beta.txt"], json!({})).is_err());
 }
 
-// CSV 내보내기는 선택한 새 파일에만 저장하고 기존 파일을 덮어쓰지 않는다.
+// 목록 내보내기는 정한 형식과 크기만 받고, 저장 창에서 바꾸기를 고른 기존 파일은 휴지통에 남긴다.
 #[test]
-fn export_csv_is_bounded_and_exclusive() {
-    let (temp, engine, _, _) = fixture();
-    let destination = temp.path().join("한글 결과.csv");
+fn export_is_bounded_and_keeps_the_replaced_file() {
+    let (temp, engine, _, root) = fixture();
+    let destination = root.join("한글 결과.csv");
     dispatch(
         &engine,
         "saveExport",
@@ -621,12 +647,12 @@ fn export_csv_is_bounded_and_exclusive() {
     assert!(fs::read_to_string(&destination)
         .unwrap()
         .contains("자료.pdf"));
-    assert!(dispatch(
-        &engine,
-        "saveExport",
-        json!({"destination":destination,"content":"overwrite"})
-    )
-    .is_err());
+    // 만든 파일은 다른 사람도 읽을 수 있는 보통 권한이어야 한다.
+    #[cfg(unix)]
+    assert_eq!(std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&destination).unwrap().permissions()) & 0o044, 0o044);
+    dispatch(&engine, "saveExport", json!({"destination":destination,"content":"새 목록"})).unwrap();
+    assert_eq!(fs::read_to_string(&destination).unwrap(), "새 목록");
+    assert!(kept(&engine, "한글 결과.csv").contains("자료.pdf"));
     assert!(dispatch(
         &engine,
         "saveExport",

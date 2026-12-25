@@ -2,7 +2,12 @@
 #![allow(dead_code)]
 use every_directory_lib::{dispatch, store::Engine};
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, fs, path::PathBuf, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 // 연결 폴더 하나와 독립된 엔진을 만든다.
 pub struct Desk {
@@ -15,8 +20,13 @@ pub struct Desk {
 impl Desk {
     // 적힌 파일(경로, 내용)로 연결 폴더를 채운다.
     pub fn new(files: &[(&str, &str)]) -> Self {
+        Self::on(None, files)
+    }
+
+    // 다른 드라이브 등 정해진 폴더 안에 연결 폴더를 만든다. 앱 자료는 늘 임시 폴더에 둔다.
+    pub fn on(place: Option<&Path>, files: &[(&str, &str)]) -> Self {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap().join("업무");
+        let root = place.unwrap_or(temp.path()).canonicalize().unwrap().join("업무");
         fs::create_dir(&root).unwrap();
         for (path, content) in files {
             let path = root.join(path);

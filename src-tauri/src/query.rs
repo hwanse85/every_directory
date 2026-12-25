@@ -3,6 +3,7 @@ use crate::{
     table::letters,
 };
 use chrono::{Local, NaiveDate, TimeZone};
+use memchr::memmem::Finder;
 use regex::{Regex, RegexBuilder};
 
 // 검색식을 AND, OR, 제외 조건과 메타데이터 조건으로 표현한다.
@@ -12,6 +13,8 @@ pub enum Query {
     Not(Box<Query>),
     Text {
         text: String,
+        // 이름과 경로에서 text를 찾는 비교기. 항목마다 부르므로 미리 만들어 둔다.
+        finder: Finder<'static>,
         // 대소문자를 구분하는 검색에서도 쓰는 소문자 검색어(글자 표시·순위·본문)
         folded: String,
         // 문서 번호처럼 숫자가 든 영문 검색어에서 구분 기호를 뺀 값(ABC-123 → abc123)
@@ -19,6 +22,10 @@ pub enum Query {
         pattern: Option<Regex>,
         // 정규식을 돌리기 전에 값에 하나라도 들어 있어야 하는 글자(비어 있으면 검사 생략)
         hint: Vec<String>,
+        // 본문에서도 찾을 때 쓰는 비교기. 한 글자는 너무 많이 맞으므로 본문에서 찾지 않는다.
+        body: Option<Finder<'static>>,
+        // 맞는 이름이나 경로에 꼭 있어야 하는 글자의 표시(오타 허용 검색은 0)
+        letters: u64,
         path: bool,
         mode: String,
     },
@@ -30,8 +37,8 @@ pub enum Query {
     Attributes { readonly: bool, hidden: bool },
     // tag:업무 처럼 macOS Finder 태그 조건
     Tag(String),
-    // content:키워드 처럼 본문 색인 조건
-    Content(String),
+    // content:키워드 처럼 본문 색인 조건. 수백 MB를 훑을 수 있어 빠른 비교기를 함께 둔다.
+    Content(String, Finder<'static>),
     Number {
         field: &'static str,
         low: u64,
@@ -51,6 +58,9 @@ pub struct Item<'a> {
     // 비교할 이름과 경로. 대소문자를 구분하지 않으면 소문자다. 경로는 필요할 때만 채운다.
     pub name: &'a str,
     pub path: &'a str,
+    // 이름과 경로에 든 글자의 표시. 검색어의 글자가 없으면 비교하지 않는다.
+    pub letters: u64,
+    pub path_letters: u64,
     // 이름뿐 아니라 경로에서도 찾는다.
     pub full_path: bool,
     // 영문 약어를 만들 원래 이름
@@ -327,7 +337,9 @@ fn term(word: &str, mode: &str, sensitive: bool) -> Result<Query, String> {
         if value.chars().count() < 2 {
             return Err("content: 다음에 두 글자 이상 입력해 주세요.".into());
         }
-        return Ok(Query::Content(normalize(&word[8..])));
+        let text = normalize(&word[8..]);
+        let finder = Finder::new(&text).into_owned();
+        return Ok(Query::Content(text, finder));
     }
     for (prefix, kind) in [("file:", "file"), ("folder:", "directory")] {
         if lower.starts_with(prefix) {
@@ -383,12 +395,20 @@ fn term(word: &str, mode: &str, sensitive: bool) -> Result<Query, String> {
     let compact = (mode == "initials" && !path && text.is_ascii() && text.bytes().any(|b| b.is_ascii_digit()) && !text.contains(['*', '?']))
         .then(|| squeeze(&text))
         .filter(|compact| compact.len() >= 4);
+    let body = (!path && folded.chars().count() >= 2).then(|| Finder::new(&folded).into_owned());
+    // 한글 검색어는 띄어쓰기를 무시하고, 와일드카드는 어떤 글자든 될 수 있다.
+    let split = if mode == "initials" { crate::search::split_consonants(&folded) } else { folded.clone() };
+    let needed: String = split.chars().filter(|c| !c.is_whitespace() && !matches!(c, '*' | '?')).collect();
+    let letters = if mode == "fuzzy" { 0 } else { letters(compact.as_deref().unwrap_or(&needed)) };
     Ok(Query::Text {
+        finder: Finder::new(&text).into_owned(),
         text,
         folded,
         compact,
         pattern,
         hint,
+        body,
+        letters,
         path,
         mode: mode.into(),
     })
@@ -414,7 +434,7 @@ impl Query {
         match self {
             Query::And(items) | Query::Or(items) => items.iter().flat_map(Query::content_terms).collect(),
             Query::Not(query) => query.content_terms(),
-            Query::Content(text) => vec![text.as_str()],
+            Query::Content(text, _) => vec![text.as_str()],
             _ => vec![],
         }
     }
@@ -423,7 +443,7 @@ impl Query {
         match self {
             Query::And(items) | Query::Or(items) => items.iter().any(Query::uses_content),
             Query::Not(query) => query.uses_content(),
-            Query::Content(_) => true,
+            Query::Content(..) => true,
             _ => false,
         }
     }
@@ -448,7 +468,7 @@ impl Query {
     pub fn content_words(&self) -> Vec<&str> {
         match self {
             Query::And(items) | Query::Or(items) => items.iter().flat_map(Query::content_words).collect(),
-            Query::Content(text) | Query::Text { folded: text, path: false, .. } => vec![text.as_str()],
+            Query::Content(text, _) | Query::Text { folded: text, path: false, .. } => vec![text.as_str()],
             _ => vec![],
         }
     }
@@ -464,13 +484,7 @@ impl Query {
                 limit(all.iter().flat_map(|a| next.iter().map(move |b| (a.0 | b.0, a.1 | b.1))).collect())
             }),
             Query::Or(items) => limit(items.iter().flat_map(|q| q.letters(full_path)).collect()),
-            Query::Text { folded, compact, path, mode, .. } if mode != "fuzzy" => {
-                let split = if mode == "initials" { crate::search::split_consonants(folded) } else { folded.clone() };
-                // 한글 검색어는 띄어쓰기를 무시하고, 와일드카드는 어떤 글자든 될 수 있다.
-                let needed: String = split.chars().filter(|c| !c.is_whitespace() && !matches!(c, '*' | '?')).collect();
-                let bits = letters(compact.as_deref().unwrap_or(&needed));
-                vec![if *path || full_path { (0, bits) } else { (bits, bits) }]
-            }
+            Query::Text { letters, path, .. } => vec![(if *path || full_path { 0 } else { *letters }, *letters)],
             _ => vec![(0, 0)],
         }
     }
@@ -488,7 +502,7 @@ impl Query {
                 .iter()
                 .any(|name| normalize(name).contains(tag.as_str()))
                 .then_some(0),
-            Query::Content(text) => item.content?.contains(text.as_str()).then_some(0),
+            Query::Content(_, finder) => finder.find(item.content?.as_bytes()).map(|_| 0),
             Query::Number { field, low, high } => {
                 let number = match *field {
                     "size" if item.directory => return None,
@@ -500,20 +514,21 @@ impl Query {
                 };
                 (*low <= number && number <= *high).then_some(0)
             }
-            Query::Text { folded, path, .. } => {
-                let name = if *path { None } else { self.score(item.name, Some(item.original)) };
-                name.or_else(|| (*path || item.full_path).then(|| self.score(item.path, None)).flatten().map(|score| score + BY_PATH))
-                    .or_else(|| (item.search_content && !*path && folded.chars().count() >= 2 && item.content?.contains(folded.as_str())).then_some(BY_CONTENT))
+            Query::Text { body, letters, path, .. } => {
+                let within = |found: u64| letters & !found == 0;
+                let name = if *path || !within(item.letters) { None } else { self.score(item.name, Some(item.original)) };
+                name.or_else(|| ((*path || item.full_path) && within(item.path_letters)).then(|| self.score(item.path, None)).flatten().map(|score| score + BY_PATH))
+                    .or_else(|| if item.search_content { body.as_ref()?.find(item.content?.as_bytes()).map(|_| BY_CONTENT) } else { None })
             }
         }
     }
     // 검색어 하나가 값에 얼마나 잘 맞는지 구한다. original은 약어를 만들 원래 이름이고, 경로를 볼 때는 없다.
     fn score(&self, value: &str, original: Option<&str>) -> Option<usize> {
-        let Query::Text { text, compact, pattern, hint, mode, .. } = self else { return None };
+        let Query::Text { text, finder, compact, pattern, hint, mode, .. } = self else { return None };
         // 와일드카드는 값 전체와 맞아야 하므로 포함 여부로 판단하지 않는다.
         let anchored = mode == "wildcard" || text.contains(['*', '?']);
         if !anchored {
-            if let Some(at) = value.find(text.as_str()) {
+            if let Some(at) = finder.find(value.as_bytes()) {
                 return Some(if at > 0 { 2 } else { usize::from(value.len() != text.len()) });
             }
         }
@@ -540,6 +555,6 @@ impl Query {
 }
 
 // 이름에서 공백과 구분 기호를 뺀다.
-fn squeeze(value: &str) -> String {
+pub(crate) fn squeeze(value: &str) -> String {
     value.chars().filter(|c| !crate::search::is_separator(*c)).collect()
 }

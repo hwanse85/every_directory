@@ -28,6 +28,8 @@ const MAX_TEXT: usize = 64 * 1024;
 const MAX_TOTAL: usize = 256 * 1024 * 1024;
 // 새 문서를 넣는 동안 잠시 한도를 넘어도 되는 크기
 const MARGIN: usize = 16 * 1024 * 1024;
+// 열지 못한 문서를 다시 읽어 보는 간격
+const RETRY: Duration = Duration::from_secs(5 * 60);
 
 // 본문 색인 대상 확장자인지 확인한다.
 pub fn supported(extension: &str) -> bool {
@@ -54,7 +56,7 @@ pub fn decode(bytes: &[u8]) -> String {
 
 // 운영체제 변환기로 CP949(EUC-KR 확장) 바이트를 바꾼다.
 #[cfg(target_os = "macos")]
-fn cp949(bytes: &[u8]) -> Option<String> {
+pub(crate) fn cp949(bytes: &[u8]) -> Option<String> {
     use objc2::AllocAnyThread;
     use objc2_foundation::{NSData, NSString};
     // kCFStringEncodingDOSKorean(0x0422)을 NSStringEncoding으로 바꾼 값
@@ -65,7 +67,7 @@ fn cp949(bytes: &[u8]) -> Option<String> {
 }
 
 #[cfg(windows)]
-fn cp949(bytes: &[u8]) -> Option<String> {
+pub(crate) fn cp949(bytes: &[u8]) -> Option<String> {
     use windows_sys::Win32::Globalization::MultiByteToWideChar;
     if bytes.is_empty() || bytes.len() > i32::MAX as usize {
         return None;
@@ -83,7 +85,7 @@ fn cp949(bytes: &[u8]) -> Option<String> {
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn cp949(_bytes: &[u8]) -> Option<String> {
+pub(crate) fn cp949(_bytes: &[u8]) -> Option<String> {
     None
 }
 
@@ -91,9 +93,13 @@ fn cp949(_bytes: &[u8]) -> Option<String> {
 pub fn extract(path: &Path, extension: &str) -> Result<String, String> {
     let text = if extension == "pdf" {
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-        crate::pdf_text::extract(&bytes, MAX_TEXT)
+        crate::pdf_text::extract(&bytes, MAX_TEXT)?
     } else {
-        document::plain(&document::read(path, extension, MAX_TEXT * 2, usize::MAX).map_err(|e| e.to_string())?.blocks)
+        let document = document::read(path, extension, MAX_TEXT * 2, usize::MAX).map_err(|e| e.to_string())?;
+        match document.notice {
+            Some(reason) if document.blocks.is_empty() => return Err(reason),
+            _ => document::plain(&document.blocks),
+        }
     };
     // 연속 공백을 하나로 줄여 색인 크기를 줄인다.
     let mut compact = String::with_capacity(text.len().min(MAX_TEXT));
@@ -109,13 +115,49 @@ pub fn extract(path: &Path, extension: &str) -> Result<String, String> {
     Ok(crate::search::normalize(&compact))
 }
 
-// 저장 파일에 이어 적는 문서 하나: 항목 id, 수정 시각, 크기, 본문
+// 클라우드에만 있고 이 PC에는 내려받지 않은 파일인지 확인한다. 읽으면 내려받게 되므로 본문 색인에서 뺀다.
+fn online_only(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else { return false };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // FILE_ATTRIBUTE_OFFLINE · RECALL_ON_OPEN · RECALL_ON_DATA_ACCESS
+        metadata.file_attributes() & (0x1000 | 0x4_0000 | 0x40_0000) != 0
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        // SF_DATALESS
+        metadata.st_flags() & 0x4000_0000 != 0
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = metadata;
+        false
+    }
+}
+
+// 저장 파일에 이어 적는 문서 하나: 항목 id, 수정 시각, 크기, 본문, 읽지 못했는지
 #[derive(Serialize, Deserialize)]
 struct Saved {
     id: String,
     modified: u64,
     size: u64,
     text: String,
+    #[serde(default)]
+    failed: bool,
+}
+
+// 한 번 읽은 문서. 수정 시각과 크기가 같으면 다시 읽지 않는다.
+#[derive(Clone, Copy)]
+struct Known {
+    modified: u64,
+    size: u64,
+    // 암호·손상 등으로 글을 읽지 못했는지
+    failed: bool,
+    // 다른 프로그램이 잠갔거나 온라인에만 있어 열지 못한 문서를 다시 읽을 시각.
+    // 저장하지 않으므로 앱을 다시 켜면 바로 다시 읽는다.
+    retry: Option<Instant>,
 }
 
 // 본문 색인 작업 상태
@@ -123,10 +165,11 @@ struct Saved {
 pub struct ContentState {
     pub enabled: AtomicBool,
     running: AtomicBool,
-    // 색인한 항목 id → (수정 시각, 크기). store와 함께 잠글 때는 store를 먼저 잠근다.
-    known: Mutex<HashMap<String, (u64, u64)>>,
+    // 색인한 항목 id → 읽은 문서. store와 함께 잠글 때는 store를 먼저 잠근다.
+    known: Mutex<HashMap<String, Known>>,
+    // 저장한 본문을 불러오고 무엇을 더 읽을지 정하는 중인지
+    loading: AtomicBool,
     pub pending: AtomicUsize,
-    pub failed: AtomicUsize,
     // 한도를 넘어 색인하지 않은 오래된 문서 수
     skipped: AtomicUsize,
     // 색인한 원본 파일 크기 합
@@ -144,6 +187,9 @@ fn saved_path(engine: &Engine) -> std::path::PathBuf {
 pub fn set_enabled(engine: &Arc<Engine>, enabled: bool) {
     let state = &engine.content;
     let before = state.enabled.swap(enabled, Ordering::SeqCst);
+    if before != enabled {
+        state.loading.store(enabled, Ordering::SeqCst);
+    }
     if !enabled {
         state.known.lock().unwrap().clear();
         state.source_bytes.store(0, Ordering::SeqCst);
@@ -177,7 +223,7 @@ fn load(engine: &Engine) {
         // 끝이 잘린 파일은 읽은 데까지만 쓰고 나머지는 다시 뽑는다.
         let Ok(item) = item else { break };
         bytes += item.size as usize;
-        stamps.insert(item.id.clone(), (item.modified, item.size));
+        stamps.insert(item.id.clone(), Known { modified: item.modified, size: item.size, failed: item.failed, retry: None });
         texts.insert(item.id, item.text);
     }
     let mut store = engine.store.lock().unwrap();
@@ -193,12 +239,12 @@ fn load(engine: &Engine) {
 
 // 메모리 색인을 압축해 저장한다. 검색을 막거나 메모리를 두 배로 쓰지 않도록 문서 하나씩 꺼내 적는다.
 fn save(engine: &Engine) -> Result<(), String> {
-    let known: Vec<(String, (u64, u64))> = engine.content.known.lock().unwrap().iter().map(|(id, stamp)| (id.clone(), *stamp)).collect();
+    let known: Vec<(String, Known)> = engine.content.known.lock().unwrap().iter().filter(|(_, known)| known.retry.is_none()).map(|(id, known)| (id.clone(), *known)).collect();
     let mut file = tempfile::NamedTempFile::new_in(&engine.data).map_err(|e| e.to_string())?;
     let mut encoder = ZlibEncoder::new(std::io::BufWriter::new(file.as_file_mut()), Compression::default());
-    for (id, (modified, size)) in known {
+    for (id, Known { modified, size, failed, .. }) in known {
         let Some(text) = engine.store.lock().unwrap().index.content.get(&id).cloned() else { continue };
-        serde_json::to_writer(&mut encoder, &Saved { id, modified, size, text }).map_err(|e| e.to_string())?;
+        serde_json::to_writer(&mut encoder, &Saved { id, modified, size, text, failed }).map_err(|e| e.to_string())?;
     }
     encoder.finish().map_err(|e| e.to_string())?.flush().map_err(|e| e.to_string())?;
     file.persist(saved_path(engine)).map_err(|e| e.to_string())?;
@@ -208,16 +254,18 @@ fn save(engine: &Engine) -> Result<(), String> {
 // 새로 뽑을 문서 하나: 항목 id, 파일 경로, 확장자, 수정 시각, 크기
 type Document = (String, std::path::PathBuf, String, u64, u64);
 
-// 이번에 할 일: 새로 뽑을 문서, 지울 문서, 한도를 넘어 빼 둔 문서 수
+// 이번에 할 일: 새로 뽑을 문서, 지난번에 열지 못해 다시 읽어 볼 문서, 지울 문서, 한도를 넘어 빼 둔 문서 수
 #[derive(Default)]
 struct Plan {
     todo: Vec<Document>,
+    again: Vec<Document>,
     removed: Vec<String>,
     skipped: usize,
 }
 
 // 색인 항목과 본문 색인을 비교한다. 최근에 고친 문서부터 담고, 한도를 넘기는 오래된 문서는 뺀다.
 fn plan(engine: &Engine, limit: usize) -> Plan {
+    let now = Instant::now();
     let store = engine.store.lock().unwrap();
     let known = engine.content.known.lock().unwrap();
     let mut documents: Vec<_> = store
@@ -237,10 +285,11 @@ fn plan(engine: &Engine, limit: usize) -> Plan {
             continue;
         }
         let id = table.id(record);
-        if known.get(&id) == Some(&(record.modified, record.size)) {
-            used += store.index.content.get(&id).map_or(0, String::len);
-        } else {
-            plan.todo.push((id.clone(), table.file(record), record.extension().to_owned(), record.modified, record.size));
+        let document = || (id.clone(), table.file(record), record.extension().to_owned(), record.modified, record.size);
+        match known.get(&id).filter(|known| (known.modified, known.size) == (record.modified, record.size)) {
+            None => plan.todo.push(document()),
+            Some(known) if known.retry.is_some_and(|time| time <= now) => plan.again.push(document()),
+            Some(_) => used += store.index.content.get(&id).map_or(0, String::len),
         }
         kept.insert(id);
     }
@@ -253,52 +302,58 @@ fn forget(engine: &Engine, removed: &[String]) {
     let mut store = engine.store.lock().unwrap();
     let mut known = engine.content.known.lock().unwrap();
     for id in removed {
-        if let Some((_, size)) = known.remove(id) {
-            engine.content.source_bytes.fetch_sub(size as usize, Ordering::SeqCst);
+        if let Some(old) = known.remove(id) {
+            engine.content.source_bytes.fetch_sub(old.size as usize, Ordering::SeqCst);
         }
     }
     store.index.update_content(removed, vec![]);
 }
 
-// 문서 묶음의 본문을 뽑아 색인에 넣는다.
-fn read_documents(engine: &Engine, documents: &[Document]) {
-    let mut added = vec![];
-    for (id, path, extension, _, _) in documents {
-        // 읽지 못한 문서(암호·손상)도 같은 버전은 다시 시도하지 않도록 빈 본문으로 적어 둔다.
-        let text = extract(path, extension).unwrap_or_else(|_| {
-            engine.content.failed.fetch_add(1, Ordering::SeqCst);
-            String::new()
-        });
-        added.push((id.clone(), text));
+// 문서 묶음의 본문을 뽑아 색인에 넣고, 저장할 것이 생겼는지 돌려준다.
+fn read_documents(engine: &Engine, documents: &[Document]) -> bool {
+    let mut read = vec![];
+    for (id, path, extension, modified, size) in documents {
+        let text = if online_only(path) { None } else { extract(path, extension).ok() };
+        // 암호가 걸렸거나 손상된 문서는 고칠 때까지 다시 읽지 않는다. 열 수조차 없으면 나중에 다시 읽는다.
+        let later = text.is_none() && (online_only(path) || std::fs::File::open(path).is_err());
+        let known = Known { modified: *modified, size: *size, failed: text.is_none(), retry: later.then(|| Instant::now() + RETRY) };
+        read.push((id.clone(), known, text.unwrap_or_default()));
     }
     // 뽑는 동안 본문 검색을 껐으면 넣지 않는다.
     let mut store = engine.store.lock().unwrap();
-    let mut known = engine.content.known.lock().unwrap();
+    let mut all = engine.content.known.lock().unwrap();
     if !engine.content.enabled.load(Ordering::SeqCst) {
-        return;
+        return false;
     }
-    for (id, _, _, modified, size) in documents {
-        if let Some((_, old)) = known.insert(id.clone(), (*modified, *size)) {
-            engine.content.source_bytes.fetch_sub(old as usize, Ordering::SeqCst);
+    let mut changed = false;
+    let mut added = vec![];
+    for (id, known, text) in read {
+        changed |= known.retry.is_none();
+        if let Some(old) = all.insert(id.clone(), known) {
+            engine.content.source_bytes.fetch_sub(old.size as usize, Ordering::SeqCst);
         }
-        engine.content.source_bytes.fetch_add(*size as usize, Ordering::SeqCst);
+        engine.content.source_bytes.fetch_add(known.size as usize, Ordering::SeqCst);
+        added.push((id, text));
     }
     store.index.update_content(&[], added);
+    changed
 }
 
-// 바뀐 문서를 한 차례 반영한다. 바뀐 것이 있었는지와, 한도에 닿아 바로 한 번 더 해야 하는지를 돌려준다.
+// 바뀐 문서를 한 차례 반영한다. 저장할 것이 생겼는지와, 한도에 닿아 바로 한 번 더 해야 하는지를 돌려준다.
 fn refresh(engine: &Engine, limit: usize) -> (bool, bool) {
     let state = &engine.content;
     let plan = plan(engine, limit);
+    // 다시 읽어 보는 문서는 남은 문서로 세지 않는다.
     state.pending.store(plan.todo.len(), Ordering::SeqCst);
     state.skipped.store(plan.skipped, Ordering::SeqCst);
-    let changed = !plan.removed.is_empty() || !plan.todo.is_empty();
-    if !plan.removed.is_empty() {
+    state.loading.store(false, Ordering::SeqCst);
+    let mut changed = !plan.removed.is_empty();
+    if changed {
         forget(engine, &plan.removed);
     }
     let mut again = false;
     // 100개씩 뽑아 넣어서 진행 중에도 검색할 수 있게 한다.
-    for (done, documents) in plan.todo.chunks(100).enumerate() {
+    for (done, documents) in plan.todo.chunks(100).chain(plan.again.chunks(100)).enumerate() {
         if !state.enabled.load(Ordering::SeqCst) {
             break;
         }
@@ -307,7 +362,7 @@ fn refresh(engine: &Engine, limit: usize) -> (bool, bool) {
             again = true;
             break;
         }
-        read_documents(engine, documents);
+        changed |= read_documents(engine, documents);
         state.pending.store(plan.todo.len().saturating_sub((done + 1) * 100), Ordering::SeqCst);
     }
     if !again {
@@ -325,12 +380,19 @@ fn worker(engine: Arc<Engine>) {
     }
     let mut unsaved = false;
     let mut last_save: Option<Instant> = None;
+    // 마지막으로 살펴본 색인의 버전. 바뀐 것이 없으면 문서 목록을 다시 훑지 않는다.
+    let mut seen = None;
     loop {
         if engine.content.enabled.load(Ordering::SeqCst) {
-            let (changed, again) = refresh(&engine, MAX_TOTAL);
-            unsaved |= changed;
-            if again {
-                continue;
+            let version = engine.store.lock().unwrap().version;
+            let due = || engine.content.known.lock().unwrap().values().any(|known| known.retry.is_some_and(|time| time <= Instant::now()));
+            if seen != Some(version) || engine.content.loading.load(Ordering::SeqCst) || due() {
+                let (changed, again) = refresh(&engine, MAX_TOTAL);
+                unsaved |= changed;
+                seen = (!again).then_some(version);
+                if again {
+                    continue;
+                }
             }
             // 처음 색인을 마치면 바로, 이후에는 30초에 한 번까지만 저장한다.
             if unsaved && last_save.is_none_or(|time| time.elapsed() > Duration::from_secs(30)) {
@@ -349,6 +411,7 @@ fn worker(engine: Arc<Engine>) {
 // 설정 화면에 보여 줄 본문 색인 상태
 pub fn status(engine: &Engine) -> Value {
     let (documents, text_bytes) = engine.store.lock().unwrap().index.content_size();
+    let failed = engine.content.known.lock().unwrap().values().filter(|known| known.failed).count();
     let disk = std::fs::metadata(saved_path(engine)).map(|m| m.len()).unwrap_or(0);
     json!({
         "enabled": engine.content.enabled.load(Ordering::SeqCst),
@@ -356,8 +419,9 @@ pub fn status(engine: &Engine) -> Value {
         "textBytes": text_bytes,
         "diskBytes": disk,
         "sourceBytes": engine.content.source_bytes.load(Ordering::SeqCst),
+        "loading": engine.content.loading.load(Ordering::SeqCst),
         "pending": engine.content.pending.load(Ordering::SeqCst),
-        "failed": engine.content.failed.load(Ordering::SeqCst),
+        "failed": failed,
         "skipped": engine.content.skipped.load(Ordering::SeqCst),
         "limitBytes": MAX_TOTAL,
     })
@@ -449,6 +513,105 @@ mod tests {
         load(&engine);
         assert_eq!(names(&engine), ["중간.txt", "최근.txt"]);
         assert_eq!(refresh(&engine, limit), (false, false));
+    }
+
+    // 문서 폴더를 색인하고 본문 검색을 켠 엔진
+    fn engine(data: &Path, files: &Path) -> Arc<Engine> {
+        let engine = Engine::start(data.to_path_buf(), false).unwrap();
+        engine.wait_ready().unwrap();
+        engine.scan(&json!({ "absolutePath": files.to_string_lossy() })).unwrap();
+        engine.content.enabled.store(true, Ordering::SeqCst);
+        engine
+    }
+
+    // 본문에서 찾은 문서 수
+    fn found(engine: &Engine, word: &str) -> u64 {
+        let options = serde_json::from_value(json!({ "query": format!("content:{word}") })).unwrap();
+        engine.store.lock().unwrap().index.search(&options).unwrap().total as u64
+    }
+
+    #[test]
+    fn documents_that_could_not_be_opened_are_read_again() {
+        let (data, files) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let locked = files.path().join("잠긴 문서.txt");
+        std::fs::write(&locked, "위약금 조항").unwrap();
+        std::fs::write(files.path().join("깨진 문서.docx"), "PK\u{3}\u{4}깨진 파일").unwrap();
+        let engine = engine(data.path(), files.path());
+        {
+            // 다른 프로그램이 잠갔거나 권한이 없어 열 수 없는 동안
+            #[cfg(windows)]
+            let _lock = std::os::windows::fs::OpenOptionsExt::share_mode(std::fs::OpenOptions::new().read(true), 0).open(&locked).unwrap();
+            #[cfg(unix)]
+            std::fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+            assert_eq!(refresh(&engine, MAX_TOTAL), (true, false));
+            assert_eq!((status(&engine)["failed"].as_u64(), found(&engine, "위약금")), (Some(2), 0));
+            assert_eq!(refresh(&engine, MAX_TOTAL), (false, false), "다시 읽을 때가 아니면 그대로 둔다");
+        }
+        #[cfg(unix)]
+        std::fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
+        // 앱을 다시 켜면 열지 못한 문서만 바로 다시 읽는다. 깨진 문서는 다시 읽지 않지만 수는 그대로 알린다.
+        save(&engine).unwrap();
+        load(&engine);
+        assert_eq!(plan(&engine, MAX_TOTAL).todo.len(), 1);
+        assert_eq!(status(&engine)["failed"], 1);
+        // 켜 둔 채로도 때가 되면 다시 읽는다.
+        for retry in [None, Some(Instant::now())] {
+            if let Some(time) = retry {
+                let mut known = engine.content.known.lock().unwrap();
+                known.values_mut().filter(|known| !known.failed).for_each(|known| known.retry = Some(time));
+                drop(known);
+                std::fs::write(&locked, "위약금 조건").unwrap();
+                assert_eq!(plan(&engine, MAX_TOTAL).again.len(), 1);
+            }
+            assert_eq!(refresh(&engine, MAX_TOTAL), (true, false));
+            assert_eq!((status(&engine)["failed"].as_u64(), found(&engine, "위약금")), (Some(1), 1));
+        }
+        assert_eq!(found(&engine, "조건"), 1);
+    }
+
+    #[test]
+    fn says_it_is_loading_until_the_saved_text_is_ready() {
+        let (data, files) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(files.path().join("보고.txt"), "분기 실적").unwrap();
+        {
+            let engine = engine(data.path(), files.path());
+            refresh(&engine, MAX_TOTAL);
+            save(&engine).unwrap();
+        }
+        // 다시 켠 앱: 본문을 다 불러올 때까지는 불러오는 중이라고 알린다.
+        let engine = Engine::new(data.path().to_path_buf()).unwrap();
+        let hold = engine.store.lock().unwrap();
+        set_enabled(&engine, true);
+        assert!(engine.content.loading.load(Ordering::SeqCst));
+        drop(hold);
+        let limit = Instant::now() + Duration::from_secs(10);
+        while status(&engine)["loading"] == true {
+            assert!(Instant::now() < limit);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!((found(&engine, "실적"), status(&engine)["pending"].as_u64()), (1, Some(0)));
+        // 끄면 불러오는 중으로 남지 않는다.
+        set_enabled(&engine, false);
+        assert_eq!((status(&engine)["loading"].as_bool(), found(&engine, "실적")), (Some(false), 0));
+    }
+
+    // 온라인 전용 표시는 Windows에서만 직접 붙여 볼 수 있다.
+    #[cfg(windows)]
+    #[test]
+    fn files_kept_only_online_are_not_downloaded() {
+        let (data, files) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let path = files.path().join("보고.txt");
+        std::fs::write(&path, "분기 실적").unwrap();
+        let mark = |flag: &str| assert!(std::process::Command::new("attrib").arg(flag).arg(&path).status().unwrap().success());
+        mark("+O");
+        let engine = engine(data.path(), files.path());
+        refresh(&engine, MAX_TOTAL);
+        assert_eq!((found(&engine, "실적"), status(&engine)["failed"].as_u64()), (0, Some(1)));
+        // 이 PC에 내려받으면 다음에 다시 읽는다.
+        mark("-O");
+        engine.content.known.lock().unwrap().values_mut().for_each(|known| known.retry = Some(Instant::now()));
+        refresh(&engine, MAX_TOTAL);
+        assert_eq!((found(&engine, "실적"), status(&engine)["failed"].as_u64()), (1, Some(0)));
     }
 
     #[test]

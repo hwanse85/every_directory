@@ -6,12 +6,15 @@ use crate::{
 };
 use serde_json::{json, Value};
 use std::{
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
 };
 
 // 기억하는 작업 수
 const LIMIT: usize = 50;
+// 되돌리지 못한 작업을 알릴 때 붙이는 말. 화면은 이 말이 있으면 ‘이 작업 건너뛰기’ 단추를 보여 준다.
+const SKIPPABLE: &str = " · 이 작업은 건너뛸 수 있습니다.";
 
 // 디스크에 생긴 변화 하나. 반대로 하면 되돌리기, 그것을 다시 반대로 하면 다시 실행이다.
 #[derive(Clone, Debug)]
@@ -33,15 +36,21 @@ pub struct Log {
     pub label: String,
     pub changes: Vec<Change>,
     pub touched: Vec<PathBuf>,
+    // 휴지통이 없는 드라이브라 되살릴 수 없게 지워진 항목 수
+    pub lost: usize,
 }
 impl Log {
-    // 변화와 그 경로를 함께 적는다.
+    // 변화와 그 경로를 함께 적는다. 되살릴 수 없게 지워진 항목은 되돌리기 목록에 넣지 않고 수만 센다.
     pub fn add(&mut self, change: Change) {
         self.touch(&change);
-        self.changes.push(change);
+        if matches!(&change, Change::Trashed(kept) if kept.lost()) {
+            self.lost += 1;
+        } else {
+            self.changes.push(change);
+        }
     }
     // 변화가 생긴 경로를 색인 갱신 대상에 넣는다.
-    fn touch(&mut self, change: &Change) {
+    pub(crate) fn touch(&mut self, change: &Change) {
         match change {
             Change::Moved(pairs) => self.touched.extend(pairs.iter().flat_map(|(from, to)| [from.clone(), to.clone()])),
             Change::Created(path) | Change::Removed(path) => self.touched.push(path.clone()),
@@ -91,26 +100,53 @@ pub fn label(paths: &[PathBuf], action: &str) -> String {
     }
 }
 
+// 반대로 하다 멈춘 까닭과 지금 상태
+struct Half {
+    error: String,
+    // 아직 반대로 하지 못한 변화
+    left: Vec<Change>,
+    // 이미 반대로 한 만큼. 다시 반대로 할 수 있는 꼴로 적는다.
+    done: Vec<Change>,
+}
+
 // 변화 하나를 반대로 하고, 다시 반대로 할 수 있는 변화를 돌려준다.
-fn revert(engine: &Engine, change: &Change) -> Result<Change, String> {
-    match change {
+fn revert(engine: &Engine, change: Change) -> Result<Change, Half> {
+    let result = match &change {
         Change::Moved(pairs) => {
             let back: Vec<_> = pairs.iter().map(|(from, to)| (to.clone(), from.clone())).collect();
-            relocate(&back)?;
-            Ok(Change::Moved(back))
+            match relocate(&back) {
+                Ok(()) => Ok(Change::Moved(back)),
+                // 다른 드라이브로 옮겼던 항목은 Windows의 이동 기능으로 되돌린다. 도중에 멈추면 폴더가 양쪽에 나뉜다.
+                #[cfg(windows)]
+                Err(stuck) if stuck.far => {
+                    use crate::transfer::settle;
+                    let (from, to) = &pairs[0];
+                    return match crate::windows_file_ops::transfer(&back, true) {
+                        Ok(()) => Ok(Change::Moved(back)),
+                        Err(error) => Err(Half { error, left: settle(from, to), done: settle(to, from) }),
+                    };
+                }
+                Err(stuck) => {
+                    let now: HashMap<_, _> = stuck.moved.into_iter().collect();
+                    let (mut left, mut done) = (vec![], vec![]);
+                    for (from, to) in pairs {
+                        match now.get(to) {
+                            Some(place) if place == from => done.push((to.clone(), from.clone())),
+                            place => left.push((from.clone(), place.unwrap_or(to).clone())),
+                        }
+                    }
+                    let list = |pairs: Vec<_>| if pairs.is_empty() { vec![] } else { vec![Change::Moved(pairs)] };
+                    return Err(Half { error: stuck.error, left: list(left), done: list(done) });
+                }
+            }
         }
         // 비어 있는 폴더는 휴지통에 쌓지 않고 바로 지운다. 안에 무엇이든 있으면 지워지지 않는다.
         Change::Created(path) if path.is_dir() && fs::remove_dir(path).is_ok() => Ok(Change::Removed(path.clone())),
-        Change::Created(path) => Ok(Change::Trashed(trash::put(engine, path)?)),
-        Change::Trashed(kept) => {
-            trash::restore(kept)?;
-            Ok(Change::Created(kept.original.clone()))
-        }
-        Change::Removed(path) => {
-            fs::create_dir_all(path).map_err(|e| e.to_string())?;
-            Ok(Change::Created(path.clone()))
-        }
-    }
+        Change::Created(path) => trash::put(engine, path).map(Change::Trashed),
+        Change::Trashed(kept) => trash::restore(kept).map(|()| Change::Created(kept.original.clone())),
+        Change::Removed(path) => fs::create_dir_all(path).map(|()| Change::Created(path.clone())).map_err(|error| error.to_string()),
+    };
+    result.map_err(|error| Half { error, left: vec![change], done: vec![] })
 }
 
 // 되돌릴 파일이 이미 없어져 다시 시도해도 소용없는지 확인한다.
@@ -132,32 +168,47 @@ pub fn run(engine: &Engine, back: bool, log: &mut Log) -> Result<Value, String> 
     let created: Vec<PathBuf> = changes.iter().filter_map(|change| if let Change::Created(path) = change { Some(path.clone()) } else { None }).collect();
     if let Err(error) = protect(engine, &created) {
         engine.history.lock().unwrap().list(back).push(Step { label, changes });
-        return Err(error);
+        return Err(error + SKIPPABLE);
     }
     let mut done = vec![];
     while let Some(change) = changes.pop() {
-        match revert(engine, &change) {
+        match revert(engine, change) {
             Ok(inverse) => {
                 log.touch(&inverse);
                 done.push(inverse);
             }
-            Err(error) => {
-                changes.push(change);
+            Err(half) => {
+                let error = half.error;
+                half.left.iter().chain(&half.done).for_each(|change| log.touch(change));
+                changes.extend(half.left);
+                done.extend(half.done);
+                // 이미 되돌린 변화를 다시 반대로 해 시작하기 전 상태로 돌린다. 그것도 안 되는 변화는 되돌린 채로 둔다.
                 while let Some(change) = done.pop() {
-                    if let Ok(original) = revert(engine, &change) {
-                        log.touch(&original);
-                        changes.push(original);
-                    }
+                    let again = revert(engine, change).map_or_else(|half| half.done, |original| vec![original]);
+                    again.iter().for_each(|change| log.touch(change));
+                    changes.extend(again);
                 }
                 let action = if back { "되돌리지" } else { "다시 실행하지" };
                 if changes.iter().any(gone) {
                     return Err(format!("{label}: {action} 못했습니다. 그 뒤에 파일이 옮겨지거나 지워져 되돌리기 목록에서 뺐습니다. ({error})"));
                 }
                 engine.history.lock().unwrap().list(back).push(Step { label: label.clone(), changes });
-                return Err(format!("{label}: {action} 못했습니다. {error}"));
+                return Err(format!("{label}: {action} 못했습니다. {error}{SKIPPABLE}"));
             }
         }
     }
-    engine.history.lock().unwrap().list(!back).push(Step { label: label.clone(), changes: done });
+    // 되돌리느라 지운 새 파일이 휴지통 없는 드라이브에서 완전히 지워졌으면 그 항목은 다시 실행할 수 없다.
+    done.retain(|change| !matches!(change, Change::Trashed(kept) if kept.lost()));
+    if !done.is_empty() {
+        engine.history.lock().unwrap().list(!back).push(Step { label: label.clone(), changes: done });
+    }
     Ok(json!({"count": 1, "label": label}))
+}
+
+// 원래 자리에 다른 파일이 생기는 등으로 막힌 작업을 목록에서 빼, 그 앞의 작업을 되돌릴 수 있게 한다. 파일은 바꾸지 않는다.
+pub fn skip(engine: &Engine, back: bool) -> Result<Value, String> {
+    let mut history = engine.history.lock().unwrap();
+    let step = history.list(back).pop().ok_or("건너뛸 작업이 없습니다.")?;
+    let next = history.list(back).last().map(|step| step.label.clone());
+    Ok(json!({"count": 1, "label": step.label, "next": next}))
 }

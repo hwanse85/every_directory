@@ -254,11 +254,35 @@ fn reads_slides_in_presentation_order() {
 }
 
 #[test]
+fn reads_tables_on_slides() {
+    let dir = tempfile::tempdir().unwrap();
+    let words = |text: &str| format!("<a:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang=\"ko-KR\"/><a:t>{text}</a:t></a:r></a:p></a:txBody><a:tcPr/>");
+    let blank = "<a:txBody><a:bodyPr/><a:p><a:endParaRPr/></a:p></a:txBody><a:tcPr/>";
+    // 합친 칸은 첫 칸에 합친 수를 적고 나머지 칸도 비워서 적어 둔다.
+    let slide = format!(
+        "<p:sld><p:sp><p:txBody><a:p><a:r><a:t>예산 현황</a:t></a:r></a:p></p:txBody></p:sp><p:graphicFrame><a:graphic><a:graphicData><a:tbl><a:tblPr/><a:tblGrid><a:gridCol w=\"9\"/><a:gridCol w=\"9\"/><a:gridCol w=\"9\"/></a:tblGrid><a:tr h=\"9\"><a:tc gridSpan=\"2\">{}</a:tc><a:tc hMerge=\"1\">{blank}</a:tc><a:tc>{}</a:tc></a:tr><a:tr h=\"9\"><a:tc>{}</a:tc><a:tc>{}</a:tc><a:tc>{}</a:tc></a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame></p:sld>",
+        words("구분"),
+        words("금액"),
+        words("설비"),
+        words("점검 &amp; 보수"),
+        words("1,200")
+    );
+    let pptx = zipped(dir.path(), "예산.pptx", &[("ppt/slides/slide1.xml", &slide)]);
+    assert_eq!(read(&pptx).blocks, [title("슬라이드 1"), text("예산 현황"), table(&[&["구분", "", "금액"], &["설비", "점검 & 보수", "1,200"]])]);
+}
+
+#[test]
 fn reads_exported_tables_and_plain_text() {
     let dir = tempfile::tempdir().unwrap();
     // 사내 시스템이 .xls 이름으로 내려 주는 HTML 표
     let html = "<html><head><style>td{color:red}</style></head><body><table border=1><tr><th>사번</th><th colspan=2>이름</th></tr><tr><td>101</td><td>홍길동</td><td>과장<br>팀장</td></tr></table></body></html>";
     assert_eq!(read_bytes(dir.path(), "명단.xls", html.as_bytes()).blocks, [table(&[&["사번", "이름", ""], &["101", "홍길동", "과장\n팀장"]])]);
+    // 엑셀 2003 XML: 빈 줄과 빈 칸은 빼고 다음 번호를 적는다. 만든 사람 같은 문서 정보는 본문이 아니다.
+    let xml = r#"<?xml version="1.0"?><?mso-application progid="Excel.Sheet"?><Workbook xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet"><DocumentProperties><Author>작성자</Author></DocumentProperties><Styles><Style ss:ID="s1"><Font ss:Bold="1"/></Style></Styles>
+      <Worksheet ss:Name="정산 &amp; 결산"><Table><Column ss:Width="50"/><Row><Cell ss:MergeAcross="1"><Data ss:Type="String">출장비</Data></Cell><Cell><Data ss:Type="Number">1234567</Data></Cell></Row><Row/>
+      <Row ss:Index="4"><Cell ss:Index="3"><Data ss:Type="String">위약금</Data></Cell></Row></Table><WorksheetOptions><Zoom>90</Zoom></WorksheetOptions></Worksheet></Workbook>"#;
+    let title = Block::Title { text: "정산 & 결산".into() };
+    assert_eq!(read_bytes(dir.path(), "정산.xls", xml.as_bytes()).blocks, [title, table(&[&["출장비", "", "1234567"], &["", "", ""], &["", "", "위약금"]])]);
     assert_eq!(read_bytes(dir.path(), "탭.xls", "항목\t값\n가\t1\n".as_bytes()).blocks, [table(&[&["항목", "값"], &["가", "1"]])]);
     assert_eq!(read_bytes(dir.path(), "표.csv", "이름,\"메모, 둘\"\r\n가,\"줄\n바꿈 \"\"인용\"\"\"\r\n".as_bytes()).blocks, [table(&[&["이름", "메모, 둘"], &["가", "줄\n바꿈 \"인용\""]])]);
     // 완성형(CP949) 글자 파일도 깨지지 않는다.
@@ -330,23 +354,41 @@ fn finds_who_is_editing() {
         data
     };
     let write = |name: &str, data: &[u8]| std::fs::write(dir.path().join(name), data).unwrap();
-    for name in ["분기 실적 보고서.docx", "정산.xlsx", "혼자 쓰는 문서.docx", "회의.odt"] {
+    for name in ["분기 실적 보고서.docx", "회의록.docx", "정산.xlsx", "1_정산.xlsx", "신정산.xlsx", "혼자 쓰는 문서.docx", "회의.odt", "지난달 회의 자료.docx", "견적서.hwp"] {
         write(name, b"x");
     }
     write("~$ 실적 보고서.docx", &owner(54, "홍길동"));
+    write("~$회의록.docx", &owner(54, "박 사원"));
     write("~$정산.xlsx", &owner(55, "김 과장"));
     write(".~lock.회의.odt#", ",이 대리,PC-1,26.12.2026 09:00,file:///x;".as_bytes());
-    // 윈도우의 오피스는 문서를 다른 프로그램이 쓰지 못하게 잡아 둔다.
+    // 한 달 전에 비정상 종료로 남은 파일
+    write("~$달 회의 자료.docx", &owner(54, "퇴사자"));
+    std::fs::File::options().write(true).open(dir.path().join("~$달 회의 자료.docx")).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 86400)).unwrap();
+    // 윈도우의 오피스와 한글은 문서를 다른 프로그램이 쓰지 못하게 잡아 둔다.
     #[cfg(windows)]
-    let _held: Vec<_> = {
+    let held: Vec<_> = {
         use std::os::windows::fs::OpenOptionsExt;
-        ["분기 실적 보고서.docx", "정산.xlsx", "회의.odt"].map(|name| std::fs::OpenOptions::new().read(true).share_mode(1).open(dir.path().join(name)).unwrap()).into()
+        ["분기 실적 보고서.docx", "회의록.docx", "정산.xlsx", "회의.odt", "견적서.hwp"].map(|name| std::fs::OpenOptions::new().read(true).share_mode(1).open(dir.path().join(name)).unwrap()).into()
     };
     let editor = |name: &str| document::editor(&dir.path().join(name));
     assert_eq!(editor("분기 실적 보고서.docx").as_deref(), Some("홍길동"));
+    assert_eq!(editor("회의록.docx").as_deref(), Some("박 사원"));
     assert_eq!(editor("정산.xlsx").as_deref(), Some("김 과장"));
     assert_eq!(editor("회의.odt").as_deref(), Some("이 대리"));
-    assert_eq!(editor("혼자 쓰는 문서.docx"), None);
+    // 이름의 뒷부분만 같은 문서, 오래전에 남은 표시, 아무도 열지 않은 문서는 편집 중이 아니다.
+    for name in ["1_정산.xlsx", "신정산.xlsx", "지난달 회의 자료.docx", "혼자 쓰는 문서.docx"] {
+        assert_eq!(editor(name), None, "{name}");
+    }
+    // 이름을 남기지 않는 한글 문서는 윈도우에서 어느 프로그램이 열었는지 알려 준다.
+    let program = editor("견적서.hwp");
+    assert_eq!(program.is_some(), cfg!(windows), "{program:?}");
+    assert!(program.is_none_or(|text| text.starts_with("이 PC의 ") && text.len() > "이 PC의 ".len()));
+    #[cfg(windows)]
+    drop(held);
+    // 워드는 앞 두 글자만 다른 문서끼리 표시를 구별할 수 없다. 잠금을 확인할 수 있는 윈도우는 그 문서만 알린다.
+    write("반기 실적 보고서.docx", b"x");
+    let unsure = editor("분기 실적 보고서.docx");
+    assert_eq!(unsure.as_deref(), if cfg!(windows) { None } else { Some("홍길동(이름이 비슷한 다른 문서일 수 있음)") });
 }
 
 #[test]

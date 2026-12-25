@@ -232,7 +232,7 @@ fn number(attributes: &str, name: &str) -> Option<usize> {
     attribute(attributes, name)?.trim().parse().ok()
 }
 
-// 문단·표로 된 XML(docx·pptx·hwpx)과 표로 내보낸 HTML에서 글과 표를 뽑는다.
+// 문단·표로 된 XML(docx·pptx·hwpx)과 표로 내보낸 HTML·엑셀 2003 XML에서 글과 표를 뽑는다.
 fn markup(xml: &str, html: bool, out: &mut Writer) {
     // 읽는 중인 표. 표 안의 표는 바깥 칸의 글로 합친다.
     #[derive(Default)]
@@ -249,7 +249,12 @@ fn markup(xml: &str, html: bool, out: &mut Writer) {
     // 문단 속성(탭 위치), 옛 버전용 사본, 엑셀·HTML의 꾸밈 정보는 건너뛴다.
     let mut skip: Option<String> = None;
     tags(xml, |name, attributes, opens, single, before| {
-        let lower = name.to_ascii_lowercase();
+        // 엑셀 2003 XML의 줄(Row)과 칸(Cell)은 HTML 표처럼 읽는다.
+        let lower = match name.to_ascii_lowercase() {
+            row if html && row == "row" => "tr".to_owned(),
+            cell if html && cell == "cell" => "td".to_owned(),
+            other => other,
+        };
         if let Some(skipped) = &skip {
             if !opens && lower == *skipped {
                 skip = None;
@@ -272,6 +277,7 @@ fn markup(xml: &str, html: bool, out: &mut Writer) {
             None => out.text(text),
         };
         match lower.as_str() {
+            "documentproperties" | "officedocumentsettings" | "excelworkbook" | "worksheetoptions" | "bindata" if html && opens && !single => skip = Some(lower),
             "ppr" | "fallback" | "style" | "script" | "head" | "title" if opens && !single && (html || !matches!(lower.as_str(), "style" | "script" | "head" | "title")) => skip = Some(lower),
             "t" if !html => keep = opens && !single,
             "tab" if opens => put(&mut open, "\t"),
@@ -292,9 +298,18 @@ fn markup(xml: &str, html: bool, out: &mut Writer) {
                     }
                 }
             }
+            "worksheet" if html && opens => {
+                let mut name = String::new();
+                entities(attribute(attributes, "Name").unwrap_or("시트"), &mut name);
+                out.title(&name);
+            }
+            // 엑셀 2003 XML은 빈 줄과 빈 칸을 빼고, 다음 줄·칸의 번호(Index)를 적는다.
             "tr" => {
                 if let Some(table) = open.last_mut() {
-                    if !opens {
+                    if let (true, Some(index)) = (opens, number(attributes, "Index")) {
+                        table.row = index.saturating_sub(1);
+                    }
+                    if !opens || single {
                         table.row += 1;
                     }
                     table.column = 0;
@@ -305,7 +320,10 @@ fn markup(xml: &str, html: bool, out: &mut Writer) {
                     if opens {
                         table.text.clear();
                         table.address = None;
-                        table.span = if html { number(attributes, "colspan").unwrap_or(1) } else { 1 };
+                        table.span = if html { number(attributes, "colspan").or_else(|| number(attributes, "MergeAcross").map(|more| more.saturating_add(1))).unwrap_or(1) } else { 1 };
+                        if let Some(index) = number(attributes, "Index") {
+                            table.column = index.saturating_sub(1);
+                        }
                     }
                     if !opens || single {
                         let at = table.address.unwrap_or((table.row, table.column));
@@ -877,9 +895,51 @@ fn image_type(data: &[u8]) -> Option<&'static str> {
     [(&b"\x89PNG"[..], "png"), (b"\xff\xd8\xff", "jpeg"), (b"GIF8", "gif"), (b"BM", "bmp")].iter().find(|(magic, _)| data.starts_with(magic)).map(|(_, name)| *name)
 }
 
-// 이 문서를 지금 누가 편집하는지 찾는다. 오피스는 같은 폴더의 숨은 ~$ 파일에, LibreOffice는 .~lock 파일에 이름을 남긴다.
+// 오피스가 문서를 여는 동안 같은 폴더에 남기는 숨은 파일의 이름. 여는 사람의 이름이 들어 있다.
+// 엑셀·파워포인트는 문서 이름 앞에 ~$를 붙이고, 워드는 이름이 8글자 이상이면 앞 두 글자, 7글자면 한 글자를 ~$로 바꾼다.
+fn owner_file(name: &str) -> String {
+    let (stem, extension) = name.rsplit_once('.').unwrap_or((name, ""));
+    let word = ["doc", "docx", "docm", "dot", "dotx", "rtf"].contains(&extension.to_lowercase().as_str());
+    let cut = if word { stem.encode_utf16().count().saturating_sub(6).min(2) } else { 0 };
+    format!("~${}", name.chars().skip(cut).collect::<String>())
+}
+
+// ~$ 파일에 적힌 이름. 앞에 옛 글자표로, 54(워드)나 55(엑셀)째 바이트부터 유니코드로 한 번 더 있다.
+fn owner_name(data: &[u8]) -> Option<String> {
+    let wide = [54, 55].iter().find_map(|at| {
+        let length = u16_at(data, *at) as usize;
+        let text = utf16(data.get(at + 2..at + 2 + length * 2)?);
+        (1..=54).contains(&length).then_some(text).filter(|text| !text.chars().any(|c| c.is_control() || c == '\u{fffd}'))
+    });
+    let short = || data.get(1..1 + *data.first()? as usize).map(crate::content::decode);
+    wide.or_else(short).map(|text| text.trim().to_owned()).filter(|text| !text.is_empty())
+}
+
+// 이 PC에서 파일을 열어 둔 프로그램의 이름(예: 한글 2022)
+#[cfg(windows)]
+fn holder(path: &Path) -> Option<String> {
+    use std::ptr::null;
+    use windows_sys::Win32::System::RestartManager::{RmEndSession, RmGetList, RmRegisterResources, RmStartSession, CCH_RM_SESSION_KEY, RM_PROCESS_INFO};
+    let file: Vec<u16> = crate::file_clipboard::path_text(path).encode_utf16().chain([0]).collect();
+    let mut key = [0u16; CCH_RM_SESSION_KEY as usize + 1];
+    let (mut session, mut needed, mut count, mut reason) = (0, 0, 16, 0);
+    // SAFETY: 끝에 0을 붙인 경로와 크기를 함께 넘긴 목록만 쓰고, 시작한 세션은 반드시 닫는다.
+    unsafe {
+        if RmStartSession(&mut session, 0, key.as_mut_ptr()) != 0 {
+            return None;
+        }
+        let mut list: [RM_PROCESS_INFO; 16] = std::mem::zeroed();
+        let found = RmRegisterResources(session, 1, &file.as_ptr(), 0, null(), 0, null()) == 0 && RmGetList(session, &mut needed, &mut count, list.as_mut_ptr(), &mut reason) == 0 && count > 0;
+        RmEndSession(session);
+        let name = &list[0].strAppName;
+        found.then(|| String::from_utf16_lossy(&name[..name.iter().position(|letter| *letter == 0).unwrap_or(name.len())])).filter(|name| !name.trim().is_empty())
+    }
+}
+
+// 이 문서를 지금 누가 편집하는지 찾는다. 오피스는 숨은 ~$ 파일에, LibreOffice는 .~lock 파일에 이름을 남긴다.
 pub fn editor(path: &Path) -> Option<String> {
-    let name = path.file_name()?.to_str()?;
+    use unicode_normalization::UnicodeNormalization;
+    let name: String = path.file_name()?.to_str()?.nfc().collect();
     let folder = path.parent()?;
     // 윈도우에서는 편집 중인 문서에 쓸 수 없다. 쓸 수 있으면 ~$ 파일은 비정상 종료로 남은 것이다. 파일은 바꾸지 않는다.
     #[cfg(windows)]
@@ -887,21 +947,18 @@ pub fn editor(path: &Path) -> Option<String> {
         Ok(_) => return None,
         Err(error) => error.raw_os_error() == Some(32),
     };
-    // 워드는 긴 이름의 앞 두 글자(짧으면 한 글자)를 ~$로 바꾸고, 엑셀·파워포인트는 앞에 붙인다.
-    for cut in 0..=2 {
-        let rest: String = name.chars().skip(cut).collect();
-        let Ok(data) = std::fs::read(folder.join(format!("~${rest}"))) else { continue };
-        if data.len() > 1024 {
-            continue;
-        }
-        // 이름은 앞에 옛 글자표로, 54(워드)나 55(엑셀)째 바이트부터 유니코드로 한 번 더 있다.
-        let wide = [54, 55].iter().find_map(|at| {
-            let length = u16_at(&data, *at) as usize;
-            let text = utf16(data.get(at + 2..at + 2 + length * 2)?);
-            (1..=54).contains(&length).then_some(text).filter(|text| !text.chars().any(|c| c.is_control() || c == '\u{fffd}'))
-        });
-        let short = || data.get(1..1 + *data.first()? as usize).map(crate::content::decode);
-        return Some(wide.or_else(short).map(|text| text.trim().to_owned()).filter(|text| !text.is_empty()).unwrap_or_else(|| "다른 사용자".into()));
+    // 맥에서는 잠겼는지 알 수 없어, 일주일 넘은 ~$ 파일은 비정상 종료로 남은 것으로 본다.
+    #[cfg(not(windows))]
+    let locked = false;
+    let owner = owner_file(&name);
+    let recent = |file: &Path| std::fs::metadata(file).and_then(|data| data.modified()).is_ok_and(|time| time.elapsed().is_ok_and(|age| age.as_secs() < 7 * 24 * 3600) || time.elapsed().is_err());
+    let file = folder.join(&owner);
+    if let Some(data) = std::fs::read(&file).ok().filter(|data| data.len() <= 1024 && (locked || recent(&file))) {
+        let user = owner_name(&data).unwrap_or_else(|| "다른 사용자".into());
+        // 워드는 앞 두 글자만 다른 문서끼리 ~$ 파일의 이름이 같다. 어느 문서인지 알 수 없으면 그렇다고 알린다.
+        let same = |other: &str| other != name && !other.starts_with("~$") && owner_file(other) == owner;
+        let unsure = !locked && std::fs::read_dir(folder).is_ok_and(|items| items.flatten().any(|item| item.file_name().to_str().is_some_and(|other| same(&other.nfc().collect::<String>()))));
+        return Some(if unsure { format!("{user}(이름이 비슷한 다른 문서일 수 있음)") } else { user });
     }
     if let Ok(lock) = std::fs::read_to_string(folder.join(format!(".~lock.{name}#"))) {
         let user = lock.split(',').map(str::trim).find(|part| !part.is_empty()).unwrap_or("다른 사용자");
@@ -910,7 +967,7 @@ pub fn editor(path: &Path) -> Option<String> {
     // 이름을 남기지 않는 프로그램(한글 등)도 쓰기를 막아 두므로 쓰는 중인 것은 알 수 있다.
     #[cfg(windows)]
     if locked {
-        return Some("이 PC의 다른 프로그램이나 다른 사용자".into());
+        return Some(holder(path).map_or_else(|| "다른 PC의 사용자".into(), |app| format!("이 PC의 {app}")));
     }
     None
 }
