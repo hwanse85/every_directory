@@ -2790,9 +2790,6 @@ h2 {
   .arrangement-row .explorer-pane .file-row {
     grid-template-columns: minmax(0, 1fr) 20px;
   }
-  .arrangement-row .explorer-navigation .navigation-arrows {
-    display: none;
-  }
   .arrangement-grid .explorer-pane .file-columns,
   .arrangement-grid .file-type,
   .arrangement-grid .file-size {
@@ -2800,9 +2797,6 @@ h2 {
   }
   .arrangement-grid .explorer-pane .file-row {
     grid-template-columns: minmax(0, 1fr) 20px;
-  }
-  .arrangement-grid .navigation-arrows {
-    display: none;
   }
   .arrangement-grid .folder-caption {
     display: none;
@@ -3063,9 +3057,6 @@ h2 {
   }
   .explorer-pane .explorer-tools {
     justify-content: flex-end;
-  }
-  .explorer-pane .navigation-arrows {
-    display: none;
   }
   .explorer-pane .pane-number {
     display: none;

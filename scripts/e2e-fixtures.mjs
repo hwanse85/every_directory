@@ -1,6 +1,6 @@
 import {execFileSync} from "node:child_process";
 import { createWriteStream } from "node:fs";
-import { copyFile, mkdir, readFile, utimes, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, readFile, utimes, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { gunzipSync } from "node:zlib";
@@ -46,6 +46,12 @@ async function contentFixtures(folder) {
   await officeFile(path.join(folder, "발표 자료.pptx"), [["ppt/slides/slide1.xml", "<p:sld><a:p><a:r><a:t>계약 해지 일정</a:t></a:r></a:p></p:sld>"]]);
   await officeFile(path.join(folder, "검토 의견.hwpx"), [["Contents/section0.xml", "<hs:sec><hp:p><hp:run><hp:t>계약 해지 검토</hp:t></hp:run></hp:p></hs:sec>"]]);
   await writeFile(path.join(folder, "스캔 본.pdf"), koreanPdf());
+  // 옛 이진 형식(hwp·doc·xls·ppt)은 저장소의 시험 문서를 쓴다. 모두 본문에 ‘계약 해지’가 있다.
+  const samples = path.resolve("src-tauri/tests/documents");
+  await copyFile(path.join(samples, "report.hwp"), path.join(folder, "설계 의견.hwp"));
+  await copyFile(path.join(samples, "contract.doc"), path.join(folder, "용역 문서.doc"));
+  await copyFile(path.join(samples, "settlement.xls"), path.join(folder, "옛 정산.xls"));
+  await writeFile(path.join(folder, "옛 발표.ppt"), gunzipSync(await readFile(path.join(samples, "slides.ppt.gz"))));
   // CP949(EUC-KR)로 저장한 메모: 계약 해지
   await writeFile(path.join(folder, "옛날 메모.txt"), Buffer.from([0xb0, 0xe8, 0xbe, 0xe0, 0x20, 0xc7, 0xd8, 0xc1, 0xf6]));
 }
@@ -80,13 +86,13 @@ async function documentFixtures(folder) {
   await writeFile(path.join(folder, "암호 문서.hwp"), locked);
   // 문서 보안 프로그램이 감싼 파일: 원래 형식의 표시가 사라진다.
   await writeFile(path.join(folder, "보안 문서.docx"), Buffer.concat([Buffer.from("SECURED\0\x01\x02"), Buffer.from(Array.from({ length: 4000 }, (_, n) => (n * 31) % 251))]));
-  // 다른 사람이 열어 둔 문서: 오피스가 만드는 ~$ 파일(1바이트 길이 + 이름, 54바이트부터 유니코드 이름)
+  // 다른 사람이 열어 둔 문서: 워드가 만드는 ~$ 파일(1바이트 길이 + 이름, 54바이트부터 유니코드 이름). 짧은 이름은 앞에 ~$만 붙는다.
   await officeFile(path.join(folder, "공동 작업.docx"), [["word/document.xml", "<w:document><w:body><w:p><w:r><w:t>공동 작업 문서</w:t></w:r></w:p></w:body></w:document>"]]);
   const owner = Buffer.alloc(162);
   const name = "김예시";
   owner.writeUInt16LE(name.length, 54);
   owner.write(name, 56, "utf16le");
-  await writeFile(path.join(folder, "~$동 작업.docx"), owner);
+  await writeFile(path.join(folder, "~$공동 작업.docx"), owner);
 }
 
 // PDF 렌더러 검증용 최소 3페이지 문서. 각 객체의 실제 바이트 위치로 xref를 만든다.
@@ -201,7 +207,7 @@ export async function prepare(root, suite) {
     await write("업무/2026/계약/용역 계약서.hwp", 0);
     await write("업무/2026/계약/변경/변경 계약서.txt", 0);
     await write("업무/2025/계약/지난 계약서.txt", 400);
-    await write("도면/ABC-123-MD_045 개정2.dwg", 20);
+    await write("도면/ABC-123-MD_045 개정2.dwg", 19);
     await write("도면/ABC-129-MD-045.dwg", 21);
     await write("사진/현장.png", 0);
     await write("본문/위약 안내.docx", 10, `${"용역 수행 일반 조건을 설명한다. ".repeat(20)}제12조 위약금은 계약 금액의 10%로 한다. ${"붙임 자료를 참고한다. ".repeat(20)}`);
@@ -224,11 +230,12 @@ export async function prepare(root, suite) {
     await write("업무/계약/용역 계약서_v1.txt", 30, "계약 v1");
     await write("업무/계약/용역 계약서_v2.txt", 10, "계약 v2");
     await write("업무/계약/주간보고_2026-03-02.txt", 9);
-    await write("업무/보고/용역 계약서_최종.txt", 2, "계약 최종");
+    await write("업무/보고/용역 계약서_진짜최종.txt", 2, "계약 최종");
+    await write("업무/보고/용역 계약서_홍길동.txt", 1, "다른 사람 계약");
     await write("도면/배관도.txt", 5);
     await write("모을 곳/안내.txt", 3);
     await write("새 과제/안내.txt", 3);
-    for (const number of [1, 2, 3]) await write(`사진/IMG_0${number}.jpg`, number, `사진 ${number}`);
+    for (const number of [1, 2, 3]) await write(`사진/IMG_0${number}.jpg`, number, "x".repeat(number));
     return;
   }
   if (suite === "undo") {
@@ -243,6 +250,10 @@ export async function prepare(root, suite) {
     await write("충돌/받은 폴더/기존.txt", "기존");
     await utimes(path.join(root, "충돌/받은 폴더/보고서.txt"), new Date("2026-01-05"), new Date("2026-01-05"));
     await write("충돌/보고서.txt", "새 내용");
+    // macOS에서는 쓰기 금지 폴더를 옮길 수 없다. 두 폴더를 함께 지우면 첫 폴더만 끝나고 멈춘다.
+    await write("일부/가 폴더/속.txt", "속");
+    await mkdir(path.join(root, "일부/나 잠긴 폴더"));
+    await chmod(path.join(root, "일부/나 잠긴 폴더"), 0o555);
     // 한꺼번에 다룰 많은 파일
     await write("많은 파일 받을 곳/안내.txt", "안내");
     await mkdir(path.join(root, "많은 파일"));

@@ -126,7 +126,8 @@ export interface QuickAccess {
 }
 
 // 같은 문서로 보이는 파일들. 최근에 고친 것이 앞에 오고, newer는 고른 파일보다 최근에 고친 수다.
-export interface VersionList { title: string; entries: FileEntry[]; total: number; newer: number }
+// similar는 문서 이름 뒤에 다른 말이 붙어 같은 문서인지 사람이 확인해야 하는 파일이다.
+export interface VersionList { title: string; entries: FileEntry[]; total: number; newer: number; similar: FileEntry[] }
 // 파일을 열 수 있는 앱(macOS)
 export interface AppChoice { name: string; path: string; default: boolean }
 // 고른 항목을 모으거나 보내는 작업. 탐색창과 검색 결과가 함께 쓴다.
@@ -139,6 +140,8 @@ export interface ContentStatus {
   textBytes: number;
   diskBytes: number;
   sourceBytes: number;
+  // 저장한 본문을 불러오는 중인지
+  loading: boolean;
   pending: number;
   failed: number;
   skipped: number;
@@ -312,7 +315,12 @@ export interface OperationResult {
   created?: boolean;
   names?: string[];
   label?: string;
+  // 되돌릴 수 있으면 작업 이름
   undo?: string;
+  // 휴지통이 없는 위치라 되살릴 수 없게 지워진 항목 수
+  lost?: number;
+  // 막힌 실행 취소를 건너뛴 뒤 다음에 되돌릴 작업 이름
+  next?: string | null;
   conflicts?: ConflictItem[];
 }
 

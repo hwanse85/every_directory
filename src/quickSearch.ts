@@ -81,7 +81,8 @@ export function pathQueryMode(query: string, defaultMode: SearchMode = "initials
 }
 
 // 경로 입력을 연결 폴더 안의 후보 위치로 바꾼다. 절대 경로·연결 폴더 이름으로 시작하는 경로·상대 경로 순으로 시도한다.
-export function pathCandidates(query: string, roots: ConnectedRoot[], scope = ""): Location[] {
+// places는 드라이브 문자(Z:)의 실제 경로를 아는 ‘이 PC’ 위치 목록이다.
+export function pathCandidates(query: string, roots: ConnectedRoot[], scope = "", places: ConnectedRoot[] = []): Location[] {
   let value = query.trim().replace(/^"(.*)"$/, "$1");
   // 드라이브 루트(C:\)를 제외하고 끝의 구분자는 떼어 폴더 이름과 맞춘다.
   if (!/^[a-z]:[\\/]?$/i.test(value)) value = value.replace(/[\\/]+$/, "");
@@ -95,7 +96,7 @@ export function pathCandidates(query: string, roots: ConnectedRoot[], scope = ""
   };
   if (absolute) {
     try {
-      add(addressLocation(value, roots, scope || roots[0].id));
+      add(addressLocation(value, roots, scope || roots[0].id, places));
     } catch {
       // 연결 폴더 밖의 절대 경로는 이동할 수 없다.
     }
@@ -115,8 +116,8 @@ export function pathCandidates(query: string, roots: ConnectedRoot[], scope = ""
 }
 
 // 경로 입력에서 연결 폴더 이름·절대 경로 앞부분을 떼고 색인 경로 검색어로 만든다.
-export function pathSearchText(query: string, roots: ConnectedRoot[], scope = ""): string {
-  const [first] = pathCandidates(query, roots, scope);
+export function pathSearchText(query: string, roots: ConnectedRoot[], scope = "", places: ConnectedRoot[] = []): string {
+  const [first] = pathCandidates(query, roots, scope, places);
   const text = first ? first.path : query.trim().replace(/^"(.*)"$/, "$1").replaceAll("\\", "/");
   return text.replace(/^[a-z]:/i, "").replace(/^\/+|\/+$/g, "");
 }

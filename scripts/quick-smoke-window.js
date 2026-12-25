@@ -342,7 +342,7 @@
     verify("경로 형식: file:// 주소는 인코딩된 file:/// 경로", /^file:\/\/\/?.*%EB%A9%94%EB%AA%A8\.txt$/.test(urlItem.querySelector(".quick-choice-detail").textContent));
     verify("경로 형식: 따옴표 경로·연결 폴더 기준 경로 제공", [...document.querySelectorAll('[role="menuitem"]')].some((item) => item.textContent.includes("따옴표로 감싼 경로")) && [...document.querySelectorAll('[role="menuitem"]')].some((item) => item.textContent.includes("문서/메모.txt")));
     urlItem.click();
-    await until(() => status().includes("file:// 주소을(를) 복사했습니다"), "경로 형식 복사 안내");
+    await until(() => status().includes("복사했습니다: file:// 주소"), "경로 형식 복사 안내");
     verify("경로 형식 복사 실행", true);
     // 압축해서 보내기: ZIP을 만들어 파일 클립보드에 올린다.
     await menuFor("메모", "메모.txt");

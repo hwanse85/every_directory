@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { ClipboardCopy, Copy, Download, Eye, FileArchive, FileQuestion, FolderInput, FolderOpen, LoaderCircle, Mail, PackageOpen, X } from "lucide-react";
+import { localDay } from "../clipTime";
 import { copyFiles, quickAccess, writeClipboard, zipToClipboard, type IndexClient } from "../client";
 import { exportEntries } from "../export";
 import { locationLabel, locationPath } from "../paths";
@@ -74,15 +75,19 @@ export function Basket({ client, items, roots, target, onItems, onChanged, onMes
   const transfer = (action: "copy" | "move") => run(action === "copy" ? "복사하는 중" : "옮기는 중", async () => {
     const result = await client.request<OperationResult>("operation", { action, entries: locations, destination: target!.location });
     onChanged();
-    // 옮긴 항목은 원래 자리에 없으므로 모음도 비운다.
-    if (action === "move") await discard();
-    return `${result.count ?? locations.length}개를 ‘${target!.label}’(으)로 ${action === "copy" ? "복사했습니다" : "옮기고 모음을 비웠습니다"}.`;
+    const count = result.count ?? locations.length;
+    const place = `‘${target!.label}’(으)로`;
+    if (action === "copy") return `${count}개를 ${place} 복사했습니다.`;
+    // 이름이 겹쳐 건너뛴 항목은 원래 자리에 남아 있으므로 모음에도 남긴다.
+    const left = (await client.request<(FileEntry | null)[]>("entries", locations)).map(Boolean);
+    const rest = left.filter(Boolean).length;
+    await discard(locations.filter((_, index) => !left[index]));
+    return rest ? `${count}개를 ${place} 옮겼습니다. 옮기지 않은 ${rest}개는 모음에 남겼습니다.` : `${count}개를 ${place} 옮기고 모음을 비웠습니다.`;
   });
   // 담은 항목을 활성 탐색창의 폴더에 압축 파일 하나로 만든다.
   const zip = () => run("압축하는 중", async () => {
     const taken = (await client.request<FileEntry[]>("list", target!.location)).map((entry) => entry.name);
-    const now = new Date();
-    const name = uniqueName(`모음_${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, "0")}${String(now.getDate()).padStart(2, "0")}.zip`, taken);
+    const name = uniqueName(`모음_${localDay().replaceAll("-", "")}.zip`, taken);
     await client.request("operation", { action: "zip", entries: locations, destination: target!.location, name });
     onChanged();
     return `‘${name}’을(를) 만들었습니다.`;

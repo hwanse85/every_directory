@@ -438,9 +438,9 @@ export function Explorer({
           : location,
       );
     else if (action === "exportList")
-      void exportEntries(orderedEntries, roots).catch((cause) =>
-        onError(String(cause)),
-      );
+      void exportEntries(orderedEntries, roots)
+        .then((saved) => { if (saved) onMessage(`목록 ${orderedEntries.length.toLocaleString()}개를 저장했습니다.`); })
+        .catch((cause) => onError(String(cause)));
     else if (action === "terminal")
       void client
         .request("operation", { action, destination: location })
@@ -1467,10 +1467,12 @@ export function Explorer({
           <ArrowDown size={24} /> 이 탐색창에서 위치 열기
         </div>
       )}
-      {tabMenu&&(()=>{const target=pane.tabs.find(tab=>tab.id===tabMenu.id);if(!target)return null;return <TabMenu x={tabMenu.x} y={tabMenu.y} onClose={closeTabMenu} items={[
+      {tabMenu&&(()=>{const target=pane.tabs.find(tab=>tab.id===tabMenu.id);if(!target)return null;const at=pane.tabs.indexOf(target);return <TabMenu x={tabMenu.x} y={tabMenu.y} onClose={closeTabMenu} items={[
         {label:"탭 복제",run:()=>{const next=duplicateTab(target);onChange({...pane,tabs:[...pane.tabs,next],activeTab:next.id});}},
         {label:"탭 이름 변경",run:()=>setRenamingTab({id:target.id,name:target.title??""})},
         {label:target.locked?"탭 고정 해제":"탭 고정",run:()=>onChange({...pane,tabs:pane.tabs.map(tab=>tab.id===target.id?{...tab,locked:!tab.locked}:tab)})},
+        {label:"왼쪽으로 옮기기",disabled:at===0,run:()=>onChange({...pane,tabs:moveTab(pane.tabs,target.id,pane.tabs[at-1].id)})},
+        {label:"오른쪽으로 옮기기",disabled:at===pane.tabs.length-1,run:()=>onChange({...pane,tabs:moveTab(pane.tabs,target.id,pane.tabs[at+1].id,true)})},
         {label:"다른 탭 닫기",disabled:!pane.tabs.some(tab=>tab.id!==target.id&&!tab.locked),run:()=>closeOtherTabs(target.id)},
         {label:"오른쪽 탭 닫기",disabled:!pane.tabs.slice(pane.tabs.indexOf(target)+1).some(tab=>!tab.locked),run:()=>closeOtherTabs(target.id,true)},
         {label:"닫은 탭 다시 열기 · Ctrl+Shift+T",disabled:!closedTabs.length,run:reopenTab},

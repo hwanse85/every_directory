@@ -121,6 +121,7 @@
   box-shadow: 0 0 0 1px var(--fl-surface);
 }
 :root .file-row:focus-visible,
+:root .preview-body:focus-visible,
 :root [role="option"]:focus-visible,
 :root [role="treeitem"]:focus-visible { outline-offset: -2px; box-shadow: none; }
 :root .file-scroll:focus-visible { outline: none; }
@@ -661,6 +662,8 @@
   box-shadow: var(--fl-shadow-flyout);
 }
 :root .toast.error { border-color: #c4314b; }
+/* 메뉴를 여는 동안에는 알림이 메뉴 항목을 가리지 않게 숨긴다. 메뉴를 닫으면 남은 시간만큼 다시 보인다. */
+body:has(> .file-context-layer, > .tab-context-menu) .toast { visibility: hidden; }
 :root .toast.error > svg { flex: none; color: #c4314b; }
 :root[data-theme="dark"] .toast.error { border-color: #ff99a4; }
 :root[data-theme="dark"] .toast.error > svg { color: #ff99a4; }
@@ -757,7 +760,25 @@
   font-size: 12px;
 }
 :root .app-shell .breadcrumbs > span:last-child > button { font-weight: 600; }
-:root .app-shell .explorer-navigation .folder-filter { flex-basis: 200px; min-width: 110px; }
+/* 주소줄: 좁은 탐색창에서는 검색 칸부터 줄여 주소를 읽을 수 있게 하고, 검색 칸에 입력하는 동안에는 검색 칸을 넓힌다. */
+:root .app-shell .explorer-navigation .folder-filter { flex-basis: 200px; min-width: 56px; }
+@container (min-width: 291px) {
+  :root .app-shell .explorer-navigation:not(:has(.folder-filter:focus-within)) > :is(.breadcrumbs, .address-form) { min-width: 104px; }
+}
+@container (max-width: 400px) {
+  /* 새로고침은 F5와 ‘추가 파일 도구’ 메뉴, 경로 복사는 Ctrl/⌘+L로 연 주소에서도 할 수 있다. */
+  :root .app-shell .navigation-tools > [aria-label="인덱스 새로고침"],
+  :root .app-shell .path-copy,
+  :root .app-shell .navigation-tools .tool-divider { display: none; }
+  :root .app-shell .navigation-arrows .icon-button { width: 26px; min-width: 26px; }
+}
+@container (max-width: 290px) {
+  /* 나란히 놓아 아주 좁은 탐색창은 주소를 둘째 줄에 둔다. */
+  :root .app-shell .explorer-navigation { flex-wrap: wrap; row-gap: 4px; }
+  :root .app-shell .explorer-navigation > :is(.breadcrumbs, .address-form) { order: 1; flex-basis: 100%; }
+  :root .app-shell .explorer-navigation .folder-filter { flex: 1 1 56px; }
+  :root .app-shell .navigation-arrows .icon-button { width: 22px; min-width: 22px; }
+}
 
 /* 상태 표시줄 오른쪽의 자세히·아이콘 보기 전환(탐색기 위치) */
 :root .explorer-footer { display: flex; align-items: center; gap: 10px; }

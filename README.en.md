@@ -14,9 +14,10 @@ The current version is 0.13.0, and this repository also contains features added 
 | **Find by content** | Searches the text of Hangul (hwp, hwpx), Word, Excel and PowerPoint (including doc, xls, ppt), PDF and text files and shows the matching sentence. Files are read only after you turn it on, and the text stays on this PC. |
 | **Narrow the scope** | Only the folder you are looking at, file types, and today / 7 days / 30 days / this year. Recent documents can be listed without a query. |
 | **Check without opening** | `Space` previews Hangul, Office, PDF, image and media files and lists the contents of ZIP files. It says why a document is locked and who is editing it. |
-| **Organize** | One to four explorer panes with tabs, folder tree, drag and drop, batch rename (rules or a list from Excel), many folders at once, pasting a screenshot as a file, ZIP, image conversion, duplicate search, size analysis, folder comparison |
+| **Organize** | One to four explorer panes with tabs, folder tree, drag and drop, saved workspaces, batch rename (rules or a list from Excel), many folders at once, pasting a screenshot or copied text as a file, ZIP, image conversion, duplicate search, size analysis, folder comparison, open with another app, open a terminal here |
 | **Undo mistakes** | `Ctrl/⌘+Z` reverts renames, moves, copies, deletions and new items, and they can be redone. When a name already exists, choose replace, keep both or skip. |
-| **Collect and send** | Put files from several folders in a basket and copy them as one ZIP or gather them in one folder. List the versions of a document to find the newest, and duplicate it under the next version name. |
+| **Collect and send** | Put files from several folders in a basket and copy them as one ZIP or gather them in one folder. Copy paths, including network addresses, export a file list that Excel opens, and use UU encoding where attachments are blocked. |
+| **Handle versions** | List the versions of a document to find the newest, and duplicate it under the next version name (`_v2` → `_v3`, `Rev.A` → `Rev.B`, dates become today). |
 | **Call from anywhere** | A [quick search window](docs/quick-search.md) opened with a global shortcut, and a clipboard history for text, images and files |
 | **Company PCs** | The Windows Explorer context menu (document security and archive tools), network drives (SMB), WebDAV and cloud folders, settings transfer and department defaults, and a portable edition |
 
@@ -37,6 +38,7 @@ The current version is 0.13.0, and this repository also contains features added 
 | `Ctrl/⌘+Shift+D` | Duplicate as the next version |
 | `F2` | Rename in the list |
 | `F6` | Switch the active explorer pane |
+| `F10` | Move to the search options or the pane's sort and view buttons. Press again for the top toolbar and the sidebar |
 | `Shift`+right-click | Windows Explorer context menu |
 | `Ctrl/⌘+Shift+P` | Command palette |
 
@@ -73,18 +75,18 @@ The default mode is **initial consonants + normal**. Words separated by spaces m
 | Items per operation | 5,000 |
 | Basket | 200 items |
 | Preview | 256 KB of text, tables of 300 rows and 60 columns |
-| Content search | 20 MB per file, the first 64 KB of text |
+| Content search | 20 MB per file, the first 64 KB of text; 256 MB in total, most recently changed documents first |
 | ZIP extraction | 10,000 entries and 500 MB; encrypted ZIP files are not supported |
 | Image conversion | 50 files at a time, 50 MB and 40 megapixels each, output up to 8192 px |
 | Size analysis, duplicates, comparison | 100,000 files, 4 GiB of content, 120 seconds |
 | Clipboard history | 2,000 items and 200 MB, 1–60 days (10 by default) |
 
-The text of documents protected by a password or a document security program cannot be read; the app tells you why. Scanned documents are not converted to text (no OCR).
+The text of documents protected by a password or a document security program cannot be read; the app tells you why. Scanned documents are not converted to text (no OCR). Documents that OneDrive or iCloud keeps only online are not downloaded and are found by name only.
 
 ## Settings and data
 
 - The index and settings are kept in the operating system's application data folder (`com.everydirectory.desktop`). `EVERY_DIRECTORY_DATA` selects another location. The portable edition uses `portable-data` beside the executable.
-- Network drives without live change notifications are checked every five minutes.
+- In addition to live change notifications, network drives are checked right after the app starts and every five minutes after that.
 - **설정 옮기기** (Settings transfer) exports connected folders, settings, layout, saved searches and favorites to one file and imports them on another PC. Recent queries, the clipboard history and file contents are not included.
 - Name an exported file `every-directory-defaults.json` and put it in one of these places to give new users the same settings on their first run:
   - the folder of the executable

@@ -30,7 +30,8 @@ function Branch({name,location,context,depth=0}:{name:string;location:Location;c
   const [error,setError]=useState("");
   const [retry,setRetry]=useState(0);
   const item=useRef<HTMLDivElement>(null);
-  useEffect(()=>{setLoaded(false);},[context.revision]);
+  // 파일이 바뀌어 다시 읽는 동안 펼친 폴더는 지금 모습을 유지한다. 접은 폴더는 하위 폴더가 생겼을 수 있으므로 다시 펼칠 수 있게 한다.
+  useEffect(()=>{if(!open)setLoaded(false);},[context.revision]);
   useEffect(()=>{
     if(!open){setLoading(false);return;}
     let alive=true;setLoading(true);setError("");
@@ -46,13 +47,14 @@ function Branch({name,location,context,depth=0}:{name:string;location:Location;c
   },[selected]);
   const visible=children.filter(entry=>visibleFile(entry,{...context.preferences,showHidden:context.showHidden})||onTreePath({rootId:entry.rootId,path:entry.path},context.current));
   const expandable=!loaded||Boolean(visible.length)||Boolean(error);
+  const waiting=loading&&!loaded;
   return <div ref={item} className="tree-node" role="treeitem" tabIndex={-1} aria-label={name} aria-level={depth+1}
-    aria-selected={selected} aria-expanded={expandable?open:undefined} aria-busy={loading||undefined}
+    aria-selected={selected} aria-expanded={expandable?open:undefined} aria-busy={waiting||undefined}
     data-tree-key={key} data-tree-location={JSON.stringify(location)}>
     <div className={`tree-folder ${selected?"current":""}`} style={{paddingLeft:treeIndent(depth,context.width),...guides(depth,context.width)}} data-drop-location={JSON.stringify(location)}>
       <button className="tree-toggle" tabIndex={-1} aria-label={`${name} ${open?"접기":"펼치기"}`}
         disabled={!expandable} onClick={()=>{context.toggle(key);item.current?.focus({preventScroll:true});}}>
-        {loading?<LoaderCircle size={12} className="spin"/>:!expandable?<span className="tree-leaf-spacer"/>:open?<ChevronDown size={12}/>:<ChevronRight size={12}/>}
+        {waiting?<LoaderCircle size={12} className="spin"/>:!expandable?<span className="tree-leaf-spacer"/>:open?<ChevronDown size={12}/>:<ChevronRight size={12}/>}
       </button>
       <button className="tree-name" tabIndex={-1} title={`${location.path||name} · Ctrl+클릭으로 새 탭`}
         onClick={event=>{item.current?.focus({preventScroll:true});context.onNavigate(location,event.ctrlKey||event.metaKey);}}

@@ -6,8 +6,6 @@ export function validateName(name: string): void {
   if (
     typeof name !== "string" ||
     !name ||
-    name.length > 240 ||
-    new TextEncoder().encode(name).length > 240 ||
     /[<>:"/\\|?*\x00-\x1f]/.test(name) ||
     /[. ]$/.test(name) ||
     name === "." ||
@@ -17,6 +15,7 @@ export function validateName(name: string): void {
     name.startsWith(".ed-work-")
   )
     throw new Error("파일명에 사용할 수 없는 문자 또는 예약 이름이 있습니다.");
+  if (name.length > 255) throw new Error("이름이 너무 깁니다. 확장자까지 255자 안으로 줄여 주세요.");
 }
 
 // 정규식 치환·접두사·접미사·번호로 일괄 이름 변경 결과를 계산한다.
@@ -64,7 +63,11 @@ export function renamePreview(
       ? String(rule.start + index).padStart(rule.padding, "0")
       : "";
     const name = rule.prefix + replaced + rule.suffix + sequence + extension;
-    validateName(name);
+    try {
+      validateName(name);
+    } catch (cause) {
+      throw new Error(`${name}: ${(cause as Error).message}`);
+    }
     return name;
   });
   if (new Set(names.map(sameName)).size !== names.length)
@@ -92,16 +95,27 @@ export function namesFromList(
   if (!lines.length) throw new Error("새 이름을 한 줄에 하나씩 붙여넣어 주세요.");
   let names: string[];
   if (lines.some((cells) => cells[1])) {
-    // 확장자를 뺀 현재 이름으로 적었어도 고른 항목에서 하나로 정해지면 받아들인다.
+    // 현재 이름으로 항목을 찾는다. 확장자를 뺀 이름으로 적었어도 고른 항목에서 하나로 정해지면 받아들인다.
+    const byName = new Map<string, number[]>(), byStem = new Map<string, number[]>();
+    const put = (map: Map<string, number[]>, name: string, index: number) => {
+      const key = sameName(name);
+      if (map.has(key)) map.get(key)!.push(index);
+      else map.set(key, [index]);
+    };
+    entries.forEach((entry, index) => {
+      put(byName, entry.name, index);
+      put(byStem, entry.name.slice(0, entry.name.length - extension(entry).length), index);
+    });
     names = entries.map((entry) => entry.name);
+    const listed = new Set<number>();
     for (const [current, next] of lines) {
       if (!current || !next) continue;
-      const key = sameName(current);
-      const exact = entries.findIndex((entry) => sameName(entry.name) === key);
-      const stems = entries.flatMap((entry, index) => sameName(entry.name.slice(0, entry.name.length - extension(entry).length)) === key ? [index] : []);
-      const index = exact >= 0 ? exact : stems.length === 1 ? stems[0] : -1;
-      if (index < 0) throw new Error(`목록의 ‘${current}’은(는) 고른 항목에 없습니다.`);
-      names[index] = next;
+      const found = byName.get(sameName(current)) ?? byStem.get(sameName(current)) ?? [];
+      if (!found.length) throw new Error(`목록의 ‘${current}’은(는) 고른 항목에 없습니다.`);
+      if (found.length > 1) throw new Error(`고른 항목에 ‘${current}’이(가) ${found.length}개라 어느 것인지 알 수 없습니다. 확장자까지 적거나 나누어 바꿔 주세요.`);
+      if (listed.has(found[0])) throw new Error(`목록에 ‘${current}’이(가) 두 번 나옵니다. 한 줄만 남겨 주세요.`);
+      listed.add(found[0]);
+      names[found[0]] = next;
     }
   } else {
     names = lines.map(([name]) => name ?? "");
@@ -114,12 +128,18 @@ export function namesFromList(
     const full = keepExtension && !sameName(name).endsWith(sameName(original)) ? name + original : name;
     try {
       validateName(full);
-    } catch {
-      throw new Error(`‘${full}’은(는) 파일 이름으로 쓸 수 없습니다. \\ / : * ? " < > | 문자와 끝의 마침표는 쓸 수 없습니다.`);
+    } catch (cause) {
+      throw new Error(full.length > 255 ? `‘${full.slice(0, 40)}…’: ${(cause as Error).message}` : `‘${full}’은(는) 파일 이름으로 쓸 수 없습니다. \\ / : * ? " < > | 문자와 끝의 마침표는 쓸 수 없습니다.`);
     }
     return full;
   });
-  const repeated = names.find((name, index) => names.findIndex((other) => sameName(other) === sameName(name)) !== index);
+  const used = new Set<string>();
+  const repeated = names.find((name) => {
+    const key = sameName(name);
+    if (used.has(key)) return true;
+    used.add(key);
+    return false;
+  });
   if (repeated) throw new Error(`새 이름 ‘${repeated}’이(가) 두 번 나옵니다.`);
   return names;
 }

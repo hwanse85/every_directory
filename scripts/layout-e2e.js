@@ -41,6 +41,24 @@
       document.querySelector('.toolbar-edit-button').click();await until(()=>document.querySelector('.toolbar-overflow'),"숨긴 아이콘 목록");
       verify("숨긴 편의 아이콘은 편집 팝업에서 바로 실행 가능",document.querySelectorAll('.toolbar-overflow button').length===7-visibleTools);
       document.querySelector('.toolbar-edit-button').click();
+      // 탐색창이 좁아도 지금 폴더 이름을 읽을 수 있어야 한다. 검색 칸은 입력하는 동안만 넓어진다.
+      const navigation=document.querySelector('.explorer-navigation'),wide=selector=>navigation.querySelector(selector).getBoundingClientRect().width;
+      report.geometry.small.navigation={pane:navigation.clientWidth,content:navigation.scrollWidth,address:wide('.breadcrumbs'),filter:wide('.folder-filter')};
+      verify("좁은 탐색창에서도 이동 단추·주소·검색 칸이 넘치지 않고 함께 보임",wide('.navigation-arrows')>=60&&wide('.breadcrumbs')>=100&&wide('.folder-filter')>=50&&navigation.scrollWidth<=navigation.clientWidth);
+      document.querySelector('.app-header [aria-label="설정"]').click();
+      const dock=await until(()=>document.querySelector('dialog[open] .preference-actions'),"설정 창");await settle();
+      // 초점을 옮기면 화면이 따라 스크롤되어, 항목의 한가운데가 단추 줄이나 창 밖에 가려지지 않아야 한다.
+      const covered=[];
+      for(const item of dock.parentElement.querySelectorAll('.preference-body :is(input,select,textarea,button,a[href],summary)')){
+        // 접힌 라이선스 목록 안의 단추는 펼치기 전에는 초점을 받지 않는다.
+        if(item.disabled||!item.checkVisibility())continue;
+        item.focus();await settle();
+        const box=item.getBoundingClientRect(),top=document.elementFromPoint(box.left+box.width/2,box.top+box.height/2);
+        if(!top||!(item.contains(top)||top.contains(item)&&dock.parentElement.contains(top)))covered.push(item.getAttribute('aria-label')??item.textContent.slice(0,40));
+      }
+      if(covered.length)throw new Error(`초점이 가도 보이지 않는 설정 항목 ${covered.length}개: ${covered.slice(0,8).join(", ")}`);
+      verify("키보드로 옮겨 간 설정 항목은 단추 줄에 가려지지 않고 모두 보임",true);
+      dock.closest('dialog').querySelector('[aria-label="닫기"]').click();await until(()=>!document.querySelector('dialog[open]'),"설정 닫기");
       await invoke("ed_request",{kind:"smokeResize",payload:report.geometry.viewport});
       await until(()=>Math.abs(innerWidth-report.geometry.viewport.width)<2,"원래 창 크기 복원");
       report.passed=true;

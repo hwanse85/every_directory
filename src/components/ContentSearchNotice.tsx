@@ -9,33 +9,35 @@ export function ContentSearchNotice({ client, onCancel, onReady, onError }: { cl
   const { preferences } = usePreferences();
   const enabled = preferences.contentSearch;
   const [busy, setBusy] = useState(false);
-  const [pending, setPending] = useState(0);
+  const [status, setStatus] = useState<ContentStatus>();
   const ready = useRef(onReady);
   ready.current = onReady;
   useEffect(() => {
     if (!enabled) return;
     let alive = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    let before = 0;
-    // 남은 문서 수를 읽는다. 색인이 끝나면 결과를 한 번 더 찾게 하고, 그 뒤에는 드물게만 확인한다.
+    let before = false;
+    // 불러오는 중인지와 남은 문서 수를 읽는다. 다 읽으면 결과를 한 번 더 찾게 하고, 그 뒤에는 드물게만 확인한다.
     const read = async () => {
-      const status = await client.request<ContentStatus>("contentStatus").catch(() => undefined);
+      const next = await client.request<ContentStatus>("contentStatus").catch(() => undefined);
       if (!alive) return;
-      const left = status?.pending ?? 0;
-      setPending(left);
-      if (before && !left) ready.current();
-      before = left;
-      timer = setTimeout(() => void read(), left ? 1000 : 5000);
+      const reading = !!next && (next.loading || next.pending > 0);
+      setStatus(next);
+      if (before && !reading) ready.current();
+      before = reading;
+      timer = setTimeout(() => void read(), next?.loading ? 300 : reading ? 1000 : 5000);
     };
     void read();
     return () => { alive = false; clearTimeout(timer); };
   }, [client, enabled]);
   if (enabled) {
-    if (!pending) return null;
+    if (!status?.loading && !status?.pending) return null;
     return (
       <div className="search-corrected" role="status">
         <LoaderCircle size={12} className="spin" />
-        <span>문서 본문을 읽는 중입니다(남은 문서 {pending.toLocaleString()}개). 지금까지 읽은 문서에서 먼저 찾습니다.</span>
+        <span>{status.loading
+          ? "저장해 둔 문서 본문을 불러오는 중입니다. 다 불러오면 자동으로 다시 찾습니다."
+          : `문서 본문을 읽는 중입니다(남은 문서 ${status.pending.toLocaleString()}개). 지금까지 읽은 문서에서 먼저 찾습니다.`}</span>
       </div>
     );
   }

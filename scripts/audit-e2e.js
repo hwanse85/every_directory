@@ -74,6 +74,12 @@
       pinned.dispatchEvent(new PointerEvent('pointermove',{pointerId:19,buttons:1,clientX:b.left+3,clientY:b.top+10,bubbles:true,cancelable:true}));
       pinned.dispatchEvent(new PointerEvent('pointerup',{pointerId:19,button:0,clientX:b.left+3,clientY:b.top+10,bubbles:true,cancelable:true}));await pause();
       verify("포인터 드래그로 탭 순서 변경",tabs()[0].textContent.includes("고정 업무"));
+      // 마우스 없이도 순서를 바꾼다. 끝에 있는 탭에서는 더 갈 수 없는 방향을 막는다.
+      await menu(tabs()[0],"오른쪽으로 옮기기");await until(()=>tabs()[1].textContent.includes("고정 업무"),"오른쪽으로 옮기기");
+      await menu(tabs()[1],"왼쪽으로 옮기기");await until(()=>tabs()[0].textContent.includes("고정 업무"),"왼쪽으로 옮기기");
+      tabs()[0].dispatchEvent(new MouseEvent("contextmenu",{bubbles:true,cancelable:true,clientX:300,clientY:160}));
+      const edge=await until(()=>[...document.querySelectorAll('.tab-context-menu button')].find(button=>button.textContent==="왼쪽으로 옮기기"),"첫 탭 메뉴");
+      verify("탭 메뉴로 순서를 바꾸고 맨 앞에서는 왼쪽으로 옮기기를 막음",edge.disabled);key(document.activeElement,"Escape");await until(()=>!document.querySelector('.tab-context-menu'),"탭 메뉴 닫기");
       // Changing location from a pinned tab opens a separate, uncolored tab.
       tabs()[0].click();await pause();first().querySelector('.breadcrumbs').dispatchEvent(new MouseEvent('dblclick',{bubbles:true}));
       const address=await until(()=>first().querySelector('.address-form input'),"고정 탭 주소 입력");value(address,nativePath(root.absolutePath)+separator+'대상');await pause();first().querySelector('.address-form').requestSubmit();
@@ -86,8 +92,9 @@
       for(const extension of ["csv","txt","tsv","html"]){
         const destination=nativePath(root.absolutePath)+separator+`audit-export.${extension}`;
         await invoke("ed_request",{kind:"saveExport",payload:{destination,content:extension==="html"?"<!doctype html><p>검증</p>":"검증\r\n"}});
-        let protectedFile=false;try{await invoke("ed_request",{kind:"saveExport",payload:{destination,content:"overwrite"}});}catch{protectedFile=true;}
-        verify(`${extension.toUpperCase()} 목록 저장과 기존 파일 보호`,protectedFile);
+        await invoke("ed_request",{kind:"saveExport",payload:{destination,content:"새 목록"}});
+        const kept=(await invoke("ed_request",{kind:"trash",payload:{}})).some(item=>item.name===`audit-export.${extension}`);
+        verify(`${extension.toUpperCase()} 목록을 저장하고, 바꾼 기존 파일은 휴지통에 보관`,kept);
       }
       // Closed tabs, name, pin, order and both sorts must survive a real WebView reload.
       await pause();sessionStorage.setItem(checkpoint,JSON.stringify(report));location.reload();return;

@@ -23,15 +23,19 @@ export const isWindows = /Win/i.test(navigator.platform);
 export const supportsOCR = !isDesktop;
 // Windows 셸이 만드는 메뉴(새로 만들기·탐색기 메뉴)를 쓸 수 있는지
 export const windowsShell = isDesktop && isWindows;
-export interface NativeNewResult {invoked:boolean;created:Location[]}
+export interface NativeNewResult {invoked:boolean;created:Location[];undo?:string|null}
 
 // 이름이 겹칠 때 고르기를 취소하면 파일 작업이 이 문구로 끝난다. 화면은 오류가 아니라 안내로 보여 준다.
 export const cancelledMessage = "작업을 취소했습니다. 바뀐 파일은 없습니다.";
+// 도중에 멈췄지만 먼저 끝난 항목이 있으면 엔진의 오류가 이 말로 끝난다.
+export const partlyDoneMessage = "실행 취소로 되돌릴 수 있습니다";
+// 되돌리지 못한 작업을 목록에서 뺄 수 있으면 엔진의 오류가 이 말로 끝난다.
+export const skippableMessage = "건너뛸 수 있습니다";
 type ConflictResolver = (items: ConflictItem[], moving: boolean) => Promise<Record<string, ConflictChoice> | undefined>;
 let resolveConflicts: ConflictResolver | undefined;
 let operationDone: ((result: OperationResult) => void) | undefined;
 
-// 이름이 겹칠 때 물어볼 화면과, 되돌릴 수 있는 작업이 끝났을 때 알릴 화면을 등록한다.
+// 이름이 겹칠 때 물어볼 화면과, 파일이 바뀐 작업이 끝났을 때 알릴 화면을 등록한다.
 // 등록하지 않은 창(빠른 검색)에서는 겹치는 이름에 번호를 붙인다.
 export function watchOperations(resolver: ConflictResolver, done: (result: OperationResult) => void): () => void {
   resolveConflicts = resolver;
@@ -45,7 +49,7 @@ async function runOperation<T extends OperationResult>(send: (conflict?: Conflic
   for (;;) {
     const result = await send(moving === undefined || !resolveConflicts ? undefined : { all: "ask", each });
     if (!result?.conflicts || !resolveConflicts) {
-      if (result?.undo) operationDone?.(result);
+      if (result?.undo || result?.lost) operationDone?.(result);
       return result;
     }
     const chosen = await resolveConflicts(result.conflicts, moving!);
@@ -59,7 +63,9 @@ const screenPoint = (point?: { x: number; y: number }) => {
   return point ? { x: Math.round(point.x * ratio), y: Math.round(point.y * ratio) } : null;
 };
 export async function windowsNewMenu(location:Location,point?:{x:number;y:number}):Promise<NativeNewResult>{
-  return invoke<NativeNewResult>("shell_new_menu",{location,point:screenPoint(point)});
+  const result = await invoke<NativeNewResult>("shell_new_menu",{location,point:screenPoint(point)});
+  if (result.undo) operationDone?.({ undo: result.undo });
+  return result;
 }
 // 고른 항목의 Windows 탐색기 메뉴를 연다. 명령을 실행했으면 true, 그냥 닫았으면 false다.
 export async function windowsFileMenu(locations: Location[], point: { x: number; y: number }): Promise<boolean> {
@@ -151,7 +157,7 @@ export async function copyFiles(
 }
 
 // 백그라운드 uuencode·uudecode 작업의 진행 상황(ed-job 이벤트).
-export interface CodecJob { id: number; kind: "uuencode" | "uudecode"; name: string; done: number; total: number; state: "running" | "done" | "error" | "cancelled"; message?: string; output?: string }
+export interface CodecJob { id: number; kind: "uuencode" | "uudecode"; name: string; done: number; total: number; state: "running" | "done" | "error" | "cancelled"; message?: string; output?: string; undo?: string | null }
 
 // uuencode·uudecode를 백그라운드에서 시작한다. 결과 파일은 원본과 같은 폴더에 name으로 만든다.
 export function startCodec(action: "uuencode" | "uudecode", source: Location, name: string): Promise<number> {

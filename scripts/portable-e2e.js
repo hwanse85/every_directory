@@ -36,9 +36,9 @@
    // 저장 단추는 스크롤 위치와 관계없이 설정 창 아래에 고정되어 보인다.
    await openSettings();
    verify("설정 창을 열면 아래에 사용자 설정 저장 단추가 보임",footerVisible()&&footerButton("사용자 설정 저장"));
-   dialog().scrollTop=dialog().scrollHeight;await new Promise(r=>setTimeout(r,120));
+   const body=dialog().querySelector('.preference-body');body.scrollTop=body.scrollHeight;await new Promise(r=>setTimeout(r,120));
    verify("설정 창을 끝까지 내려도 저장 단추가 아래에 고정",footerVisible());
-   dialog().scrollTop=0;
+   body.scrollTop=0;
    // 저장하지 않고 닫으려 하면 창을 닫지 않고 저장 여부를 묻는다.
    control(follow).click();
    verify("설정 창에서 사용자 설정을 바꾸면 화면에 바로 표시",control(follow).checked);

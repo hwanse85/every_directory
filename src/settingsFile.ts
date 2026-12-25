@@ -1,6 +1,7 @@
 // 다른 PC로 옮기는 설정 파일: 담을 내용을 모으고, 가져오면 무엇이 바뀌는지 알려 주고, 고른 것만 남긴다.
 import { invoke } from "@tauri-apps/api/core";
 import { desktopControl } from "./client";
+import { localDay } from "./clipTime";
 import { explorerViews } from "./explorerView";
 import { addressLocation, locationPath } from "./paths";
 import { defaultPreferences, normalizePreferences, preferenceLabels, preferenceUnits, updatePreferences, type UserAction } from "./preferences";
@@ -185,7 +186,7 @@ export async function readSettings(current: Settings, content?: string): Promise
 // 고른 내용을 사용자가 정한 파일에 저장한다. 취소하면 false다.
 export async function saveSettings(file: SettingsFile): Promise<boolean> {
   const { save } = await import("@tauri-apps/plugin-dialog");
-  const destination = await save({ title: "설정 내보내기", defaultPath: `Every Directory 설정_${new Date().toISOString().slice(0, 10)}.json`, filters: [{ name: "설정 파일", extensions: ["json"] }] });
+  const destination = await save({ title: "설정 내보내기", defaultPath: `Every Directory 설정_${localDay()}.json`, filters: [{ name: "설정 파일", extensions: ["json"] }] });
   if (!destination) return false;
   const content = await invoke<string>("ed_request", { kind: "settingsText", payload: file });
   await invoke("ed_request", { kind: "saveExport", payload: { destination, content } });

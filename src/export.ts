@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { isDesktop } from "./client";
 import type { ConnectedRoot, FileEntry } from "./types";
+import { localDay, localTime } from "./clipTime";
 import { locationPath } from "./paths";
 
 // CSV 셀의 따옴표를 이스케이프하고 수식으로 실행될 수 있는 값은 텍스트로 만든다.
@@ -15,28 +16,13 @@ export function entriesCsv(
   entries: FileEntry[],
   roots: ConnectedRoot[],
 ): string {
-  const rows: unknown[][] = [
-    ["이름", "전체 경로", "종류", "확장자", "크기(바이트)", "수정일"],
-  ];
-  for (const entry of entries) {
-    const root = roots.find((item) => item.id === entry.rootId);
-    const path = locationPath(root, entry.path);
-    rows.push([
-      entry.name,
-      path,
-      entry.kind === "file" ? "파일" : "폴더",
-      entry.extension,
-      entry.size,
-      entry.modified ? new Date(entry.modified).toISOString() : "",
-    ]);
-  }
-  return `\uFEFF${rows.map((row) => row.map(cell).join(",")).join("\r\n")}\r\n`;
+  return `\uFEFF${[exportHeadings, ...rows(entries, roots)].map((row) => row.map(cell).join(",")).join("\r\n")}\r\n`;
 }
 
 export type ExportFormat="csv"|"txt"|"tsv"|"html";
 const exportHeadings=["이름","전체 경로","종류","확장자","크기(바이트)","수정일"];
 function rows(entries:FileEntry[],roots:ConnectedRoot[]):unknown[][] {
-  return entries.map(entry=>[entry.name,locationPath(roots.find(root=>root.id===entry.rootId),entry.path),entry.kind==="directory"?"폴더":"파일",entry.extension,entry.size??"",entry.modified?new Date(entry.modified).toISOString():""]);
+  return entries.map(entry=>[entry.name,locationPath(roots.find(root=>root.id===entry.rootId),entry.path),entry.kind==="directory"?"폴더":"파일",entry.extension,entry.size??"",entry.modified?localTime(entry.modified):""]);
 }
 export function entriesText(entries:FileEntry[],roots:ConnectedRoot[],tsv=false):string {
   const encode=(value:unknown)=>tsv?cell(value):String(value??"").replace(/[\t\r\n]/g," ");
@@ -56,7 +42,7 @@ export async function exportEntries(
   roots: ConnectedRoot[],
   format:ExportFormat="csv",
 ): Promise<boolean> {
-  const filename = `파일 목록_${new Date().toISOString().slice(0, 10)}.${format}`;
+  const filename = `파일 목록_${localDay()}.${format}`;
   if (isDesktop) {
     const { save } = await import("@tauri-apps/plugin-dialog");
     const destination = await save({

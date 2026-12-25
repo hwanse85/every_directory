@@ -28,7 +28,21 @@ export function Versions({ client, entry, roots, onOpen, onPreview, onReveal, on
   }, [client, entry.rootId, entry.path]);
   const newest = found?.entries[0];
   const newer = found?.newer ?? 0;
-  const shown = found?.entries.filter((item) => !folderOnly || (item.rootId === entry.rootId && item.parent === entry.parent)) ?? [];
+  const nearby = (item: FileEntry) => !folderOnly || (item.rootId === entry.rootId && item.parent === entry.parent);
+  const similar = found?.similar.filter(nearby) ?? [];
+  // 파일 하나와 미리보기·열기·위치 열기 단추
+  const row = (item: FileEntry) => (
+    <FileRow
+      key={item.id}
+      entry={item}
+      root={roots.find((root) => root.id === item.rootId)}
+      marks={<>{item.id === newest?.id && <em className="mark-newest">최신</em>}{item.id === entry.id && <em>고른 파일</em>}</>}
+    >
+      {item.kind === "file" && <button className="icon-button" aria-label={`${item.name} 미리보기`} title="미리보기" onClick={() => onPreview(item)}><Eye size={14} /></button>}
+      <button className="icon-button" aria-label={`${item.name} 열기`} title="기본 앱으로 열기" onClick={() => onOpen(item)}><ExternalLink size={14} /></button>
+      <button className="icon-button" aria-label={`${item.name} 위치 열기`} title="탐색창에서 위치 열기" onClick={() => { onClose(); onReveal(item); }}><FolderOpen size={14} /></button>
+    </FileRow>
+  );
   return (
     <Modal title="버전 모아 보기" subtitle={found ? `‘${found.title}’ ${found.total.toLocaleString()}개 · 수정한 날짜가 최근인 순서` : entry.name} onClose={onClose} wide className="versions-dialog">
       {error ? <p className="modal-content error-text" role="alert">{error}</p> : !found || !newest ? (
@@ -39,24 +53,18 @@ export function Versions({ client, entry, roots, onOpen, onPreview, onReveal, on
             <span>
               {newer > 0
                 ? <>고른 파일보다 최근에 고친 버전이 <strong>{newer}개</strong> 있습니다. 가장 최신은 ‘{newest.name}’({modifiedText(newest)})입니다.</>
-                : found.total > 1 ? "고른 파일이 가장 최신입니다." : "이름이 비슷한 다른 버전은 없습니다."}
+                : found.total > 1 ? "고른 파일이 가장 최신입니다." : "다른 버전을 찾지 못했습니다."}
+              {found.similar.length > 0 && " 이름이 비슷한 다른 파일도 아래에 있으니 같은 문서인지 확인해 주세요."}
             </span>
             {newer > 0 && <button className="button primary small" onClick={() => onOpen(newest)}><ExternalLink size={13} />최신 버전 열기</button>}
           </div>
-          <ul className="picked-files" aria-label="같은 문서의 버전">
-            {shown.map((item) => (
-              <FileRow
-                key={item.id}
-                entry={item}
-                root={roots.find((root) => root.id === item.rootId)}
-                marks={<>{item.id === newest.id && <em className="mark-newest">최신</em>}{item.id === entry.id && <em>고른 파일</em>}</>}
-              >
-                {item.kind === "file" && <button className="icon-button" aria-label={`${item.name} 미리보기`} title="미리보기" onClick={() => onPreview(item)}><Eye size={14} /></button>}
-                <button className="icon-button" aria-label={`${item.name} 열기`} title="기본 앱으로 열기" onClick={() => onOpen(item)}><ExternalLink size={14} /></button>
-                <button className="icon-button" aria-label={`${item.name} 위치 열기`} title="탐색창에서 위치 열기" onClick={() => { onClose(); onReveal(item); }}><FolderOpen size={14} /></button>
-              </FileRow>
-            ))}
-          </ul>
+          <div className="versions-lists">
+            <ul className="picked-files" aria-label="같은 문서의 버전">{found.entries.filter(nearby).map(row)}</ul>
+            {similar.length > 0 && <>
+              <h3 id="versions-similar">이름이 비슷한 다른 파일 <small>뒤에 다른 말이 더 붙어 있습니다 · 최근 것부터 최대 10개</small></h3>
+              <ul className="picked-files" aria-labelledby="versions-similar">{similar.map(row)}</ul>
+            </>}
+          </div>
           <div className="basket-summary">
             <label><input type="checkbox" checked={folderOnly} onChange={(event) => setFolderOnly(event.target.checked)} />고른 파일이 있는 폴더만</label>
             <span>{found.total > found.entries.length ? `최근 ${found.entries.length}개만 표시` : "연결한 폴더 전체에서 찾았습니다. 버전 숫자·날짜·‘최종’ 같은 표시를 뺀 이름이 같으면 같은 문서로 봅니다."}</span>

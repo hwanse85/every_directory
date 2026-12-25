@@ -40,8 +40,8 @@ export function CommandPalette({
 
   return (
     <Modal
-      title="빠른 명령"
-      subtitle="명령을 검색하고 Enter로 실행하세요. Ctrl/⌘ + Shift + P"
+      title="명령 찾기"
+      subtitle="할 일을 입력하고 Enter로 실행하세요. Ctrl/⌘ + Shift + P"
       onClose={onClose}
     >
       <div className="modal-content command-palette">
@@ -49,7 +49,7 @@ export function CommandPalette({
           <Search size={18} />
           <input
             data-autofocus
-            aria-label="빠른 명령 검색"
+            aria-label="명령 검색어"
             role="combobox"
             aria-expanded="true"
             aria-controls="quick-command-list"
@@ -92,7 +92,7 @@ export function CommandPalette({
           id="quick-command-list"
           className="command-list"
           role="listbox"
-          aria-label="빠른 명령 목록"
+          aria-label="명령 목록"
         >
           {filtered.map((command, position) => (
             <button

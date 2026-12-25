@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Archive,
   ClipboardPaste,
@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import {
   copyFiles,
+  partlyDoneMessage,
   pasteFiles,
   startCodec,
   writeClipboard,
@@ -37,6 +38,9 @@ import { formatSize } from "./FileIcon";
 import { FolderListForm } from "./FolderListForm";
 import { Modal } from "./Modal";
 import { ImageTools } from "./ImageTools";
+
+// 이름 미리보기에 한 번에 그리는 줄 수. 수천 줄을 모두 그리면 글자를 칠 때마다 멈칫한다.
+const PREVIEW_ROWS = 300;
 
 const initialRule: RenameRule = {
   find: "",
@@ -131,15 +135,15 @@ export function FileActions({
   const selected = entries.map(({ rootId, path }) => ({ rootId, path }));
   // 탐색 전용 위치(이 PC)의 항목은 앱 휴지통 대신 운영체제 휴지통으로 보낸다.
   const systemTrash = entries.some((entry) => entry.rootId.startsWith("pc:"));
-  let preview: string[] = [];
-  let previewError = "";
-  if (dialog === "batchRename") {
+  // 바꿀 이름을 미리 계산한다. 수천 개를 골라도 규칙이나 목록이 바뀔 때만 다시 계산한다.
+  const [preview, previewError] = useMemo<[string[], string]>(() => {
+    if (dialog !== "batchRename") return [[], ""];
     try {
-      preview = listMode ? namesFromList(entries, nameList, rule.preserveExtension) : renamePreview(entries, rule);
+      return [listMode ? namesFromList(entries, nameList, rule.preserveExtension) : renamePreview(entries, rule), ""];
     } catch (cause) {
-      previewError = cause instanceof Error ? cause.message : String(cause);
+      return [[], cause instanceof Error ? cause.message : String(cause)];
     }
-  }
+  }, [dialog, listMode, entries, nameList, rule]);
 
   // 선택 항목을 탐색창 사이에서 공유하는 파일 클립보드에 담는다.
   async function copy(cut: boolean): Promise<void> {
@@ -189,7 +193,11 @@ export function FileActions({
     } catch (cause) {
       const message =
         cause instanceof Error ? cause.message : "파일 작업에 실패했습니다.";
-      setError(message);
+      if (message.includes(partlyDoneMessage)) {
+        // 일부만 끝났으면 고른 항목이 이미 바뀌었다. 창을 닫고 되돌리기 단추가 있는 알림으로 알린다.
+        onChanged();
+        setDialog(undefined);
+      } else setError(message);
       onMessage(message, true);
     } finally {
       setBusy(false);
@@ -865,7 +873,7 @@ export function FileActions({
                       </tr>
                     </thead>
                     <tbody>
-                      {entries.map((entry, index) => (
+                      {entries.slice(0, PREVIEW_ROWS).map((entry, index) => (
                         <tr key={entry.id} className={preview[index] === entry.name ? "unchanged" : undefined}>
                           <td>{entry.name}</td>
                           <td>{preview[index] || "—"}</td>
@@ -874,6 +882,7 @@ export function FileActions({
                     </tbody>
                   </table>
                 </div>
+                {entries.length > PREVIEW_ROWS && <p className="modal-footnote">처음 {PREVIEW_ROWS}개만 보입니다. 나머지 {(entries.length - PREVIEW_ROWS).toLocaleString()}개도 함께 바뀝니다.</p>}
               </>
             ) : dialog === "trash" ? (
               <>

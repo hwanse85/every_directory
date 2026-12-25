@@ -10,7 +10,7 @@ function ContentIndexStatus(){
  const [status,setStatus]=useState<ContentStatus>();
  useEffect(()=>{if(!isDesktop)return;let alive=true;const read=()=>void invoke<ContentStatus>("ed_request",{kind:"contentStatus",payload:{}}).then(s=>{if(alive)setStatus(s);}).catch(()=>undefined);read();const timer=setInterval(read,2000);return()=>{alive=false;clearInterval(timer);};},[]);
  if(!status?.enabled)return null;
- return <p className="muted content-status" role="status">본문 색인: 문서 {status.documents.toLocaleString()}개 · 저장 {formatSize(status.diskBytes)}(원본 {formatSize(status.sourceBytes)}){status.pending?` · 남은 문서 ${status.pending.toLocaleString()}개`:" · 최신"}{status.failed?` · 읽지 못한 문서 ${status.failed.toLocaleString()}개`:""}{status.skipped?` · 한도(${formatSize(status.limitBytes)})를 넘어 오래된 문서 ${status.skipped.toLocaleString()}개는 뺐습니다`:""}</p>;
+ return <p className="muted content-status" role="status">본문 색인: 문서 {status.documents.toLocaleString()}개 · 저장 {formatSize(status.diskBytes)}(원본 {formatSize(status.sourceBytes)}){status.loading?" · 불러오는 중":status.pending?` · 남은 문서 ${status.pending.toLocaleString()}개`:" · 최신"}{status.failed?` · 읽지 못한 문서 ${status.failed.toLocaleString()}개(암호·손상·클라우드에만 있는 문서)`:""}{status.skipped?` · 한도(${formatSize(status.limitBytes)})를 넘어 오래된 문서 ${status.skipped.toLocaleString()}개는 뺐습니다`:""}</p>;
 }
 // 사용자 설정을 편집하고, 창 아래에 고정한 저장 단추로 저장한다. 저장하지 않은 변경이 있으면 닫기 전에 묻는다.
 // 고친 항목(edits)만 들고 있어, 편집 중에 다른 곳에서 설정이 바뀌어도 서로 덮어쓰지 않는다.
@@ -23,7 +23,7 @@ export function AdvancedPreferences({children,closeRequest,onClose}:{children?:R
  function set<K extends keyof Preferences>(key:K,value:Preferences[K]){setEdits(p=>({...p,[key]:value}));setAsking(false);setMessage("");}
  const toggle=(key:keyof Preferences,detail:string)=> <label className="setting-row" key={key}><span><strong>{preferenceLabels[key]}</strong><p>{detail}</p></span><input type="checkbox" className="toggle" aria-label={preferenceLabels[key]} checked={Boolean(draft[key])} onChange={e=>set(key,e.target.checked as never)}/></label>;
  const range=(key:keyof typeof preferenceUnits,min:number,max:number,step=1)=><label className="setting-row" key={key}><span><strong>{preferenceLabels[key]}</strong><p><output>{draft[key]}{preferenceUnits[key]}</output></p></span><input type="range" aria-label={preferenceLabels[key]} min={min} max={max} step={step} value={draft[key]} onChange={e=>set(key,Number(e.target.value))}/></label>;
- return <><section className="advanced-preferences" aria-label="사용자 편의 설정"><p>변경 후 창 아래의 ‘사용자 설정 저장’을 누르세요. 저장한 값은 다시 실행해도 유지됩니다.</p>
+ return <><div className="preference-body"><section className="advanced-preferences" aria-label="사용자 편의 설정"><p>변경 후 창 아래의 ‘사용자 설정 저장’을 누르세요. 저장한 값은 다시 실행해도 유지됩니다.</p>
  <h3>검색 결과와 탐색</h3>
  {toggle("showHidden","숨김 속성 및 숨김 폴더 안의 검색 결과를 표시합니다. 기본값은 꺼짐입니다.")}
  {toggle("showTemporary","~$ Office 잠금 파일, .tmp·.temp·.swp 등의 임시 파일을 표시합니다. $로만 시작하는 일반 파일은 숨기지 않습니다.")}
@@ -63,7 +63,7 @@ export function AdvancedPreferences({children,closeRequest,onClose}:{children?:R
  <label className="setting-row"><span><strong>{preferenceLabels.clipboardExcludedApps}</strong><p>실행 파일·앱 이름을 ;로 구분합니다. Windows의 기록 금지 표시와 macOS 비밀번호 관리자의 숨김 표시도 존중합니다.</p></span><input aria-label={preferenceLabels.clipboardExcludedApps} value={draft.clipboardExcludedApps} onChange={e=>set("clipboardExcludedApps",e.target.value)}/></label>
  <p className="muted">전체 이력은 최대 200 MB / 2,000개입니다. 보관 기간이나 한도를 넘으면 오래된 순으로 삭제합니다. 즐겨찾기에도 같은 보관 기간을 적용합니다.</p>
  </section>
- {children}
+ {children}</div>
  <div className={`preference-actions${dirty?" dirty":""}`}>
   <p role="status">{asking?"저장하지 않은 사용자 설정이 있습니다. 저장할까요?":message||preferencesError||(dirty?"저장하지 않은 변경이 있습니다.":"")}</p>
   {asking?<>

@@ -236,10 +236,10 @@
       value(document.querySelector('[aria-label="파일 검색"]'), "kind:모름");
       await until(() => document.querySelector(".search-error")?.textContent.includes("kind:"), "kind 오류");
     });
-    await test("본문 검색(content:): docx·xlsx·pptx·hwpx·한글 PDF·CP949 txt의 본문으로 찾음", async () => {
+    await test("본문 검색(content:): hwp·hwpx·docx·xlsx·pptx·한글 PDF·CP949 txt와 옛 doc·xls·ppt의 본문으로 찾음", async () => {
       value(document.querySelector('[aria-label="검색 방식"]'), "initials");
       const input = document.querySelector('[aria-label="파일 검색"]');
-      const names = ["초안 문서.docx", "정산 표.xlsx", "발표 자료.pptx", "검토 의견.hwpx", "스캔 본.pdf", "옛날 메모.txt"];
+      const names = ["초안 문서.docx", "정산 표.xlsx", "발표 자료.pptx", "검토 의견.hwpx", "스캔 본.pdf", "옛날 메모.txt", "설계 의견.hwp", "용역 문서.doc", "옛 정산.xls", "옛 발표.ppt"];
       let rows = [];
       // 본문 색인은 뒤에서 만들어지므로, 모두 보일 때까지 검색을 다시 실행한다.
       for (let n = 0; n < 60; n++) {
@@ -255,7 +255,7 @@
       value(input, 'content:"없는 문구 조합"');
       await until(() => !document.querySelector(".result-summary .spin") && document.querySelector(".result-summary strong")?.textContent === "0", "없는 본문 0건");
       const status = await invoke("ed_request", { kind: "contentStatus", payload: {} });
-      if (!status.enabled || status.documents < 6) throw new Error(JSON.stringify(status));
+      if (!status.enabled || status.documents < names.length) throw new Error(JSON.stringify(status));
     });
     await test("업데이트 확인: 정보 화면에서 새 버전과 릴리스 링크 표시", async () => {
       const info = await invoke("ed_request", { kind: "checkUpdate", payload: {} });

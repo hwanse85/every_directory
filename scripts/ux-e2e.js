@@ -94,6 +94,23 @@
     verify('검색 결과 선택 시 탐색창 따라가기 기본값은 꺼짐',before.followSearchSelection===false);
     await pause(400);
     verify('따라가기 꺼짐: 검색 결과를 선택해도 탐색창 위치 유지',places()===placesBefore);
+    // 3-2. Tab은 검색창과 목록 사이를 바로 오가므로, 그 밖의 단추에는 F10으로 간다.
+    const area=()=>['.search-refinements','.file-action-bar','.app-header','.sidebar','.file-scroll'].find(selector=>document.activeElement?.closest(selector));
+    search.focus();const stops=[];for(let n=0;n<4;n++){key(document.activeElement,'F10');stops.push(area());}
+    verify('F10은 검색 조건 → 위쪽 도구 → 사이드바 → 탐색창 목록 순서로 이동',stops.join()==='.search-refinements,.app-header,.sidebar,.file-scroll');
+    key(document.activeElement,'F10');verify('목록에서 F10은 그 탐색창의 정렬·보기 단추 줄로 이동',area()==='.file-action-bar');
+    // 화면의 모든 조작에 닿는지 따라가 본다. 앱이 가로채지 않은 Tab은 화면에 놓인 순서대로 앞뒤 조작으로 간다.
+    const controls=()=>[...document.querySelectorAll('button,a[href],input,select,textarea,[tabindex]')].filter(item=>!item.disabled&&item.tabIndex>=0&&!item.closest('[inert]')&&item.getClientRects().length&&getComputedStyle(item).visibility==='visible');
+    const missed=keys=>{
+      const seen=new Set([search]);
+      for(const item of seen)for(const [name,shiftKey] of keys){
+        item.focus();const free=key(item,name,{shiftKey}),all=controls();
+        seen.add(free&&name==='Tab'?all[(all.indexOf(item)+(shiftKey?-1:1)+all.length)%all.length]:document.activeElement);
+      }
+      return controls().filter(item=>!seen.has(item)).map(item=>item.getAttribute('aria-label')||item.title||item.textContent.trim().slice(0,30));
+    };
+    report.reach={controls:controls().length,tabOnly:missed([['Tab',false],['Tab',true]]).length,missed:missed([['Tab',false],['Tab',true],['F10',false]])};
+    verify('검색창에서 시작해 Tab과 F10만으로 화면의 모든 조작에 닿음',report.reach.controls>60&&!report.reach.missed.length);
     // 설정을 켜면 검색 결과 선택이 활성 탐색창 위치를 옮긴다. 설정 알림이 화면에 닿을 때까지 다시 누른다.
     await invoke('preferences_control',{next:{...before,followSearchSelection:true}});
     await until(()=>{if(!crumbs().endsWith('가 폴더')&&row('가 폴더'))return true;document.querySelector('.search-table .file-row')?.click();return false;},'검색 결과 위치 표시');

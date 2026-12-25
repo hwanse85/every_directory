@@ -97,6 +97,8 @@ import {
   checkUpdate,
   watchOperations,
   cancelledMessage,
+  partlyDoneMessage,
+  skippableMessage,
   openWith,
   zipToClipboard,
   windowsShell,
@@ -267,6 +269,8 @@ const demoEntries = createDemoEntries();
 const knownToolbarItems = ["newTab", "newFolder", "refresh", "undo", "redo", "clipboard", "uuencode", "uudecode", "home", "hidden", "copyOtherPane", "compare", "stats", "duplicates", "batchRename", "terminal", "trashList", "quickSearch", "palette", "basket", "versions", "mkdirs"];
 // 색인 없이 탐색만 하는 위치(홈·드라이브·볼륨)의 id인지 확인한다.
 const isPlace = (id: string) => id.startsWith("pc:");
+// 휴지통이 없는 위치(네트워크 드라이브·USB 메모리)에서 지워진 항목은 되돌릴 수 없다고 알린다.
+const lostNotice = (count: number) => `끝났습니다. 휴지통이 없는 위치라 ${count.toLocaleString()}개는 완전히 지워져 되돌릴 수 없습니다.`;
 // 검색 방식 옆 도움말 툴팁에 보여 줄 짧은 사용법. 자세한 설명은 도움말의 section 절에 있다.
 const searchModeHelp: Record<SearchMode, { title: string; summary: string; examples: [string, string][]; section: string }> = {
   initials: { title: "초성 + 일반", summary: "한글 초성이나 이름 일부로 찾습니다. 공백은 AND입니다.", examples: [["ㅂㄱㅅ", "보고서"], ["ㅇㅁ 보고", "업무 보고.pdf"], ["보고ㅅ", "초성과 글자 섞기"], ["ㅂㄱㅅ2026", "보고서-2026 (기호 건너뜀)"]], section: "help-mode-initials" },
@@ -595,12 +599,27 @@ export default function App() {
     focusSearchPending.current = true;
     setSearchVisible(true);
   }
+  // 활성 탐색창과, 그 목록에서 고른 항목(없으면 첫 항목)으로 초점을 옮기는 함수
+  const activeExplorer = () => document.querySelector(".explorer-pane.active") ?? document.querySelector(".explorer-pane");
+  function focusList() {
+    const pane = activeExplorer();
+    (pane?.querySelector<HTMLElement>(".file-row.selected") ?? pane?.querySelector<HTMLElement>('.file-row[tabindex="0"]') ?? pane?.querySelector<HTMLElement>(".file-scroll"))?.focus();
+  }
+  // F10으로 지금 영역의 단추에 간다. 다시 누르면 위쪽 도구 → 사이드바 → 활성 탐색창의 목록으로 넘어간다.
+  // Tab은 검색창과 목록 사이를 바로 오가는 데 쓰므로, 그 밖의 단추에는 이 키로 들어간 뒤 Tab으로 옮겨 다닌다.
+  function focusTools() {
+    const here = document.activeElement;
+    const region = here?.closest(".search-panel, .explorer-pane, .app-header, .sidebar") ?? activeExplorer();
+    const inContent = here === searchInput.current || !!here?.closest(".file-scroll") || !region?.contains(here);
+    const tools = inContent ? region?.querySelector(".search-refinements, .file-action-bar") : undefined;
+    const sidebar = region?.matches(".app-header") ? document.querySelector(".sidebar:not([inert])") : undefined;
+    const next = tools ?? sidebar ?? (region?.matches(".search-panel, .explorer-pane") ? document.querySelector(".app-header") : undefined);
+    if (next) next.querySelector<HTMLElement>("button:enabled, select:enabled, input:enabled")?.focus();
+    else focusList();
+  }
   // 검색 영역을 접는다. 초점이 검색 안에 있었으면 먼저 활성 탐색창 목록으로 옮긴다.
   function hideSearch() {
-    if (document.activeElement?.closest(".search-panel")) {
-      const pane = document.querySelector<HTMLElement>(".explorer-pane.active") ?? document.querySelector<HTMLElement>(".explorer-pane");
-      (pane?.querySelector<HTMLElement>(".file-row.selected") ?? pane?.querySelector<HTMLElement>('.file-row[tabindex="0"]') ?? pane?.querySelector<HTMLElement>(".file-scroll"))?.focus();
-    }
+    if (document.activeElement?.closest(".search-panel")) focusList();
     setSearchVisible(false);
   }
   // 검색 영역 보이기·숨기기를 전환한다.
@@ -611,20 +630,22 @@ export default function App() {
 
   // 오류와 처리 결과를 잠시 표시한다.
   // 방금 끝난 파일 작업. 곧이어 나오는 완료 알림에 ‘실행 취소’ 단추를 이어 붙인다.
-  const finished = useRef<{ label: string; at: number } | undefined>(undefined);
+  const finished = useRef<{ label?: string; lost?: number; at: number } | undefined>(undefined);
   const notify = useCallback((message: string, error = false) => {
-    const recent = finished.current && performance.now() - finished.current.at < 3000 ? finished.current.label : undefined;
+    const recent = finished.current && performance.now() - finished.current.at < 3000 ? finished.current : undefined;
     finished.current = undefined;
     // 이름 충돌 창에서 취소한 것은 오류가 아니다.
     const problem = error && !message.includes(cancelledMessage);
-    setToast({ message: message.replace(/^Error: /, ""), error: problem, undo: problem ? undefined : recent });
+    // 도중에 멈췄어도 먼저 끝난 항목이 있으면 오류와 함께 되돌리기 단추를 보여 준다.
+    const partly = problem && message.includes(partlyDoneMessage) ? "먼저 끝난 항목" : undefined;
+    setToast({ message: !problem && recent?.lost ? lostNotice(recent.lost) : message.replace(/^Error: /, ""), error: problem, undo: problem ? partly : recent?.label });
   }, []);
   useEffect(() => watchOperations(
     (items, moving) => new Promise((resolve) => setConflicts({ items, moving, answer: (choices) => { setConflicts(undefined); resolve(choices); } })),
     (result) => {
-      finished.current = { label: result.undo!, at: performance.now() };
-      setHistory({ undo: result.undo });
-      setToast({ message: `${result.undo} 완료`, undo: result.undo });
+      finished.current = { label: result.undo, lost: result.lost, at: performance.now() };
+      if (result.undo) setHistory({ undo: result.undo });
+      setToast({ message: result.lost ? lostNotice(result.lost) : `${result.undo} 완료`, undo: result.undo });
     },
   ), []);
   // 마지막 파일 작업을 되돌리거나(back) 되돌린 작업을 다시 실행한다.
@@ -636,10 +657,25 @@ export default function App() {
       const result = await client.request<OperationResult>("operation", { action: back ? "undo" : "redo" });
       setToast({ message: `${back ? "되돌렸습니다" : "다시 실행했습니다"}: ${result.label}`, [back ? "redo" : "undo"]: result.label });
     } catch (cause) {
-      notify(cause instanceof Error ? cause.message : String(cause), true);
+      const message = cause instanceof Error ? cause.message : String(cause);
+      // 원래 자리에 다른 파일이 생기는 등으로 막히면, 그 작업을 건너뛰고 앞의 작업을 되돌릴 수 있게 한다.
+      if (message.includes(skippableMessage)) setToast({ message, error: true, action: { label: "이 작업 건너뛰기", run: () => void skipBlocked(back) } });
+      else notify(message, true);
     } finally {
       reverting.current = false;
       setRevision((value) => value + 1);
+    }
+  }, [notify]);
+
+  // 되돌리지 못한 작업을 목록에서 뺀다. 파일은 바꾸지 않는다.
+  const skipBlocked = useCallback(async (back: boolean) => {
+    try {
+      const result = await client.request<OperationResult>("operation", { action: back ? "skipUndo" : "skipRedo" });
+      const next = result.next ?? undefined, list = back ? "undo" : "redo";
+      setHistory((old) => ({ ...old, [list]: next }));
+      setToast({ message: `건너뛰었습니다: ${result.label}. 파일은 그대로입니다.`, [list]: next });
+    } catch (cause) {
+      notify(cause instanceof Error ? cause.message : String(cause), true);
     }
   }, [notify]);
 
@@ -753,7 +789,8 @@ export default function App() {
     box?.showPopover?.();
     const timer = setTimeout(
       () => setToast(undefined),
-      toast.error ? 8000 : toast.undo || toast.redo || toast.action ? 7000 : 3500,
+      // 오류는 까닭을 읽고 단추를 고를 시간을 더 준다.
+      toast.error ? (toast.undo || toast.action ? 15000 : 8000) : toast.undo || toast.redo || toast.action ? 7000 : 3500,
     );
     return () => clearTimeout(timer);
   }, [toast]);
@@ -969,6 +1006,7 @@ export default function App() {
       if(!event.ctrlKey&&!event.metaKey&&!event.altKey){
         if(event.key==="F1"){event.preventDefault();setModal("help");return;}
         if(event.key==="F3"){event.preventDefault();focusSearch();return;}
+        if(event.key==="F10"){event.preventDefault();focusTools();return;}
         if(event.key==="F11"){
           event.preventDefault();
           if(isDesktop)void desktopControl("fullscreen").then(setDesktop).catch(cause=>notify(String(cause),true));
@@ -1481,7 +1519,7 @@ export default function App() {
     };
   }, [navigate, activePane, notify]);
 
-  // 빠른 명령을 현재 활성 탐색창의 선택 항목에 전달한다.
+  // 찾은 명령을 현재 활성 탐색창의 선택 항목에 전달한다.
   function runTool(action: ToolRequest["action"], entry?: FileEntry): void {
     if (entry) {
       navigate({ rootId: entry.rootId, path: entry.parent }, activePane);
@@ -1497,7 +1535,11 @@ export default function App() {
 
   // 백그라운드 인코딩·디코딩이 끝나면 목록을 다시 읽어 결과 파일을 보여 준다.
   const finishJob=useCallback((job:CodecJob)=>{
-    if(job.state==="done"){setRevision(value=>value+1);notify(`UU ${job.kind==="uuencode"?"인코딩":"디코딩"} 완료: ${job.name}`);}
+    if(job.state==="done"){
+      setRevision(value=>value+1);
+      if(job.undo){finished.current={label:job.undo,at:performance.now()};setHistory({undo:job.undo});}
+      notify(`UU ${job.kind==="uuencode"?"인코딩":"디코딩"} 완료: ${job.name}`);
+    }
     else if(job.state==="error")notify(job.message??"작업에 실패했습니다.",true);
   },[]);
 
@@ -1517,7 +1559,7 @@ export default function App() {
       }).join("\n");
       void writeClipboard(content).then(()=>notify(`${searchSelection.length}개 항목을 복사했습니다.`)).catch(cause=>notify(String(cause),true));return;
     }
-    if(action==="exportList"){void exportEntries(searchSelection,roots).catch(cause=>notify(String(cause),true));return;}
+    if(action==="exportList"){void exportEntries(searchSelection,roots).then(saved=>{if(saved)notify(`목록 ${searchSelection.length.toLocaleString()}개를 저장했습니다.`);}).catch(cause=>notify(String(cause),true));return;}
     if(action==="refresh"){setRevision(value=>value+1);return;}
     const entry=searchSelection[0];
     if(action==="searchHere"){if(entry)searchIn({rootId:entry.rootId,path:entry.path});return;}
@@ -1694,6 +1736,13 @@ export default function App() {
       detail: "탐색창을 넓게 쓰기 · Ctrl/⌘ Shift F",
       keywords: "search panel toggle hide show 검색창",
       run: toggleSearch,
+    },
+    {
+      id: "focus-tools",
+      title: "단추로 이동",
+      detail: "정렬·보기·위쪽 도구를 키보드로 쓰기 · F10",
+      keywords: "focus toolbar button keyboard 키보드 초점 사이드바",
+      run: focusTools,
     },
     {
       id: "search-here",
@@ -1981,7 +2030,7 @@ export default function App() {
           </button>
         </div>
         <div className="header-actions">
-          <button className="command-trigger icon-button" aria-label="빠른 명령" title={`명령 또는 도구 찾기 · ${/Mac/.test(navigator.platform) ? "⌘⇧P" : "Ctrl+Shift+P"}`} onClick={() => setModal("commands")}><Command size={17} /></button>
+          <button className="command-trigger icon-button" aria-label="명령 찾기" title={`명령 찾기 · ${/Mac/.test(navigator.platform) ? "⌘⇧P" : "Ctrl+Shift+P"}`} onClick={() => setModal("commands")}><Command size={17} /></button>
           {isDesktop && (
             <button
               className="icon-button"
@@ -2870,7 +2919,7 @@ export default function App() {
           }}>{searchTransferBusy?"전송 중…":searchTransfer.action==="copy"?"복사":"이동"}</button>
         </div>
       </Modal>}
-      {exclusionRoot&&<IndexExclusions root={exclusionRoot} onSave={indexRoot} onClose={()=>setExclusionRoot(undefined)}/>}
+      {exclusionRoot&&<IndexExclusions root={exclusionRoot} places={places} onSave={indexRoot} onClose={()=>setExclusionRoot(undefined)}/>}
       {modal === "tools" && (
         <Modal
           title="도구"
@@ -2963,7 +3012,7 @@ export default function App() {
               <ShieldCheck size={16} />
               <span>
                 파일명·경로·크기·수정일을 이 PC에 인덱싱합니다. 연결 폴더의
-                변경을 자동으로 반영합니다. 문서 본문 검색(content:)은 설정에서 켤 수 있습니다.
+                변경을 자동으로 반영합니다. 문서 내용까지 찾으려면 검색 영역의 ‘본문’을 켜세요.
               </span>
             </div>
             {demo ? (
@@ -3045,6 +3094,7 @@ export default function App() {
         <Modal
           title="프로그램 설정"
           subtitle="사용자 설정은 이 PC에 저장되며 다시 실행해도 유지됩니다."
+          className="settings-modal"
           onClose={() => settingsClose.current()}
         >
           <div className="modal-content settings-content">

@@ -42,6 +42,31 @@ test("a two-column list matches the current names", () => {
   assert.throws(() => namesFromList(files, "없는 파일.hwp\t새 이름"), /‘없는 파일.hwp’/);
 });
 
+test("a two-column list never guesses which file is meant", () => {
+  assert.throws(() => namesFromList(files, "보고서.hwp\t하나\n보고서\t둘"), /‘보고서’이\(가\) 두 번/);
+  const twins = [{ name: "표.xlsx", kind: "file" as const }, { name: "표.xlsx", kind: "file" as const }, { name: "글.hwp", kind: "file" as const }, { name: "글.pdf", kind: "file" as const }];
+  assert.throws(() => namesFromList(twins, "표.xlsx\t새 표"), /2개라 어느 것인지/);
+  assert.throws(() => namesFromList(twins, "글\t새 글"), /2개라 어느 것인지/);
+  assert.deepEqual(namesFromList(twins.slice(2), "글.pdf\t새 글"), ["글.hwp", "새 글.pdf"]);
+});
+
+test("lists with thousands of names are ready at once", () => {
+  const many = Array.from({ length: 5000 }, (_, index) => ({ name: `IMG_${index}.jpg`, kind: "file" as const }));
+  const started = performance.now();
+  const one = namesFromList(many, many.map((_, index) => `현장 ${index}`).join("\n"));
+  const two = namesFromList(many, many.map((entry, index) => `${entry.name}\t현장 ${index}`).join("\n"));
+  assert.equal(one[4999], "현장 4999.jpg");
+  assert.deepEqual(two, one);
+  // 예전 방식은 두 목록에 10초 넘게 걸렸다.
+  assert.ok(performance.now() - started < 1000, `${performance.now() - started}ms`);
+});
+
+test("a name can be as long as both systems allow", () => {
+  const long = "가".repeat(251);
+  assert.deepEqual(namesFromList([files[1]], long), [`${long}.hwp`]);
+  assert.throws(() => namesFromList([files[1]], `${long}나`), /255자/);
+});
+
 test("a list that does not fit is explained", () => {
   assert.throws(() => namesFromList(files, ""), /한 줄에 하나씩/);
   assert.throws(() => namesFromList(files, "하나\n둘"), /3개인데 새 이름은 2줄/);

@@ -308,7 +308,7 @@
     pane().querySelector('[role="tab"]').focus();
     key("p", { ctrlKey: true, shiftKey: true });
     const command = await until(
-      () => document.querySelector('[aria-label="빠른 명령 검색"]'),
+      () => document.querySelector('[aria-label="명령 검색어"]'),
       "명령 검색",
     );
     value(command, "ㄱㅅ ㅅㅈ");
@@ -332,7 +332,7 @@
     await new Promise((r) => setTimeout(r, 60));
     verify(
       "명령 창에서 IME 확정 Enter는 실행하지 않음",
-      !!document.querySelector('[aria-label="빠른 명령 검색"]'),
+      !!document.querySelector('[aria-label="명령 검색어"]'),
     );
     command.dispatchEvent(
       new CompositionEvent("compositionend", { bubbles: true }),

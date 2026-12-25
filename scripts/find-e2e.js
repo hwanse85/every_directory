@@ -107,6 +107,10 @@
     verify("이름에 없는 말을 본문에서 찾고 일치한 문장을 표시", sentence.textContent.includes("위약금은 계약 금액의 10%로 한다") && sentence.querySelector("mark").textContent === "위약금", sentence.textContent);
     await search("계약", (list) => list.includes("위약 안내.docx") && list.includes("계약.txt"));
     await kit.shot("content");
+    // 칸이 셋째 줄로 밀리면 글자가 고른 행의 강조와 어긋난다.
+    const line = row("위약 안내.docx").getBoundingClientRect();
+    const spilled = [...row("위약 안내.docx").children].filter((cell) => { const box = cell.getBoundingClientRect(); return box.top < line.top - 1 || box.bottom > line.bottom + 1; });
+    verify("문장이 붙은 행의 글자와 단추가 행 안에 있음", !spilled.length, spilled.length ? spilled.map((cell) => cell.className) : undefined);
     verify("이름이 맞은 파일을 본문이 맞은 파일보다 먼저 표시", names().indexOf("위약 안내.docx") > names().indexOf("회의 계약 목록.txt"));
     [...panel().querySelectorAll(".case-option")].find((label) => label.textContent.includes("본문")).querySelector("input").click();
     await found((list) => !list.includes("위약 안내.docx"), "본문 끄기");
@@ -115,8 +119,10 @@
 
   await section("최근 문서", async () => {
     await press("최근 문서", document);
-    const recent = await found((list) => list.length && list.at(-1) === "지난 계약서.txt", "최근 문서");
-    verify("검색어 없이 최근에 수정한 문서를 최신순으로 표시", !recent.includes("현장.png") && !recent.includes("업무") && recent.indexOf("계약 검토.txt") < recent.indexOf("계약 변경.txt") && panel().querySelector(".result-order").textContent === "최근 수정순", recent);
+    // ‘회의 메모.docx’는 앞에서 찾은 ‘계약’과 이름도 본문도 맞지 않아, 목록이 바뀌어야만 나온다.
+    const recent = await found((list) => list.includes("회의 메모.docx"), "최근 문서");
+    verify("검색어 없이 최근에 수정한 문서만 최신순으로 표시", same(recent.slice(0, 3), ["회의 계약 목록.txt", "용역 계약서.hwp", "변경 계약서.txt"]) && recent.slice(3).join() === "계약 검토.txt,위약 안내.docx,회의 메모.docx,ABC-123-MD_045 개정2.dwg,계약 변경.txt,ABC-129-MD-045.dwg,계약.txt,지난 계약서.txt", recent);
+    verify("최근 문서의 순서 표시", panel().querySelector(".result-order").textContent === "최근 수정순");
   });
 
   await section("조건 저장", async () => {

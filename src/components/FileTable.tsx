@@ -132,7 +132,7 @@ function RenameField({ entry, onRename, onEnd }: { entry: FileEntry; onRename: (
         value={value}
         readOnly={busy}
         spellCheck={false}
-        maxLength={240}
+        maxLength={255}
         onChange={event => { setValue(event.target.value); setError(""); }}
         onBlur={() => {
           // 다른 앱으로 잠시 옮겨 가 이름을 복사해 오는 동안에는 편집을 유지한다.
@@ -690,6 +690,8 @@ export function FileTable({
                     className="row-open icon-button"
                     title={entry.kind === "file" ? "기본 앱으로 열기" : "열기"}
                     aria-label={`${entry.name} 열기`}
+                    // 키보드로는 행에서 Enter를 누르면 되므로, 목록의 Tab 정지점을 하나로 둔다.
+                    tabIndex={-1}
                     onClick={(e) => {
                       e.stopPropagation();
                       onOpen(entry);

@@ -110,3 +110,29 @@ test("address navigation chooses the deepest connected root and supports quoted 
   );
   assert.throws(() => addressLocation("D:\\자료\\..\\outside", roots, "other"));
 });
+
+test("a mapped drive letter opens the share it stands for", () => {
+  // Windows는 네트워크 폴더를 연결한 Z:를 \\nas\공유로, subst로 만든 드라이브를 원래 폴더로 기억한다.
+  const places = [
+    root("pc:C:", "\\\\?\\C:\\"),
+    root("pc:S:", "\\\\?\\C:\\Work"),
+    root("pc:Z:", "\\\\?\\UNC\\nas\\공유\\"),
+  ];
+  const team = root("team", "\\\\?\\UNC\\nas\\공유\\부서");
+  assert.deepEqual(addressLocation("Z:\\부서\\2026", places, "pc:C:"), { rootId: "pc:Z:", path: "부서/2026" });
+  assert.deepEqual(addressLocation("z:/", places, "pc:C:"), { rootId: "pc:Z:", path: "" });
+  // 색인한 폴더 안이면 그 폴더로 연다.
+  assert.deepEqual(addressLocation("Z:\\부서\\2026", [team, ...places], "pc:C:"), { rootId: "team", path: "2026" });
+  assert.deepEqual(addressLocation("Z:\\부서\\2026", [team], "team", places), { rootId: "team", path: "2026" });
+  assert.deepEqual(addressLocation("S:\\Docs", [roots[1], ...places], "pc:C:"), { rootId: "docs", path: "" });
+  assert.throws(() => addressLocation("Z:\\부서\\2026", [team], "team"));
+  assert.throws(() => addressLocation("Z:\\..\\다른 공유", places, "pc:C:"));
+});
+
+test("composed and decomposed Korean names are the same folder", () => {
+  const [composed, decomposed] = ["NFC", "NFD"].map((form) => "/Users/test/업무 자료".normalize(form));
+  assert.deepEqual(addressLocation(`${composed}/계약`, [root("work", decomposed)], "work"), { rootId: "work", path: "계약" });
+  // 안쪽 이름은 적은 그대로 둔다. Windows에서는 두 이름이 서로 다른 폴더다.
+  const inside = "계약".normalize("NFD");
+  assert.deepEqual(addressLocation(`${decomposed}/${inside}`, [root("work", composed)], "work"), { rootId: "work", path: inside });
+});

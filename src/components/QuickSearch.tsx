@@ -149,6 +149,8 @@ export default function QuickSearch() {
   const requestVersion = useRef(0);
   const previousSearch = useRef("");
   const selectedId = useRef<string | undefined>(undefined);
+  // ‘이 PC’의 드라이브 목록. 창을 열 때마다 다시 읽는다.
+  const drives = useRef<Promise<ConnectedRoot[]>>(undefined);
   const mac = /Mac/.test(navigator.platform);
   const modifier = mac ? "⌘" : "Ctrl";
   const [apps, setApps] = useState<QuickApp[]>([]);
@@ -237,6 +239,7 @@ export default function QuickSearch() {
     // 비동기 이벤트 등록 중 창이 해제되어도 리스너를 남기지 않는다.
     async function connect() {
       const show = await listen("ed-quick-show", () => {
+        drives.current = undefined;
         void refresh();
       });
       if (disposed) show();
@@ -333,8 +336,10 @@ export default function QuickSearch() {
             // 경로를 입력하면 연결 폴더 안의 실제 위치를 먼저 찾고, 그 아래 항목을 경로 검색으로 보여 준다.
             let located: FileEntry | undefined;
             const pathMode = pathQueryMode(query, defaultMode);
+            // 네트워크 폴더를 연결한 드라이브(Z:\)로 적었을 때만 드라이브 목록을 읽는다.
+            const places = pathMode && /^\s*"?[a-z]:/i.test(query) ? await (drives.current ??= client.request<ConnectedRoot[]>("places").catch(() => [])) : [];
             if (pathMode) {
-              for (const location of pathCandidates(query, suggestions.roots, scope)) {
+              for (const location of pathCandidates(query, suggestions.roots, scope, places)) {
                 try {
                   located = await client.request<FileEntry>("quickEntry", location);
                   break;
@@ -344,7 +349,7 @@ export default function QuickSearch() {
               }
               if (version !== requestVersion.current) return;
             }
-            const text = pathMode ? pathSearchText(query, suggestions.roots, scope) : query;
+            const text = pathMode ? pathSearchText(query, suggestions.roots, scope, places) : query;
             const result = text
               ? await quickSearch({
                   query: text,
@@ -454,7 +459,7 @@ export default function QuickSearch() {
           choose: async (value, label) => {
             await writeClipboard(value);
             setView("results");
-            setMessage(`${label}을(를) 복사했습니다.`);
+            setMessage(`복사했습니다: ${label}`);
             await quickAccess("query", { query });
           },
         });

@@ -74,6 +74,11 @@ test("quick search resolves absolute, root-name and relative paths inside connec
   assert.deepEqual(pathCandidates('"c:/data/업무 자료/프로젝트"', roots), [{ rootId: "w", path: "프로젝트" }]);
   assert.deepEqual(pathCandidates("/Users/me/Projects/app/src", roots), [{ rootId: "m", path: "app/src" }]);
   assert.deepEqual(pathCandidates("D:\\Other\\folder", roots), []);
+  // 드라이브 문자로 연결한 네트워크 폴더는 드라이브 목록을 알려 주면 찾는다.
+  const share = { ...roots[0], id: "s", name: "부서", absolutePath: "\\\\?\\UNC\\nas\\공유\\부서" };
+  const drive = { ...roots[0], id: "pc:Z:", name: "Z: 드라이브", absolutePath: "\\\\?\\UNC\\nas\\공유\\" };
+  assert.deepEqual(pathCandidates("Z:\\부서\\계약", [share], "", [drive]), [{ rootId: "s", path: "계약" }]);
+  assert.equal(pathSearchText("Z:\\부서\\계약", [share], "", [drive]), "계약");
   assert.deepEqual(pathCandidates("업무 자료\\프로젝트", roots)[0], { rootId: "w", path: "프로젝트" });
   assert.deepEqual(pathCandidates("프로젝트/보고서", roots, "w"), [{ rootId: "w", path: "프로젝트/보고서" }]);
   assert.equal(pathSearchText("C:\\Data\\업무 자료\\프로젝트\\보고서", roots), "프로젝트/보고서");

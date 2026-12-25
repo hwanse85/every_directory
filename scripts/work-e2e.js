@@ -9,7 +9,7 @@
     const [item] = (await clip("list")).items;
     return clip("read", item.id);
   }
-  const names = () => [...dialog().querySelectorAll(".picked-file strong")].map((item) => item.firstChild.textContent);
+  const names = (list = ".picked-files") => [...dialog().querySelectorAll(`${list} .picked-file strong`)].map((item) => item.firstChild.textContent);
   const same = (found, expected) => found.length === expected.length && expected.every((name, index) => found[index] === name);
   const sidebar = () => [...document.querySelectorAll(".sidebar-nav")].find((item) => item.textContent.startsWith("모음"));
   // 사이드바에서 모음 창을 열고 담은 항목이 모두 읽힐 때까지 기다린다.
@@ -26,11 +26,11 @@
     key(document.activeElement, "b", command);
     await says("2개를 모음에 담았습니다");
     verify("단축키로 고른 두 파일을 모음에 담음", sidebar().querySelector(".nav-count").textContent === "2");
-    await go("업무/보고", "용역 계약서_최종.txt");
-    await menu("용역 계약서_최종.txt", "모음에 담기");
+    await go("업무/보고", "용역 계약서_진짜최종.txt");
+    await menu("용역 계약서_진짜최종.txt", "모음에 담기");
     await says("모두 3개");
     verify("오른쪽 단추 메뉴로 다른 폴더의 파일을 더 담음", true);
-    key(find("용역 계약서_최종.txt"), "b", command);
+    key(find("용역 계약서_진짜최종.txt"), "b", command);
     await says("이미 모음에 담긴");
     verify("같은 파일은 두 번 담지 않음", sidebar().querySelector(".nav-count").textContent === "3");
     const panel = document.querySelector(".search-panel");
@@ -42,7 +42,7 @@
     verify("검색 결과에서도 단추로 담음", true);
     await press("모음 열기", () => toast());
     await until(() => dialog()?.querySelectorAll(".picked-detail").length === 4, "모음 목록");
-    verify("알림의 단추로 모음을 열어 담은 차례대로 이름·폴더·날짜·크기를 확인", same(names(), ["용역 계약서_v1.txt", "용역 계약서_v2.txt", "용역 계약서_최종.txt", "배관도.txt"]) && dialog().textContent.includes("4개"), names());
+    verify("알림의 단추로 모음을 열어 담은 차례대로 이름·폴더·날짜·크기를 확인", same(names(), ["용역 계약서_v1.txt", "용역 계약서_v2.txt", "용역 계약서_진짜최종.txt", "배관도.txt"]) && dialog().textContent.includes("4개"), names());
     await kit.shot("basket");
   });
 
@@ -61,6 +61,15 @@
     await says("경로 4개를 복사했습니다");
     const paths = (await copied()).text.split("\n");
     verify("전체 경로를 한 줄에 하나씩 복사", paths.length === 4 && paths[0] === kit.absolute("업무/계약/용역 계약서_v1.txt"), paths.length);
+    await basket();
+    kit.answerSave(kit.absolute("업무/모음 목록.csv"));
+    await press("목록 저장…");
+    await says("목록 4개를 저장했습니다");
+    const table = await content("업무/모음 목록.csv");
+    const first = (await request("list", { rootId: kit.root().id, path: "업무/계약" })).find((entry) => entry.name === "용역 계약서_v1.txt");
+    // 표에 적힌 시각을 이 컴퓨터의 시각으로 읽으면 실제로 고친 시각과 같아야 한다.
+    const written = table.match(/용역 계약서_v1\.txt.*?(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d)/s);
+    verify("담은 항목의 이름·경로·크기·수정일을 표로 저장하고 시각은 화면과 같음", table.includes(kit.absolute("업무/계약/용역 계약서_v1.txt").replaceAll("\\", "\\\\")) && Math.abs(new Date(`${written?.[1]}T${written?.[2]}`) - first.modified) < 1000, written?.slice(1));
   });
 
   await section("모음을 한 폴더로", async () => {
@@ -92,6 +101,25 @@
     verify("이동하면 원래 폴더에서 옮겨지고 모음은 비워짐", !(await list("업무/계약")).includes("용역 계약서_v1.txt") && (await list("업무/계약")).includes("용역 계약서_v2.txt"));
     await kit.operation("undo", []);
     await until(async () => (await list("업무/계약")).includes("용역 계약서_v1.txt"), "이동 취소");
+    // 받을 폴더에 같은 이름이 있어 건너뛴 파일은 옮겨지지 않았으므로 모음에 남아야 한다.
+    await kit.operation("copy", ["업무/계약/용역 계약서_v1.txt"], { destination: { rootId: kit.root().id, path: "모을 곳" } });
+    await go("업무/계약", "용역 계약서_v1.txt");
+    await select(["용역 계약서_v1.txt", "용역 계약서_v2.txt"]);
+    key(document.activeElement, "b", command);
+    await says("모음에 담았습니다");
+    await go("모을 곳", "안내.txt");
+    await basket();
+    await press("이동", target);
+    await press("건너뛰기", () => document.querySelector("dialog.conflict-dialog[open]") ?? document.createElement("div"));
+    await says("옮기지 않은 1개는 모음에 남겼습니다");
+    verify("이름이 겹쳐 건너뛴 파일은 모음에 남고 나머지만 옮김", sidebar().querySelector(".nav-count").textContent === "1" && (await list("업무/계약")).includes("용역 계약서_v1.txt") && !(await list("업무/계약")).includes("용역 계약서_v2.txt"));
+    await kit.operation("undo", []);
+    await kit.operation("undo", []);
+    await until(async () => (await list("업무/계약")).includes("용역 계약서_v2.txt") && (await list("모을 곳")).length === 2, "건너뛴 이동 취소");
+    await basket();
+    await press("모음 비우기");
+    await until(() => dialog()?.textContent.includes("담긴 항목이 없습니다"), "모음 비우기");
+    await press("닫기");
     sidebar().click();
     await until(() => dialog()?.textContent.includes("담긴 항목이 없습니다"), "빈 모음 안내");
     await kit.shot("basket-empty");
@@ -101,19 +129,21 @@
   await section("버전 모아 보기", async () => {
     await go("업무/계약", "용역 계약서_v1.txt");
     await menu("용역 계약서_v1.txt", "버전", "버전 모아 보기");
-    await until(() => dialog()?.querySelectorAll(".picked-detail").length === 3, "버전 목록");
-    verify("다른 폴더에 있는 버전까지 최근에 고친 순서로 보여 줌", same(names(), ["용역 계약서_최종.txt", "용역 계약서_v2.txt", "용역 계약서_v1.txt"]), names());
-    verify("고른 파일보다 새 버전이 있음을 알림", dialog().querySelector(".versions-notice.newer").textContent.includes("2개") && dialog().querySelector(".mark-newest").closest(".picked-file").textContent.includes("용역 계약서_최종.txt"));
+    const versions = '[aria-label="같은 문서의 버전"]';
+    await until(() => dialog()?.querySelectorAll(`${versions} .picked-detail`).length === 3, "버전 목록");
+    verify("다른 폴더에 있는 버전까지 최근에 고친 순서로 보여 줌", same(names(versions), ["용역 계약서_진짜최종.txt", "용역 계약서_v2.txt", "용역 계약서_v1.txt"]), names(versions));
+    verify("같은 문서인지 알 수 없는 비슷한 이름은 따로 보여 주고 확인하게 함", same(names('[aria-labelledby="versions-similar"]'), ["용역 계약서_홍길동.txt"]) && dialog().querySelector(".versions-notice").textContent.includes("비슷한 다른 파일"));
+    verify("고른 파일보다 새 버전이 있음을 알림", dialog().querySelector(".versions-notice.newer").textContent.includes("2개") && dialog().querySelector(".mark-newest").closest(".picked-file").textContent.includes("용역 계약서_진짜최종.txt"));
     await kit.shot("versions");
     dialog().querySelector('input[type="checkbox"]').click();
     await until(() => dialog().querySelectorAll(".picked-file").length === 2, "고른 파일의 폴더만");
-    verify("고른 파일이 있는 폴더만 볼 수 있음", !names().includes("용역 계약서_최종.txt"));
+    verify("고른 파일이 있는 폴더만 볼 수 있음", !names().includes("용역 계약서_진짜최종.txt"));
     dialog().querySelector('input[type="checkbox"]').click();
     await press("최신 버전 열기");
-    await until(async () => (await request("smokeOpens")).some((item) => String(item.path).endsWith("용역 계약서_최종.txt")), "최신 버전 열기");
+    await until(async () => (await request("smokeOpens")).some((item) => String(item.path).endsWith("용역 계약서_진짜최종.txt")), "최신 버전 열기");
     verify("최신 버전을 바로 기본 앱으로 엶", true);
-    await press("용역 계약서_최종.txt 위치 열기");
-    await until(() => !dialog() && find("용역 계약서_최종.txt")?.classList.contains("selected"), "버전 위치 열기");
+    await press("용역 계약서_진짜최종.txt 위치 열기");
+    await until(() => !dialog() && find("용역 계약서_진짜최종.txt")?.classList.contains("selected"), "버전 위치 열기");
     verify("버전이 있는 폴더를 탐색창에서 엶", true);
   });
 
@@ -128,6 +158,15 @@
     const today = `주간보고_${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}.txt`;
     await until(() => find(today), "오늘 날짜 사본");
     verify("이름의 날짜는 오늘로 바꿔 복제", true, today);
+    // 방금 뜬 알림이 파일 메뉴의 아래쪽 항목(휴지통 등)을 덮으면 잘못 누르기 쉽다.
+    const shown = () => toast() && getComputedStyle(toast()).visibility;
+    const before = shown();
+    find(today).dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 420, clientY: 320 }));
+    await until(() => document.querySelector(".file-context-menu"), "알림이 있을 때 연 파일 메뉴");
+    const during = shown();
+    key(document.activeElement, "Escape");
+    await until(() => !document.querySelector(".file-context-menu"), "파일 메뉴 닫기");
+    verify("파일 메뉴를 여는 동안 알림을 숨기고 닫으면 다시 표시", before === "visible" && during === "hidden" && shown() === "visible", [before, during, shown()]);
   });
 
   await section("키보드만으로", async () => {
@@ -202,7 +241,9 @@
     await kit.shot("rename-list");
     await press("미리보기대로 적용 (3개)");
     await until(async () => same(await list("사진"), ["배관 접속부.jpg", "정문 전경.jpg", "후문 전경.jpg"].sort()), "목록 이름 적용");
-    verify("붙여넣은 목록의 순서대로 이름을 바꾸고 확장자는 유지", (await content("사진/정문 전경.jpg").catch(() => "")) !== undefined);
+    // 준비한 사진은 크기가 1·2·3바이트라 어느 파일이 어느 이름을 받았는지 알 수 있다.
+    const sizes = Object.fromEntries((await request("list", { rootId: kit.root().id, path: "사진" })).map((entry) => [entry.name, entry.size]));
+    verify("붙여넣은 목록의 순서대로 이름을 바꾸고 확장자는 유지", sizes["정문 전경.jpg"] === 1 && sizes["후문 전경.jpg"] === 2 && sizes["배관 접속부.jpg"] === 3, sizes);
     await until(() => !dialog() && find("정문 전경.jpg"), "바뀐 목록");
     await select(["배관 접속부.jpg", "정문 전경.jpg", "후문 전경.jpg"]);
     await menu("정문 전경.jpg", "일괄 이름 변경");
@@ -242,15 +283,15 @@
     await until(() => !document.querySelector('[role="menu"]'), "메뉴 닫기");
   });
 
-  await section("빠른 명령과 도구 창", async () => {
+  await section("명령 찾기와 도구 창", async () => {
     key(document.body, "P", { ...command, shiftKey: true });
-    const query = await until(() => dialog()?.querySelector('[aria-label="빠른 명령 검색"]'), "빠른 명령 창");
-    await until(() => document.activeElement === query, "빠른 명령 초점");
+    const query = await until(() => dialog()?.querySelector('[aria-label="명령 검색어"]'), "명령 찾기 창");
+    await until(() => document.activeElement === query, "명령 찾기 초점");
     set(query, "모음");
     await until(() => dialog().textContent.includes("모음 열기"), "모음 명령");
-    verify("빠른 명령은 열자마자 입력할 수 있고 새 기능도 찾음", true);
+    verify("명령 찾기는 열자마자 입력할 수 있고 새 기능도 찾음", true);
     dialog().dispatchEvent(new Event("cancel", { cancelable: true }));
-    await until(() => !dialog(), "빠른 명령 닫기");
+    await until(() => !dialog(), "명령 찾기 닫기");
     await press("도구 열기", document);
     await until(() => dialog()?.querySelector(".toolbox-grid"), "도구 창");
     await kit.shot("tools");

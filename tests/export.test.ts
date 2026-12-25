@@ -16,7 +16,7 @@ test("CSV export preserves paths and escapes formulas", () => {
         kind: "file",
         extension: "txt",
         size: 7,
-        modified: 1,
+        modified: new Date(2026, 11, 25, 8, 30, 5).getTime(),
       },
       {
         id: "2",
@@ -42,7 +42,7 @@ test("CSV export preserves paths and escapes formulas", () => {
   assert.ok(csv.startsWith("\uFEFF"));
   assert.ok(csv.includes('"\'=sum(1,2)"".txt"'));
   assert.ok(csv.includes('C:\\자료\\문서\\=sum(1,2)"".txt'));
-  assert.ok(csv.includes('"7","1970-01-01T00:00:00.001Z"'));
+  assert.ok(csv.includes('"7","2026-12-25 08:30:05"'));
   assert.equal(csv.split("\r\n").length, 4);
 });
 

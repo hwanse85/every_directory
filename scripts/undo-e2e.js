@@ -95,6 +95,41 @@
     verify("빈 곳 오른쪽 단추 메뉴의 실행 취소로 새 폴더 만들기를 되돌림", true);
   });
 
+  await section("막힌 실행 취소 건너뛰기", async () => {
+    const at = (path) => ({ destination: { rootId: kit.root().id, path } });
+    await operation("rename", ["이름/가.txt"], { name: "먼저 바꾼 이름.txt" });
+    await operation("move", ["옮기기/자료.txt"], at("옮기기/대상"));
+    await operation("mkfile", [], { ...at("옮기기"), name: "자료.txt" });
+    // 새로 만든 파일을 되돌리기 목록에서 빼면, 옮긴 파일이 돌아갈 자리에 다른 파일이 있는 상태가 된다.
+    await operation("skipUndo", []);
+    await go("옮기기", "자료.txt");
+    find("자료.txt").focus();
+    key(document.activeElement, "z", command);
+    const skip = await until(() => toast()?.classList.contains("error") && kit.button("이 작업 건너뛰기", toast()), "건너뛰기 단추");
+    verify("되돌릴 자리에 다른 파일이 있으면 까닭과 건너뛰기 단추를 보여 줌", toast().textContent.includes("이미 존재하는 이름") && !!skip);
+    verify("막힌 동안 두 파일 모두 그대로", (await list("옮기기")).includes("자료.txt") && (await list("옮기기/대상")).includes("자료.txt"));
+    skip.click();
+    const next = await until(() => toast()?.textContent.includes("건너뛰었습니다") && toast().querySelector(".toast-action"), "건너뛴 뒤 안내");
+    next.click();
+    await until(async () => (await list("이름")).includes("가.txt"), "앞 작업 되돌리기");
+    verify("건너뛰면 그 앞의 작업을 되돌릴 수 있음", !(await list("이름")).includes("먼저 바꾼 이름.txt") && (await list("옮기기/대상")).includes("자료.txt"));
+    await operation("trash", ["옮기기/자료.txt"]);
+    await operation("move", ["옮기기/대상/자료.txt"], at("옮기기"));
+  });
+
+  // Windows에서는 폴더를 쓰기 금지로 만들 수 없다. 잠긴 파일에서 멈추는 경우는 Rust 시험(native_transfer_volumes)이 확인한다.
+  if (kit.mac) await section("일부만 끝난 작업", async () => {
+    await go("일부", "가 폴더");
+    await select(["가 폴더", "나 잠긴 폴더"]);
+    key(document.activeElement, "Delete");
+    await until(() => dialog()?.querySelector(".button.danger"), "삭제 확인").then((item) => item.click());
+    const undo = await until(() => toast()?.classList.contains("error") && kit.button("실행 취소", toast()), "오류 알림의 실행 취소 단추");
+    verify("도중에 멈추면 까닭과 함께 끝난 항목을 되돌리는 단추를 보여 줌", toast().textContent.includes("나 잠긴 폴더") && !dialog() && !(await list("일부")).includes("가 폴더"));
+    undo.click();
+    await until(async () => (await list("일부")).includes("가 폴더"), "끝난 항목 되돌리기");
+    verify("그 단추로 먼저 끝난 항목을 되돌림", (await content("일부/가 폴더/속.txt")) === "속");
+  });
+
   // 두 탐색창 사이로 복사해 충돌 창을 띄우고 처리 방법을 고른다.
   async function collide(name, choice, all = true) {
     await go("충돌/받은 폴더", "기존.txt", 2);

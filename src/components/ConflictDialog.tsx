@@ -62,7 +62,7 @@ export function ConflictDialog({ items, moving, onAnswer }: {
         </ul>
         {items.length > SHOWN && <p className="modal-footnote">처음 {SHOWN}개만 보입니다. 나머지 {(items.length - SHOWN).toLocaleString()}개는 아래 단추로 한꺼번에 정하며, 따로 고르고 진행하면 둘 다 보관합니다.</p>}
         <p className="modal-footnote">
-          바꾸기를 고르면 이미 있던 파일은 휴지통에 보관합니다. 폴더끼리는 내용을 합치고 겹치는 파일만 바꿉니다. 끝난 뒤 실행 취소로 모두 되돌릴 수 있습니다.
+          바꾸기를 고르면 이미 있던 파일은 휴지통에 보관하며, 끝난 뒤 실행 취소로 되돌릴 수 있습니다. 폴더끼리는 내용을 합치고 겹치는 파일만 바꿉니다. 휴지통이 없는 네트워크 드라이브라면 완전히 지우기 전에 Windows가 다시 묻습니다.
         </p>
       </div>
       <footer className="modal-footer conflict-buttons">

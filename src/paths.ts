@@ -67,11 +67,21 @@ function cleanRelative(path: string): string {
   return parts.join("/");
 }
 
+// 네트워크 폴더를 연결한 드라이브(Z:\)는 엔진이 실제 경로(\\서버\공유)로 기억한다. 드라이브 문자로 적은 경로를 그 경로로 바꾼다.
+function realDrivePath(path: string, places: ConnectedRoot[]): string {
+  const drive = places.find((place) => place.id.toLowerCase() === `pc:${path.slice(0, 2).toLowerCase()}`);
+  return drive?.absolutePath
+    ? joinDisplayPath(drive.absolutePath, cleanRelative(path.slice(2))).replaceAll("\\", "/")
+    : path;
+}
+
 // 절대 경로는 가장 가까운 연결 폴더로, 상대 경로는 현재 연결 폴더 기준으로 연다.
+// places는 드라이브 문자의 실제 경로를 아는 ‘이 PC’ 위치 목록이다.
 export function addressLocation(
   address: string,
   roots: ConnectedRoot[],
   currentRootId: string,
+  places = roots,
 ): Location {
   let value = address.trim().replace(/^"(.*)"$/, "$1");
   if (!value) throw new Error("폴더 경로를 입력해 주세요.");
@@ -81,32 +91,26 @@ export function addressLocation(
   const windows = isWindowsPath(value);
   const absolute = windows || value.startsWith("/");
   if (absolute) {
-    // .. 를 먼저 정규화해 다른 연결 폴더 또는 연결 범위 밖으로 잘못 해석하지 않는다.
-    const prefix = value.startsWith("//")
-      ? "//"
-      : value.startsWith("/")
-        ? "/"
-        : "";
-    const normalized = prefix + cleanRelative(value.slice(prefix.length));
-    const comparable = (path: string) => (windows ? path.toLowerCase() : path);
+    if (/^[a-z]:/i.test(value)) value = realDrivePath(value, places);
+    // 앞의 //(공유 폴더)·/(맥)와 폴더 이름들로 나눈다. ..을 먼저 풀어 연결 범위 밖을 안쪽으로 잘못 보지 않는다.
+    const split = (path: string) => {
+      const prefix = /^\/{0,2}/.exec(path)![0];
+      return { prefix, parts: cleanRelative(path.slice(prefix.length)).split("/").filter(Boolean) };
+    };
+    // 맥에서는 같은 한글 이름이 완성형과 분리형 두 가지로 적힌다.
+    const comparable = (name: string) => (windows ? name.toLowerCase() : name).normalize("NFC");
+    const typed = split(value);
     const candidates = roots
       .filter((root) => root.absolutePath)
-      .map((root) => ({
-        root,
-        base: displayPath(root.absolutePath!)
-          .replaceAll("\\", "/")
-          .replace(/\/+$/, ""),
-      }))
-      .sort((a, b) => b.base.length - a.base.length);
+      .map((root) => ({ root, base: split(displayPath(root.absolutePath!).replaceAll("\\", "/")) }))
+      .sort((a, b) => b.base.parts.length - a.base.parts.length);
     for (const { root, base } of candidates) {
       if (
-        comparable(normalized) === comparable(base) ||
-        comparable(normalized).startsWith(comparable(base) + "/")
+        base.prefix === typed.prefix &&
+        base.parts.length <= typed.parts.length &&
+        base.parts.every((name, i) => comparable(name) === comparable(typed.parts[i]))
       ) {
-        return {
-          rootId: root.id,
-          path: normalized.slice(base.length).replace(/^\/+/, ""),
-        };
+        return { rootId: root.id, path: typed.parts.slice(base.parts.length).join("/") };
       }
     }
     throw new Error(
