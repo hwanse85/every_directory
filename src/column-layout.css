@@ -93,6 +93,9 @@
 .explorer-view-controls .search-columns-trigger { margin-left:auto;min-height:26px; }
 .file-group-heading { display:flex;align-items:center;gap:10px;padding:8px 12px;color:var(--accent);background:var(--accent-soft);border-bottom:1px solid var(--border);font-size:12px;grid-column:1/-1; }
 .file-group-heading span { color:var(--text-soft);font-size:11px;font-weight:400; }
+/* 본문에서 찾은 문장은 이름 아래 둘째 줄에 둔다. 표를 가로로 넘겨도 제자리에 보인다. */
+.file-table:not(.grid-table) .file-row.with-snippet { grid-template-rows: 25px 19px; align-content: center; }
+.file-snippet { grid-column: 1 / -1; position: sticky; left: 0; box-sizing: border-box; padding: 0 40px 0 46px; font-size: 11.5px; line-height: 17px; color: var(--fl-text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .view-content .file-row { grid-template-rows:42px 28px; }
 .view-content .file-name { grid-column:1;grid-row:1; }
 .view-content .content-meta { grid-column:1;grid-row:2;font-size:11px;color:var(--text-soft);padding-left:43px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap; }

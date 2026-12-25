@@ -145,6 +145,11 @@
   gap: 5px;
   white-space: nowrap;
 }
+.quick-group {
+  padding: 9px 12px 4px;
+  font-size: 11px;
+  color: var(--muted);
+}
 .quick-results {
   flex: 1;
   min-height: 0;

@@ -15,7 +15,7 @@ export function highlightRanges(text:string,query:string,mode:SearchMode="initia
    if(token==="NOT"){negative=true;continue;}if(["AND","OR","|","<",">"].includes(token))continue;
    if(negative||/^[!-]/.test(token)){negative=false;continue;}
    token=token.replace(/^[()]+|[()]+$/g,"");
-   const filter=/^(name|path|ext|type|size|modified|created|accessed|root):(.+)$/i.exec(token);
+   const filter=/^(name|path|ext|type|size|modified|created|accessed|root|content):(.+)$/i.exec(token);
    if(filter){const id=filter[1].toLowerCase();if(id==="path"&&!["path","location","fullPath"].includes(field)||id==="name"&&field!=="name"||id==="ext"&&!["extension","type"].includes(field)||!["path","name","ext"].includes(id)&&id!==field)continue;token=filter[2];}
    token=token.replace(/^"|"$/g,"");
   }

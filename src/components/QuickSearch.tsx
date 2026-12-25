@@ -2,6 +2,7 @@ import {usePreferences,visibleFile} from "../preferences";
 import {ClipboardHistory} from "./ClipboardHistory";
 import {Highlight} from "./Highlight";
 import {
+  Fragment,
   useCallback,
   useEffect,
   useMemo,
@@ -107,6 +108,8 @@ export default function QuickSearch() {
   const [category, setCategory] = useState<FileCategory>("all");
   const [access, setAccess] = useState<QuickAccess>(emptyAccess);
   const [entries, setEntries] = useState<FileEntry[]>([]);
+  // 검색어가 없을 때 ‘최근 수정한 문서’가 시작하는 위치(그 앞은 즐겨찾기·최근 사용)
+  const [recentStart, setRecentStart] = useState(0);
   const [selected, setSelected] = useState(0);
   const [view, setView] = useState<"results" | "actions" | "destination" | "clipboard" | "choices" | "rename" | "confirm" | "preview">(
     "results",
@@ -305,21 +308,20 @@ export default function QuickSearch() {
         async function search() {
           try {
             const suggestions =
-              await client.request<QuickSuggestions>("quickSuggestions");
+              await client.request<QuickSuggestions>("quickSuggestions", { recent: !query.trim() });
             if (version !== requestVersion.current) return;
             setRoots(suggestions.roots);
             setAccess(suggestions.access);
             if (suggestions.warning) setError(suggestions.warning);
             if (!query.trim()) {
               setPathMatch(undefined);
-              applyEntries(
-                suggestions.entries.filter(
-                  (e) =>
-                    visibleFile(e,preferences) &&
-                    (!scope || e.rootId === scope) &&
-                    (category === "all" || categoryOf(e) === category),
-                ),
-              );
+              const shown = (e: FileEntry) =>
+                visibleFile(e,preferences) &&
+                (!scope || e.rootId === scope) &&
+                (category === "all" || categoryOf(e) === category);
+              const used = suggestions.entries.filter(shown);
+              applyEntries([...used, ...(suggestions.recent ?? []).filter(shown)]);
+              setRecentStart(used.length);
               return;
             }
             // 경로를 입력하면 연결 폴더 안의 실제 위치를 먼저 찾고, 그 아래 항목을 경로 검색으로 보여 준다.
@@ -1065,7 +1067,7 @@ export default function QuickSearch() {
               </div>
             )}
             <div className="quick-section-title">
-              <span>{query ? "검색 결과" : "즐겨찾기 · 최근 사용 항목"}</span>
+              <span>{query ? "검색 결과" : recentStart || !entries.length ? "즐겨찾기 · 최근 사용 항목" : "최근 수정한 문서"}</span>
               <span>
                 {partial
                   ? "일부 결과 · 검색어를 구체화하세요"
@@ -1111,11 +1113,12 @@ export default function QuickSearch() {
                 );
               })}
               {entries.map((file, index) => (
+                <Fragment key={file.id}>
+                {!query && !!recentStart && index === recentStart && <div className="quick-group" role="presentation">최근 수정한 문서</div>}
                 <div
                   id={`quick-result-${index}`}
                   role="option"
                   aria-selected={index === current}
-                  key={file.id}
                   className={`quick-result ${index === current ? "active" : ""}`}
                   onMouseMove={(event) => {
                     if (!busy && (event.movementX || event.movementY))
@@ -1173,6 +1176,7 @@ export default function QuickSearch() {
                     <ChevronRight size={15} />
                   </button>
                 </div>
+                </Fragment>
               ))}
               {!entries.length && !searching && (
                 <div className="quick-empty">

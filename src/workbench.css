@@ -679,10 +679,11 @@ textarea {
 .search-table .file-row .file-name {
   min-width: 0;
 }
+/* 여백을 margin으로 두어야 말줄임표 뒤로 강조 배경이 새어 나오지 않는다. */
 .search-table .search-cell {
   display: block;
   min-width: 0;
-  padding-right: 12px;
+  margin-right: 12px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1040,6 +1041,8 @@ textarea {
 }
 .tree-toggle {
   color: var(--muted);
+  align-items: center;
+  gap: 5px;
 }
 .explorer-footer {
   min-height: 25px;

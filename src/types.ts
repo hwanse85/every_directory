@@ -123,6 +123,19 @@ export interface QuickAccess {
   recent: string[];
 }
 
+// 본문 색인 상태(문서 수·크기·남은 문서)
+export interface ContentStatus {
+  enabled: boolean;
+  documents: number;
+  textBytes: number;
+  diskBytes: number;
+  sourceBytes: number;
+  pending: number;
+  failed: number;
+  skipped: number;
+  limitBytes: number;
+}
+
 export interface QuickSuggestions {
   access: QuickAccess;
   warning?: string;
@@ -212,6 +225,7 @@ export interface ToolRequest {
     | "hash"
     | "terminal"
     | "openNewTab"
+    | "searchHere"
     | "openOtherPane"
     | "copyOtherPane"
     | "moveOtherPane"

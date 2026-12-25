@@ -27,6 +27,7 @@ import {
   ArrowUpDown,
   ChevronDown,
   LayoutGrid,
+  FolderSearch,
 } from "lucide-react";
 import type { IndexClient } from "../client";
 import type {
@@ -94,6 +95,8 @@ interface Props {
   onRevealLocation: (location: Location) => void;
   // 되돌릴 수 있는 마지막 파일 작업
   undo?: { label: string; run: () => void };
+  // 이 폴더와 그 아래에서 찾기. text를 주면 그 검색어로 바로 찾는다.
+  onSearchHere: (location: Location, text?: string) => void;
 }
 
 // 새로 만든 항목이 목록에 나타나길 기다리는 시간. 느린 디스크·네트워크 드라이브에서도 이름 입력칸을 연다.
@@ -126,6 +129,7 @@ export function Explorer({
   onNavigateOther,
   onRevealLocation,
   undo,
+  onSearchHere,
 }: Props) {
   const tab = pane.tabs.find((t) => t.id === pane.activeTab) ?? pane.tabs[0];
   const location = tab.history[tab.cursor];
@@ -390,6 +394,7 @@ export function Explorer({
       : location;
     if (action === "openNewTab") onNavigate(itemLocation, true);
     else if (action === "openOtherPane") onNavigateOther(itemLocation);
+    else if (action === "searchHere") onSearchHere(itemLocation);
     else if (action === "copyOtherPane" || action === "moveOtherPane") {
       if (selection.length && otherPane) {
         setTransferError("");
@@ -1103,7 +1108,7 @@ export function Explorer({
             preview={filterEditing.preview}
             ref={filterRef}
             placeholder={`${location.path.split("/").pop() || locationLabel(root) || "현재 폴더"} 검색`}
-            title="이름 일부·한글 초성·와일드카드로 필터"
+            title="이름 일부·한글 초성·와일드카드로 필터 · Enter를 누르면 하위 폴더까지 찾기"
             maxLength={512}
             value={filter}
             onCompositionStart={filterEditing.onCompositionStart}
@@ -1120,6 +1125,10 @@ export function Explorer({
                 setFilter("");
                 paneRef.current?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus();
               }
+              if (event.key === "Enter" && filter.trim() && !composingFilter.current && !event.nativeEvent.isComposing && event.keyCode !== 229) {
+                event.preventDefault();
+                onSearchHere(location, filter.trim());
+              }
             }}
           />
           {!showHidden && (
@@ -1128,9 +1137,14 @@ export function Explorer({
             </span>
           )}
           {filter && (
-            <button aria-label="폴더 필터 지우기" onClick={() => setFilter("")}>
-              <X size={12} />
-            </button>
+            <>
+              <button aria-label="하위 폴더까지 찾기" title="이 폴더와 그 아래에서 모두 찾기 · Enter" onClick={() => onSearchHere(location, filter.trim())}>
+                <FolderSearch size={13} />
+              </button>
+              <button aria-label="폴더 필터 지우기" onClick={() => setFilter("")}>
+                <X size={12} />
+              </button>
+            </>
           )}
         </div>
       </div>
@@ -1229,6 +1243,10 @@ export function Explorer({
           renaming={renaming}
           onRename={renameEntry}
           onRenameEnd={() => setRenaming(undefined)}
+          empty={filter.trim() && entries.length ? <>
+            <strong>이 폴더에는 ‘{filter.trim()}’과(와) 맞는 항목이 없습니다</strong>
+            <button className="button secondary small" onClick={() => onSearchHere(location, filter.trim())}><FolderSearch size={13} />하위 폴더까지 찾기</button>
+          </> : undefined}
           onOpen={openEntry}
           onContextMenu={
             root && !root.demo

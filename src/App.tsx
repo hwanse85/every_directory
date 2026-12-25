@@ -29,8 +29,10 @@ import {
   Database,
   Download,
   Folder,
+  FolderClock,
   FolderOpen,
   FolderPlus,
+  FolderSearch,
   Grid2X2,
   HardDrive,
   History,
@@ -138,6 +140,8 @@ import { fileDragErrorEvent } from "./fileDrag";
 import { useSearchInput } from "./useSearchInput";
 import { SearchTextInput } from "./components/SearchTextInput";
 import { AboutPanel } from "./components/AboutPanel";
+import { ContentSearchNotice } from "./components/ContentSearchNotice";
+import { normalizePeriod, periodStart, searchableLocation, searchPeriods, type SearchPeriod } from "./searchConditions";
 
 const filters = [
   { id: "all", icon: Search, name: "전체" },
@@ -261,6 +265,9 @@ interface SavedSearch {
   caseSensitive: boolean;
   columns?: string[];
   sort?: TableSort;
+  within?: Location;
+  period?: SearchPeriod;
+  searchContent?: boolean;
 }
 interface SavedWorkspace {
   id: string;
@@ -320,7 +327,16 @@ export default function App() {
   const serverVersion = useRef("");
   const [category, setCategory] = useState<FileCategory>("all");
   const [scope, setScope] = useState("");
+  // 고른 폴더와 그 아래에서만 찾기. 고른 순간의 폴더를 기억하므로 탐색창을 옮겨도 바뀌지 않는다.
+  const [within, setWithin] = useState<Location>();
+  // 색인하지 않아 바로 찾을 수 없는 폴더. 연결해서 찾을지 묻는다.
+  const [unindexed, setUnindexed] = useState<Location>();
+  const [period, setPeriod] = useState<SearchPeriod>("");
   const {preferences}=usePreferences();
+  // 이름과 함께 문서 본문에서도 찾기. 본문 색인을 켠 뒤에만 실제로 쓴다.
+  const [searchContent, setSearchContent] = useState(readPreference<unknown>("searchContent", false) === true);
+  const withContent = isDesktop && searchContent && preferences.contentSearch;
+  useEffect(() => { savePreference("searchContent", withContent); }, [withContent]);
   const [toolsTab,setToolsTab]=useState<"files"|"clipboard">("files");
   // 상단 편의 아이콘의 표시 항목과 순서. 알 수 없는 항목은 불러올 때 버린다.
   const [toolbarItems,setToolbarItems]=useState<string[]>(()=>normalizeToolbar(readPreference<unknown>("toolbarItems",null),knownToolbarItems,defaultToolbarItems));
@@ -338,8 +354,8 @@ export default function App() {
   // 검색 결과에 영향을 주는 설정만 검색 조건으로 본다. 글자 크기·따라가기 같은 설정을 바꿔도 결과와 선택을 유지한다.
   const searchPreferences=[preferences.showHidden,preferences.showTemporary,preferences.showRecycleBin,preferences.searchPageSize];
   const searchPreferencesKey=JSON.stringify(searchPreferences);
-  const searchKey=JSON.stringify([query,mode,caseSensitive,category,scope,fullPath,searchSort,searchPreferences,revision,noCorrect]);
-  const searchConditionKey=JSON.stringify([query,mode,caseSensitive,category,scope,fullPath,searchSort,searchPreferences,noCorrect]);
+  const searchConditionKey=JSON.stringify([query,mode,caseSensitive,category,scope,within,period,withContent,fullPath,searchSort,searchPreferences,noCorrect]);
+  const searchKey=JSON.stringify([searchConditionKey,revision]);
   const lastSearchCondition=useRef("");
   const searchOffset=searchPage.key===searchKey?searchPage.offset:0;
   useEffect(()=>{setSearchPage(previous=>previous.key===searchKey?previous:{key:searchKey,offset:0});},[searchKey]);
@@ -463,6 +479,15 @@ export default function App() {
   const scanLock = useRef(false);
   const demo = roots.length > 0 && roots.every((r) => r.demo);
   const count = roots.reduce((total, root) => total + root.count, 0);
+  // 활성 탐색창이 지금 보는 폴더
+  const activeLocation = (() => {
+    const pane = panes.find((p) => p.id === activePane) ?? panes[0];
+    const tab = pane.tabs.find((t) => t.id === pane.activeTab) ?? pane.tabs[0];
+    return tab.history[tab.cursor];
+  })();
+  const withinName = within && (within.path.split("/").pop() || roots.find((root) => root.id === within.rootId)?.name || "고른 폴더");
+  // 검색어 말고 결과를 좁히는 조건(유형·폴더·기간)이 있는지
+  const conditioned = category !== "all" || !!scope || !!within || !!period;
   const effectiveTheme =
     theme === "system" ? (systemDark ? "dark" : "light") : theme;
   useLayoutEffect(() => {
@@ -737,7 +762,10 @@ export default function App() {
           mode,
           caseSensitive,
           category,
-          rootId: scope,
+          rootId: within?.rootId ?? scope,
+          folder: within?.path ?? "",
+          modifiedAfter: periodStart(period),
+          searchContent: withContent,
           fullPath,
           limit: preferences.searchPageSize,
           offset:searchOffset,
@@ -751,7 +779,7 @@ export default function App() {
           if(searchOffset>0 && result.indexVersion!==undefined && data.indexVersion!==undefined && result.indexVersion!==data.indexVersion){
             setSearchPage({key:searchKey,offset:0});setSearching(false);notify("파일 목록이 변경되어 검색 결과를 다시 불러옵니다.");return;
           }
-          setResult(previous=>searchOffset>0?{...data,entries:[...new Map([...previous.entries,...data.entries].map(entry=>[entry.id,entry])).values()]}:data);
+          setResult(previous=>searchOffset>0?{...data,snippets:{...previous.snippets,...data.snippets},entries:[...new Map([...previous.entries,...data.entries].map(entry=>[entry.id,entry])).values()]}:data);
           if(searchOffset===0){
             if(lastSearchCondition.current!==searchConditionKey){setSelected(undefined);setSearchSelection([]);}
             else {
@@ -786,6 +814,9 @@ export default function App() {
     query,
     category,
     scope,
+    within,
+    period,
+    withContent,
     fullPath,
     mode,
     caseSensitive,
@@ -986,10 +1017,10 @@ export default function App() {
     }
   }
 
-  async function indexRoot(root: ConnectedRoot) {
+  async function indexRoot(root: ConnectedRoot): Promise<ConnectedRoot | undefined> {
     if (scanLock.current) {
       notify("현재 인덱싱이 끝난 뒤 다시 시도해 주세요.");
-      return false;
+      return undefined;
     }
     scanLock.current = true;
     setScanning(true);
@@ -1017,13 +1048,13 @@ export default function App() {
       notify(
         `${updated.name}: ${updated.count.toLocaleString()}개 항목 인덱싱 완료${updated.skipped ? ` · 제외 항목 ${updated.skipped}개` : ""}`,
       );
-      return true;
+      return updated;
     } catch (error) {
       notify(
         error instanceof Error ? error.message : "인덱싱하지 못했습니다.",
         true,
       );
-      return false;
+      return undefined;
     } finally {
       scanLock.current = false;
       setScanning(false);
@@ -1098,6 +1129,7 @@ export default function App() {
       );
       setFavorites((previous) => previous.filter((f) => f.rootId !== rootId));
       setScope("");
+      setWithin((previous) => previous?.rootId === rootId ? undefined : previous);
       setRevision((v) => v + 1);
       notify("폴더 연결을 해제했습니다.");
     } catch (error) {
@@ -1106,6 +1138,40 @@ export default function App() {
         true,
       );
     }
+  }
+
+  // 고른 폴더와 그 아래에서만 찾는다. 색인하지 않은 폴더면 연결해서 찾을지 묻는다.
+  function searchIn(location: Location, text?: string) {
+    const target = demo ? location : searchableLocation(location, roots, places);
+    if (text !== undefined) setQuery(text);
+    setWithin(target);
+    setUnindexed(target ? undefined : location);
+    focusSearch();
+  }
+  // 색인하지 않은 폴더를 연결하고 그 폴더에서 찾는다.
+  async function connectAndSearch(location: Location) {
+    const absolutePath = locationPath(places.find((place) => place.id === location.rootId), location.path);
+    const name = absolutePath.split(/[\\/]/).filter(Boolean).pop() || absolutePath;
+    const updated = await indexRoot({ id: "", name, absolutePath, count: 0, skipped: 0, lastIndexed: 0 });
+    if (!updated) return;
+    setUnindexed(undefined);
+    setWithin({ rootId: updated.id, path: "" });
+  }
+  // 검색어는 두고 유형·폴더·기간 조건만 지운다.
+  function clearConditions() {
+    setCategory("all");
+    setScope("");
+    setWithin(undefined);
+    setUnindexed(undefined);
+    setPeriod("");
+  }
+  // 검색어 없이 최근에 수정한 문서를 최신순으로 보여 준다.
+  function showRecentDocuments() {
+    setQuery("");
+    clearConditions();
+    setCategory("document");
+    setSearchSort(undefined);
+    focusSearch();
   }
 
   // 현재 폴더의 즐겨찾기를 추가하거나 제거한다.
@@ -1305,7 +1371,9 @@ export default function App() {
     }
     if(action==="exportList"){void exportEntries(searchSelection,roots).catch(cause=>notify(String(cause),true));return;}
     if(action==="refresh"){setRevision(value=>value+1);return;}
-    const entry=searchSelection[0];if(entry)runTool(action,entry);
+    const entry=searchSelection[0];
+    if(action==="searchHere"){if(entry)searchIn({rootId:entry.rootId,path:entry.path});return;}
+    if(entry)runTool(action,entry);
   }
 
   // 분석 결과를 현재 인덱스 항목과 연결해 활성 탐색창에서 표시한다.
@@ -1346,6 +1414,9 @@ export default function App() {
             caseSensitive,
             columns:[...searchColumns],
             sort:searchSort,
+            within,
+            period,
+            searchContent,
           },
         ].slice(-30),
       );
@@ -1418,6 +1489,20 @@ export default function App() {
       detail: "탐색창을 넓게 쓰기 · Ctrl/⌘ Shift F",
       keywords: "search panel toggle hide show 검색창",
       run: toggleSearch,
+    },
+    {
+      id: "search-here",
+      title: "지금 보는 폴더에서 찾기",
+      detail: "활성 탐색창의 폴더와 그 아래에서만 찾기",
+      keywords: "search here folder below 하위 폴더 안에서",
+      run: () => searchIn(activeLocation),
+    },
+    {
+      id: "recent-documents",
+      title: "최근 문서 보기",
+      detail: "최근에 수정한 한글·오피스·PDF 문서를 최신순으로",
+      keywords: "recent documents modified",
+      run: showRecentDocuments,
     },
     {
       id: "connect",
@@ -1750,13 +1835,16 @@ export default function App() {
             className="sidebar-nav current"
             onClick={() => {
               setQuery("");
-              setCategory("all");
-              setScope("");
+              clearConditions();
               focusSearch();
             }}
           >
             <LayoutPanelLeft size={18} />
             검색 및 탐색
+          </button>
+          <button className="sidebar-nav" title="최근에 수정한 한글·오피스·PDF 문서를 최신순으로 봅니다" onClick={showRecentDocuments}>
+            <FolderClock size={17} />
+            최근 문서
           </button>
           <button className="sidebar-nav" onClick={() => setModal("folders")}>
             <Database size={17} />
@@ -1900,6 +1988,10 @@ export default function App() {
                       ? saved.scope
                       : "",
                   );
+                  setWithin(saved.within && roots.some((root) => root.id === saved.within!.rootId) ? saved.within : undefined);
+                  setUnindexed(undefined);
+                  setPeriod(normalizePeriod(saved.period));
+                  setSearchContent(saved.searchContent === true);
                   setFullPath(saved.fullPath);
                   setCaseSensitive(saved.caseSensitive);
                   if(saved.columns)setSearchColumns(normalizeSearchColumns(saved.columns));
@@ -2038,7 +2130,7 @@ export default function App() {
                     preview={searchEditing.preview}
                     aria-label="파일 검색"
                     aria-describedby="search-hint"
-                    placeholder="파일 이름으로 검색"
+                    placeholder={within ? `‘${withinName}’ 안에서 찾기` : withContent ? "파일 이름과 본문으로 검색" : "파일 이름으로 검색"}
                     value={query}
                     maxLength={512}
                     onCompositionStart={searchEditing.onCompositionStart}
@@ -2129,6 +2221,16 @@ export default function App() {
                     />
                     대소문자
                   </label>
+                  {isDesktop && (
+                    <label className="case-option" title="파일 이름과 함께 한글·오피스·PDF 문서의 내용에서도 찾습니다">
+                      <input
+                        type="checkbox"
+                        checked={searchContent}
+                        onChange={(event) => setSearchContent(event.target.checked)}
+                      />
+                      본문
+                    </label>
+                  )}
                   <span className="search-mode-help">
                     <button type="button" aria-label="검색 방식 사용법" aria-describedby="search-mode-tooltip"
                       onClick={() => { setHelpSection(searchModeHelp[mode].section); setModal("help"); }}>
@@ -2147,18 +2249,37 @@ export default function App() {
                     <HardDrive size={12} />
                     <select
                       aria-label="검색할 폴더"
-                      value={scope}
-                      onChange={(e) => setScope(e.target.value)}
+                      value={within ? "@within" : scope}
+                      onChange={(e) => {
+                        const value = e.target.value;
+                        if (value === "@here") return searchIn(activeLocation);
+                        setWithin(undefined);
+                        setUnindexed(undefined);
+                        setScope(value);
+                      }}
                     >
                       <option value="">모든 연결 폴더</option>
-                      {roots.map((r) => (
-                        <option key={r.id} value={r.id}>
-                          {r.name}
-                        </option>
-                      ))}
+                      {within && <option value="@within">‘{withinName}’ 폴더 안</option>}
+                      <option value="@here">지금 보는 폴더만</option>
+                      <optgroup label="연결 폴더">
+                        {roots.map((r) => (
+                          <option key={r.id} value={r.id}>
+                            {r.name}
+                          </option>
+                        ))}
+                      </optgroup>
                     </select>
                     <ChevronDown size={11} />
                   </label>
+                  <button
+                    className={within ? "active" : ""}
+                    aria-label="지금 보는 폴더에서만 찾기"
+                    aria-pressed={!!within}
+                    title={within ? `‘${withinName}’ 폴더와 그 아래에서만 찾는 중 · 누르면 해제` : "지금 보는 폴더와 그 아래에서만 찾기"}
+                    onClick={() => within ? setWithin(undefined) : searchIn(activeLocation)}
+                  >
+                    <FolderSearch size={13} />
+                  </button>
                   <button
                     title="검색 조건 저장"
                     aria-label="검색 조건 저장"
@@ -2211,12 +2332,35 @@ export default function App() {
                       {filter.name}
                     </button>
                   ))}
+                  <span className="period-filters" role="group" aria-label="수정한 때">
+                    {searchPeriods.map((item) => (
+                      <button
+                        key={item.id}
+                        className={period === item.id ? "active" : ""}
+                        aria-pressed={period === item.id}
+                        title={period === item.id ? "누르면 전체 기간으로 돌아갑니다" : item.title}
+                        onClick={() => setPeriod(period === item.id ? "" : item.id)}
+                      >
+                        {item.name}
+                      </button>
+                    ))}
+                  </span>
                 </div>
 
               </div>
               {searchError && (
                 <div className="search-error" role="alert">
                   {searchError}
+                </div>
+              )}
+              {isDesktop && searchContent && (
+                <ContentSearchNotice client={client} onCancel={() => setSearchContent(false)} onReady={() => setRevision((value) => value + 1)} onError={(message) => notify(message, true)} />
+              )}
+              {unindexed && (
+                <div className="search-corrected" role="group" aria-label="연결하지 않은 폴더">
+                  <span>‘{unindexed.path.split("/").pop() || places.find((place) => place.id === unindexed.rootId)?.name}’ 폴더는 아직 색인하지 않아 하위 폴더까지 찾을 수 없습니다.</span>
+                  <button disabled={scanning} onClick={() => void connectAndSearch(unindexed)}>연결하고 찾기</button>
+                  <button onClick={() => setUnindexed(undefined)}>닫기</button>
                 </div>
               )}
               {result.contentSource === "spotlight" && (
@@ -2238,7 +2382,7 @@ export default function App() {
               )}
               <div className="result-summary">
                 <span title={`검색 엔진 ${result.elapsed.toFixed(2)}ms · 전체 ${Math.round(latency)}ms`}>
-                  {!ready || !indexReady ? <span role="status"><LoaderCircle size={12} className="spin" /> 인덱스 불러오는 중…</span> : query || category !== "all" || scope ? (
+                  {!ready || !indexReady ? <span role="status"><LoaderCircle size={12} className="spin" /> 인덱스 불러오는 중…</span> : query || conditioned ? (
                     <>
                       검색 결과 <strong>{result.total.toLocaleString()}</strong>
                     </>
@@ -2249,6 +2393,11 @@ export default function App() {
                   )}
                   {searching && <LoaderCircle size={12} className="spin" />}
                 </span>
+                {searchSort ? (
+                  <button className="result-order" title="열 정렬을 풀고 기본 순서로 봅니다" onClick={() => setSearchSort(undefined)}>{query ? "관련도순으로" : "최근 수정순으로"}</button>
+                ) : (
+                  <span className="result-order" title={query ? "이름이 같은 것 → 앞부분이 같은 것 → 들어 있는 것 → 초성 순이며, 같으면 최근에 수정한 것부터" : "최근에 수정한 것부터"}>{query ? "관련도순" : "최근 수정순"}</span>
+                )}
                 {result.total > result.entries.length && (
                   <><span className="result-hint">{result.entries.length.toLocaleString()}개 표시</span><button className="load-more-results" disabled={searching} onClick={()=>setSearchPage({key:searchKey,offset:result.entries.length})}>더 보기</button></>
                 )}
@@ -2264,9 +2413,18 @@ export default function App() {
                   caseSensitive,
                   category,
                   scope,
+                  within,
+                  period,
+                  withContent,
                   fullPath,
                   searchSort,
                 ])}
+                snippets={result.snippets}
+                empty={indexReady && !searching && (conditioned || (query && isDesktop && !searchContent)) ? <>
+                  <strong>검색 결과가 없습니다</strong>
+                  {conditioned && <button className="button secondary small" onClick={clearConditions}>유형·폴더·기간 조건 지우기</button>}
+                  {query && isDesktop && !searchContent && <button className="button secondary small" onClick={() => setSearchContent(true)}>문서 본문에서도 찾기</button>}
+                </> : undefined}
                 entries={result.entries}
                 roots={roots}
                 search
@@ -2384,6 +2542,7 @@ export default function App() {
                         onRevealLocation={(location) =>
                           void revealLocation(location)
                         }
+                        onSearchHere={searchIn}
                         toolRequest={
                           toolRequest?.paneId === pane.id
                             ? toolRequest

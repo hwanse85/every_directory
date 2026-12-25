@@ -4,8 +4,7 @@ import {explorerViews} from "../explorerView";
 import {invoke} from "@tauri-apps/api/core";
 import {isDesktop} from "../client";
 import {formatSize} from "./FileIcon";
-// 본문 색인 상태(문서 수·크기·남은 문서)
-type ContentStatus={enabled:boolean;documents:number;textBytes:number;diskBytes:number;sourceBytes:number;pending:number;failed:number;skipped:number;limitBytes:number};
+import type {ContentStatus} from "../types";
 // 본문 색인 진행 상태를 2초마다 읽어 보여 준다.
 function ContentIndexStatus(){
  const [status,setStatus]=useState<ContentStatus>();

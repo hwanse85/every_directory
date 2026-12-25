@@ -1,7 +1,7 @@
 import { onViewportResize } from "../viewportResize";
 import {Highlight} from "./Highlight";
 import {usePreferences} from "../preferences";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { ArrowDown, ArrowUp, ArrowUpRight, Columns3, SearchX } from "lucide-react";
 import { FileIcon, formatSize } from "./FileIcon";
@@ -61,6 +61,10 @@ interface Props {
   renaming?: { id: string; token: number };
   onRename?: (entry: FileEntry, name: string) => Promise<void>;
   onRenameEnd?: () => void;
+  // 본문에서 찾은 문장(항목 id → 문장). 하나라도 있으면 행을 두 줄 높이로 그린다.
+  snippets?: Record<string, string>;
+  // 목록이 비었을 때 기본 안내 대신 보여 줄 내용
+  empty?: ReactNode;
 }
 
 // 목록이 바뀐 뒤 선택·초점을 둘 항목을 요청한다. id가 없으면 사라진 항목 자리나 첫 항목을 고른다.
@@ -174,12 +178,15 @@ export function FileTable({
   renaming,
   onRename,
   onRenameEnd,
+  snippets,
+  empty,
 }: Props) {
   const renamingId = renaming?.id;
   const {preferences}=usePreferences();
   const highlightQuery=preferences.highlightMatches?query:"";
   const anchor = useRef<string | undefined>(undefined);
-  const rowHeight = !search&&view==="content"?60:compact ? 26 : 32;
+  const twoLines = !!search && !!snippets && Object.keys(snippets).length > 0;
+  const rowHeight = !search&&view==="content"?60:twoLines ? 50 : compact ? 26 : 32;
   const handledCursor = useRef<number | undefined>(undefined);
   const previousSorted = useRef<FileEntry[]>([]);
   const container = useRef<HTMLDivElement>(null);
@@ -476,14 +483,16 @@ export function FileTable({
         {!sorted.length ? (
           <div className="empty-files">
             <SearchX size={30} />
-            <strong>
-              {search ? "검색 결과가 없습니다" : "폴더가 비어 있습니다"}
-            </strong>
-            <span>
-              {search
-                ? "다른 검색어나 파일 유형으로 찾아보세요."
-                : "위쪽 경로에서 다른 폴더로 이동해 보세요."}
-            </span>
+            {empty ?? <>
+              <strong>
+                {search ? "검색 결과가 없습니다" : "폴더가 비어 있습니다"}
+              </strong>
+              <span>
+                {search
+                  ? "다른 검색어나 파일 유형으로 찾아보세요."
+                  : "위쪽 경로에서 다른 폴더로 이동해 보세요."}
+              </span>
+            </>}
           </div>
         ) : (
           <div
@@ -501,7 +510,7 @@ export function FileTable({
               <div
                 key={entry.id}
                 data-category={entry.kind==="directory"?"directory":categoryOf(entry)}
-                className={`file-row ${(selectedIds ? selectedIds.includes(entry.id) : selected === entry.id) ? "selected" : ""}`}
+                className={`file-row ${(selectedIds ? selectedIds.includes(entry.id) : selected === entry.id) ? "selected" : ""}${twoLines && snippets?.[entry.id] ? " with-snippet" : ""}`}
                 style={
                   grid
                     ? undefined
@@ -675,6 +684,11 @@ export function FileTable({
                         </span>
                       ))
                   )}
+                {twoLines && snippets?.[entry.id] && (
+                  <span className="file-snippet" style={{ width: viewportWidth }} title="본문에서 찾은 문장">
+                    <Highlight text={snippets[entry.id]} query={highlightQuery} mode={searchMode} field="content" caseSensitive={caseSensitive} />
+                  </span>
+                )}
                 {!search&&view==="content"&&<span className="content-meta">{columnText(entry,"type")} · {formatSize(entry.size)} · {columnText(entry,"modified")}</span>}
                 {!grid && (
                   <button

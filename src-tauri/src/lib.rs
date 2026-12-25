@@ -705,6 +705,12 @@ fn import_legacy(data: &Path) {
 
 // 외부 서버 없이 앱 창과 검증된 Rust 명령만 시작한다.
 pub fn run() {
+    // 검증용 앱은 시험 폴더를 지정하지 않으면 뜨지 않는다. 비정상 종료 창의 ‘다시 열기’로 실행돼도 실제 사용자 데이터를 열지 않는다.
+    #[cfg(feature = "smoke-test")]
+    if std::env::var_os("EVERY_DIRECTORY_DATA").is_none() && preferences::portable_directory().is_none() {
+        eprintln!("검증용 앱입니다. EVERY_DIRECTORY_DATA에 시험 폴더를 지정해 실행해 주세요.");
+        return;
+    }
     let context = {
         let mut context=tauri::generate_context!();
         if let Some(data)=preferences::portable_directory(){
@@ -825,6 +831,7 @@ pub fn run() {
                 let script = match std::env::var("EVERY_DIRECTORY_E2E_SUITE").as_deref() {
                     Ok("undo") => Some(include_str!("../../scripts/undo-e2e.js")),
                     Ok("documents") => Some(include_str!("../../scripts/documents-e2e.js")),
+                    Ok("find") => Some(include_str!("../../scripts/find-e2e.js")),
                     _ => None,
                 };
                 if let Some(script) = script {

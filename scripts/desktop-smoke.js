@@ -841,7 +841,7 @@
       "comfortable",
     );
     await closePreview();
-    document.querySelectorAll(".sidebar-nav")[2].click();
+    [...document.querySelectorAll(".sidebar-nav")].find((item) => item.textContent.startsWith("도구")).click();
     await until(
       () => document.querySelector(".toolbox-grid"),
       "파일 도구 모음",

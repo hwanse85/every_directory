@@ -29,6 +29,7 @@ import {
   Folder,
   FolderOpen,
   FolderPlus,
+  FolderSearch,
   GitCompareArrows,
   HardDrive,
   Hash,
@@ -137,6 +138,7 @@ export function FileContextMenu({
           icon: PanelTop,
           disabled: !single,
         },
+        ...(!count || (single && !file) ? [{ action: "searchHere" as const, label: "이 폴더에서 찾기", icon: FolderSearch }] : []),
         {
           action: "cut",
           label: "잘라내기",

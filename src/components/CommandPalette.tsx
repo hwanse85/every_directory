@@ -25,9 +25,10 @@ export function CommandPalette({
   const [cursor, setCursor] = useState(0);
   const composing = useRef(false);
   const matches = filenameFilter(query);
-  const filtered = commands.filter((command) =>
-    matches(`${command.title} ${command.detail} ${command.keywords ?? ""}`),
-  );
+  // 설명이나 다른 말보다 이름이 맞는 명령을 먼저 보여 준다.
+  const filtered = commands
+    .filter((command) => matches(`${command.title} ${command.detail} ${command.keywords ?? ""}`))
+    .sort((a, b) => Number(matches(b.title)) - Number(matches(a.title)));
   const index = Math.min(cursor, Math.max(0, filtered.length - 1));
 
   // 명령 창을 닫은 뒤 선택한 작업을 실행한다.

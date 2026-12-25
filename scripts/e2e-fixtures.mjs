@@ -162,6 +162,34 @@ export async function prepare(root, suite) {
     await documentFixtures(path.join(root, "문서"));
     return;
   }
+  if (suite === "find") {
+    // days일 전에 수정한 파일을 만든다.
+    const write = async (name, days, text = name) => {
+      const file = path.join(root, name);
+      await mkdir(path.dirname(file), { recursive: true });
+      if (name.endsWith(".docx")) await officeFile(file, [["word/document.xml", `<w:document><w:body><w:p><w:r><w:t>${text}</w:t></w:r></w:p></w:body></w:document>`]]);
+      else await writeFile(file, text);
+      const when = new Date(Date.now() - days * 86_400_000);
+      await utimes(file, when, when);
+    };
+    await write("계약.txt", 40);
+    await write("계약 검토.txt", 3);
+    await write("계약 변경.txt", 20);
+    await write("회의 계약 목록.txt", 0);
+    await write("업무/2026/계약/용역 계약서.hwp", 0);
+    await write("업무/2026/계약/변경/변경 계약서.txt", 0);
+    await write("업무/2025/계약/지난 계약서.txt", 400);
+    await write("도면/ABC-123-MD_045 개정2.dwg", 20);
+    await write("도면/ABC-129-MD-045.dwg", 21);
+    await write("사진/현장.png", 0);
+    await write("본문/위약 안내.docx", 10, `${"용역 수행 일반 조건을 설명한다. ".repeat(20)}제12조 위약금은 계약 금액의 10%로 한다. ${"붙임 자료를 참고한다. ".repeat(20)}`);
+    await write("본문/회의 메모.docx", 11, "다음 회의는 월요일에 한다.");
+    // 색인하지 않은 위치(이 PC). 연결 폴더 바깥(같은 임시 폴더)에 둔다.
+    const outside = path.join(path.dirname(root), "색인 밖 폴더", "하위");
+    await mkdir(outside, { recursive: true });
+    await writeFile(path.join(outside, "바깥 보고서.txt"), "바깥");
+    return;
+  }
   if (suite === "undo") {
     const write = async (name, text) => { await mkdir(path.dirname(path.join(root, name)), { recursive: true }); await writeFile(path.join(root, name), text); };
     for (const folder of ["옮기기/대상", "충돌/받은 폴더"]) await mkdir(path.join(root, folder), { recursive: true });

@@ -37,6 +37,9 @@
       "실제 검색창 즐겨찾기 복원",
       document.body.innerText.includes("업무 보고서.txt"),
     );
+    const recentTitle = await until(() => [...document.querySelectorAll(".quick-group")].find((item) => item.textContent === "최근 수정한 문서"), "최근 수정한 문서 제목");
+    await invoke("ed_request", { kind: "smokeShot", payload: { name: "quick-empty" } });
+    verify("검색어가 없으면 즐겨찾기 아래에 최근 수정한 문서도 표시", recentTitle.nextElementSibling?.matches('[role="option"]'));
     search("ㅇㅁ ㅂㄱㅅ");
     await until(
       () =>
