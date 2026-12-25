@@ -25,6 +25,7 @@ pub mod query;
 pub mod quick_access;
 pub mod quick_actions;
 pub mod search;
+pub mod settings_file;
 #[cfg(all(target_os = "macos", feature = "smoke-test"))]
 mod smoke;
 pub mod store;
@@ -122,27 +123,20 @@ pub fn dispatch(engine: &Arc<Engine>, kind: &str, payload: Value) -> Result<Valu
             launcher::launch(Path::new(path), &engine.data)?;
             Ok(Value::Null)
         }
-        // 첫 실행 때 연결을 권할 폴더(문서·데스크톱·다운로드)와 대략의 항목 수
+        // 첫 실행 때 연결을 권할 폴더(문서·데스크톱·다운로드) 가운데 이 PC에 있는 것
         "suggestedRoots" => {
-            let mut candidates: Vec<(String, std::path::PathBuf)> = vec![];
+            #[allow(unused_mut)]
+            let mut candidates: Vec<(String, std::path::PathBuf)> = [("문서", dirs::document_dir()), ("데스크톱", dirs::desktop_dir()), ("다운로드", dirs::download_dir())].into_iter().filter_map(|(label, path)| Some((label.into(), path?))).collect();
             #[cfg(feature = "smoke-test")]
             if let Some(paths) = std::env::var_os("EVERY_DIRECTORY_SUGGESTED_ROOTS") {
                 candidates = std::env::split_paths(&paths).map(|path| (path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), path)).collect();
             }
-            if candidates.is_empty() {
-                for (label, path) in [("문서", dirs::document_dir()), ("데스크톱", dirs::desktop_dir()), ("다운로드", dirs::download_dir())] {
-                    if let Some(path) = path {
-                        candidates.push((label.into(), path));
-                    }
-                }
-            }
-            let connected: Vec<String> = engine.roots().into_iter().map(|root| root.absolute_path).collect();
-            Ok(json!(candidates.into_iter().filter(|(_, path)| path.is_dir()).map(|(label, path)| {
-                // 예상 시간을 알려 주려고 2단계 깊이까지만 빠르게 센다(최대 5만 개).
-                let estimate = walkdir::WalkDir::new(&path).max_depth(2).into_iter().take(50_000).count();
-                json!({"label": label, "path": path, "estimate": estimate, "connected": connected.iter().any(|root| std::path::Path::new(root) == path)})
-            }).collect::<Vec<_>>()))
+            let mut folders = settings_file::folders(engine, candidates);
+            folders.retain(|folder| folder["found"] == true);
+            Ok(json!(folders))
         }
+        "settingsText" => settings_file::text(payload).map(Value::from),
+        "settingsRead" => settings_file::read(engine, payload["content"].as_str()),
         "quickAccess" => quick_access::request(engine, payload),
         "quickSuggestions" => quick_access::suggestions(engine, payload["recent"] == true),
         "quickEntry" => {
@@ -242,10 +236,10 @@ pub fn dispatch(engine: &Arc<Engine>, kind: &str, payload: Value) -> Result<Valu
                 .ok_or("내보낼 내용이 필요합니다.")?;
             if destination
                 .extension()
-                .is_none_or(|s| !["csv","txt","tsv","html"].iter().any(|extension|s.eq_ignore_ascii_case(extension)))
+                .is_none_or(|s| !["csv","txt","tsv","html","json"].iter().any(|extension|s.eq_ignore_ascii_case(extension)))
                 || content.len() > 4 * 1024 * 1024
             {
-                return Err("CSV·TXT·TSV·HTML 파일로 최대 4MB까지 저장할 수 있습니다.".into());
+                return Err("CSV·TXT·TSV·HTML·JSON 파일로 최대 4MB까지 저장할 수 있습니다.".into());
             }
             let parent=destination.parent().ok_or("저장 폴더가 올바르지 않습니다.")?;
             let mut file=tempfile::NamedTempFile::new_in(parent).map_err(|error|error.to_string())?;
@@ -335,9 +329,7 @@ async fn shell_file_menu(window: tauri::WebviewWindow, engine: State<'_, Arc<Eng
         if window.label() != "main" {
             return Err("Windows 메뉴는 메인 창에서 열어 주세요.".into());
         }
-        if locations.len() > 200 {
-            return Err("한 번에 200개까지 고를 수 있습니다.".into());
-        }
+        operations::check_count(locations.len())?;
         let point = point.map(serde_json::from_value).transpose().map_err(|_| "메뉴 위치가 올바르지 않습니다.")?;
         let owner = window.hwnd().map_err(|error| error.to_string())?.0 as isize;
         let engine = engine.inner().clone();
@@ -882,6 +874,7 @@ pub fn run() {
                     Ok("documents") => Some(include_str!("../../scripts/documents-e2e.js")),
                     Ok("find") => Some(include_str!("../../scripts/find-e2e.js")),
                     Ok("work") => Some(include_str!("../../scripts/work-e2e.js")),
+                    Ok("company") => Some(include_str!("../../scripts/company-e2e.js")),
                     _ => None,
                 };
                 if let Some(script) = script {

@@ -130,7 +130,7 @@ impl PreferenceStore {
                     Preferences::default()
                 }
             },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Preferences::default(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => crate::settings_file::initial(Preferences::default(), "preferences", |p| p.validate().is_ok()),
             Err(e) => return Err(e.to_string()),
         };
         Ok(Self {

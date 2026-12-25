@@ -15,6 +15,15 @@ export interface Preferences {
  contentSearch:boolean;quickApps:boolean;quickCalculator:boolean;updateCheck:boolean;
 }
 export const defaultPreferences:Preferences={showHidden:false,showTemporary:false,showRecycleBin:false,highlightMatches:true,fontScale:100,activePaneAccent:"blue",defaultExplorerView:"list",searchDelay:80,searchPageSize:1000,quickFullPath:true,followSearchSelection:false,clipboardEnabled:true,clipboardDays:10,clipboardKeyword:"clip",clipboardText:true,clipboardImages:true,clipboardFiles:true,clipboardMaxMb:16,clipboardExcludedApps:"1password.exe;bitwarden.exe;keepass.exe;keepassxc.exe",learnRanking:true,userActions:[],contentSearch:false,quickApps:false,quickCalculator:false,updateCheck:false};
+// 설정 창과 설정 파일 미리보기에 함께 쓰는 설정 이름과 숫자 단위
+export const preferenceLabels:Record<keyof Preferences,string>={
+ showHidden:"숨김 파일 표시",showTemporary:"임시·잠금 파일 표시",showRecycleBin:"휴지통 항목 표시",highlightMatches:"검색어 매칭 강조",followSearchSelection:"검색 결과 선택 시 탐색창 따라가기",
+ quickFullPath:"빠른 검색에서 경로도 검색",contentSearch:"본문 검색(content:)",quickApps:"빠른 검색에 앱 표시",quickCalculator:"빠른 검색 계산",learnRanking:"고른 항목을 순위에 반영",
+ searchDelay:"검색 입력 대기",searchPageSize:"한 번에 불러올 검색 결과",userActions:"빠른 검색 사용자 동작",updateCheck:"시작할 때 새 버전 확인",
+ fontScale:"파일 목록 글자 크기",activePaneAccent:"활성 탐색창 강조 색",defaultExplorerView:"새 탐색창 기본 보기",
+ clipboardEnabled:"클립보드 이력 기록",clipboardDays:"클립보드 보관 기간",clipboardKeyword:"빠른 검색 클립보드 키워드",clipboardText:"텍스트 기록",clipboardImages:"이미지·화면 캡처 기록",clipboardFiles:"파일·폴더 기록",clipboardMaxMb:"항목당 최대 저장 크기",clipboardExcludedApps:"클립보드 기록 제외 앱",
+};
+export const preferenceUnits={fontScale:"%",searchDelay:" ms",searchPageSize:"개",clipboardDays:"일",clipboardMaxMb:" MB"};
 export function normalizePreferences(input:unknown):Preferences{
  // 알려진 설정 항목만 남긴다(백엔드가 덧붙인 preferencesWarning 같은 값이 설정 비교를 흔들지 않게).
  const source=(input&&typeof input==="object"?input:{}) as Record<string,unknown>;

@@ -51,9 +51,7 @@ pub fn copy(
     owner: isize,
     cut: bool,
 ) -> Result<(), String> {
-    if locations.is_empty() || locations.len() > 200 {
-        return Err("복사할 항목을 1~200개 선택해 주세요.".into());
-    }
+    crate::operations::check_count(locations.len())?;
     let paths = locations
         .iter()
         .map(|location| engine.resolve(location))
@@ -276,9 +274,9 @@ pub fn read_files(owner: isize) -> Result<Vec<PathBuf>, String> {
         let drop = GetClipboardData(15);
         if !drop.is_null() {
             let count = DragQueryFileW(drop, u32::MAX, std::ptr::null_mut(), 0);
-            if count > 200 {
+            if let Err(error) = crate::operations::check_count(count.max(1) as usize) {
                 CloseClipboard();
-                return Err("한 번에 200개까지 붙여넣을 수 있습니다.".into());
+                return Err(error);
             }
             for index in 0..count {
                 let length = DragQueryFileW(drop, index, std::ptr::null_mut(), 0);

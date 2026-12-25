@@ -125,8 +125,26 @@ export async function suggestedFolders(base) {
   }
   return folders;
 }
+// 부서 기본 설정 검증용 내용: 공유 폴더와 지금 열 수 없는 폴더, 화면·검색 설정, 저장한 검색과 즐겨찾기
+export function companyDefaults(root) {
+  return {
+    app: "every-directory",
+    format: 1,
+    folders: [root, path.join(path.dirname(root), "꺼진 서버")],
+    preferences: { fontScale: 120 },
+    desktop: { defaultSearchMode: "normal" },
+    screen: { theme: "dark", density: "compact" },
+    savedSearches: [{ name: "보고 문서", query: "보고서", mode: "normal", category: "all", folder: path.join(root, "보고") }],
+    favorites: [path.join(root, "양식")],
+  };
+}
 export async function prepare(root, suite) {
   await mkdir(root, { recursive: true });
+  if (suite === "company") {
+    for (const folder of ["보고", "양식"]) await mkdir(path.join(root, folder));
+    for (const name of ["공지.txt", "보고/2026 보고서.txt", "양식/신청서.txt", "양식/보고서 양식.txt"]) await writeFile(path.join(root, name), `부서 자료 ${name}`);
+    return;
+  }
   if(suite==="history"){
     for(const folder of ["대상","$Recycle.Bin/a",".hidden","문서/경로 보고서"])await mkdir(path.join(root,folder),{recursive:true});
     for(const name of ["업무 보고서.txt","$budget.txt","~$lock.docx","cache.tmp","native-hidden.txt","$Recycle.Bin/a/deleted.txt",".hidden/secret.txt","문서/경로 보고서/보관.txt"])await writeFile(path.join(root,name),"history fixture");
@@ -221,6 +239,10 @@ export async function prepare(root, suite) {
     await write("충돌/받은 폴더/기존.txt", "기존");
     await utimes(path.join(root, "충돌/받은 폴더/보고서.txt"), new Date("2026-01-05"), new Date("2026-01-05"));
     await write("충돌/보고서.txt", "새 내용");
+    // 한꺼번에 다룰 많은 파일
+    await write("많은 파일 받을 곳/안내.txt", "안내");
+    await mkdir(path.join(root, "많은 파일"));
+    await Promise.all(Array.from({ length: 1200 }, (_, index) => writeFile(path.join(root, "많은 파일", `IMG_${String(index + 1).padStart(4, "0")}.txt`), `사진 ${index + 1}`)));
     // 색인하지 않은 위치(이 PC). 여기서 지우면 운영체제 휴지통으로 간다.
     await mkdir(path.join(path.dirname(root), "색인 밖 폴더"), { recursive: true });
     await writeFile(path.join(path.dirname(root), "색인 밖 폴더", "바깥 문서.txt"), "바깥 내용");

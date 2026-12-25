@@ -187,23 +187,27 @@ pub fn perform(engine: &Arc<Engine>, work: impl FnOnce(&mut Log) -> Result<Value
     }
     Ok(result)
 }
+// 한 번에 다룰 수 있는 항목 수. 검색 결과 수십만 개를 실수로 한꺼번에 옮기는 일을 막는다.
+pub const MAX_ITEMS: usize = 5000;
+
+// 고른 항목 수가 알맞은지 확인한다.
+pub(crate) fn check_count(count: usize) -> Result<(), String> {
+    match count {
+        0 => Err("파일이나 폴더를 선택해 주세요.".into()),
+        1..=MAX_ITEMS => Ok(()),
+        _ => Err(format!("한 번에 {MAX_ITEMS}개까지 처리할 수 있습니다. 지금 {count}개를 골랐으니 나누어 진행해 주세요.")),
+    }
+}
+
 // 고른 항목에서 중복과, 이미 고른 폴더 안에 든 항목을 뺀다.
 fn outermost(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
-    let mut selected: Vec<PathBuf> = vec![];
-    for path in paths {
-        if !selected.contains(&path) {
-            selected.push(path);
-        }
-    }
-    let all = selected.clone();
-    selected.retain(|path| !all.iter().any(|other| other != path && path.starts_with(other)));
-    selected
+    let mut seen = HashSet::new();
+    let selected: Vec<PathBuf> = paths.into_iter().filter(|path| seen.insert(path.clone())).collect();
+    selected.into_iter().filter(|path| !path.ancestors().skip(1).any(|parent| seen.contains(parent))).collect()
 }
 // 다른 프로그램에서 복사하거나 끌어온 파일을 가져온다. 이름이 겹치면 고른 방법대로 처리한다.
 pub fn paste_external(engine: &Arc<Engine>, paths: &[PathBuf], location: &Location, conflict: &Conflict) -> Result<Value, String> {
-    if paths.is_empty() || paths.len() > 200 {
-        return Err("붙여넣을 파일을 1~200개 선택해 주세요.".into());
-    }
+    check_count(paths.len())?;
     perform(engine, |log| {
         let destination = engine.resolve(location)?;
         if !destination.is_dir() {
@@ -286,13 +290,9 @@ pub(crate) fn copy_node(source: &Path, target: &Path) -> Result<(), String> {
 }
 
 // 등록된 루트·탐색 위치(드라이브·홈)와 그 상위 항목을 보호한다.
-pub(crate) fn protect(engine: &Engine, path: &Path) -> Result<(), String> {
-    if engine
-        .roots()
-        .iter()
-        .chain(crate::volumes::places().iter())
-        .any(|r| Path::new(&r.absolute_path).starts_with(path))
-    {
+pub(crate) fn protect(engine: &Engine, paths: &[PathBuf]) -> Result<(), String> {
+    let kept: Vec<PathBuf> = engine.roots().into_iter().chain(crate::volumes::places()).map(|root| root.absolute_path.into()).collect();
+    if paths.iter().any(|path| kept.iter().any(|root| root.starts_with(path))) {
         return Err("연결 폴더 자체와 다른 연결 폴더의 상위 항목은 변경할 수 없습니다.".into());
     }
     Ok(())
@@ -409,11 +409,14 @@ fn make_folders(destination: &Path, names: &[String], log: &mut Log) -> Result<V
 }
 // 여러 항목을 한꺼번에 옮기거나 이름을 바꾼다. 서로 이름을 맞바꿀 수 있고, 하나라도 실패하면 모두 제자리로 돌린다.
 pub(crate) fn relocate(pairs: &[(PathBuf, PathBuf)]) -> Result<(), String> {
-    let same = |first: &Path, second: &Path| first == second || first.canonicalize().is_ok_and(|first| second.canonicalize().is_ok_and(|second| first == second));
+    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.into());
+    let sources: HashSet<PathBuf> = pairs.iter().map(|(source, _)| real(source)).collect();
     for (_, target) in pairs {
         // 함께 옮기는 항목의 자리는 비게 되므로 써도 된다.
-        if !pairs.iter().any(|(source, _)| same(source, target)) {
-            unused(target)?;
+        if let Err(error) = unused(target) {
+            if !sources.contains(&real(target)) {
+                return Err(error);
+            }
         }
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -422,7 +425,7 @@ pub(crate) fn relocate(pairs: &[(PathBuf, PathBuf)]) -> Result<(), String> {
     if let [(source, target)] = pairs {
         match rename_new(source, target) {
             // 대소문자만 바꾸는 경우처럼 같은 파일이면 아래에서 임시 이름을 거친다.
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && same(source, target) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && real(source) == real(target) => {}
             // 다른 드라이브로 옮겼던 항목을 되돌릴 때는 운영체제의 이동 기능을 쓴다.
             #[cfg(windows)]
             Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => return crate::windows_file_ops::transfer(pairs, true),
@@ -639,9 +642,7 @@ fn resize(
 }
 // 폴더 속성은 인덱스에서 즉시 계산하고 파일 해시는 요청할 때만 읽는다.
 fn properties(engine: &Engine, request: &Operation) -> Result<Value, String> {
-    if request.entries.is_empty() || request.entries.len() > 200 {
-        return Err("속성을 볼 항목을 1~200개 선택해 주세요.".into());
-    }
+    check_count(request.entries.len())?;
     let sources = request
         .entries
         .iter()
@@ -651,13 +652,7 @@ fn properties(engine: &Engine, request: &Operation) -> Result<Value, String> {
         return Err("해시를 계산할 파일 하나를 선택해 주세요.".into());
     }
     // 다른 선택 항목 안에 든 항목은 두 번 세지 않는다.
-    let nested = |location: &Location| {
-        request.entries.iter().any(|parent| {
-            parent.root_id == location.root_id
-                && parent.path != location.path
-                && (parent.path.is_empty() || location.path.starts_with(&format!("{}/", parent.path)))
-        })
-    };
+    let counted: HashSet<PathBuf> = outermost(sources.iter().cloned()).into_iter().collect();
     let (mut files, mut directories, mut bytes, mut modified) = (0usize, 0usize, 0u64, 0);
     let mut folders = vec![];
     for (location, source) in request.entries.iter().zip(&sources) {
@@ -669,7 +664,7 @@ fn properties(engine: &Engine, request: &Operation) -> Result<Value, String> {
                 .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
                 .map_or(0, |time| time.as_millis() as u64),
         );
-        if nested(location) {
+        if !counted.contains(source) {
             continue;
         }
         if metadata.is_dir() {
@@ -950,17 +945,12 @@ fn change(engine: &Engine, request: &Operation, log: &mut Log) -> Result<Value, 
         log.add(Change::Created(kept.original));
         return Ok(json!({"count":1}));
     }
-    if request.entries.len() > 200 {
-        return Err("한 번에 200개까지 선택해 주세요.".into());
+    if !["mkdir", "mkdirs", "mkfile"].contains(&action) {
+        check_count(request.entries.len())?;
     }
     let sources = outermost(request.entries.iter().map(|location| engine.resolve(location)).collect::<Result<Vec<_>, _>>()?);
-    if sources.is_empty() && !["mkdir", "mkdirs", "mkfile"].contains(&action) {
-        return Err("파일이나 폴더를 선택해 주세요.".into());
-    }
     if ["move", "trash", "rename", "batchRename", "duplicate", "nextVersion"].contains(&action) {
-        for source in &sources {
-            protect(engine, source)?;
-        }
+        protect(engine, &sources)?;
     }
     if ["duplicate", "nextVersion"].contains(&action) {
         let version = action == "nextVersion";
@@ -989,10 +979,14 @@ fn change(engine: &Engine, request: &Operation, log: &mut Log) -> Result<Value, 
     if action == "trash" {
         log.label = undo::label(&sources, "삭제");
         // 탐색 전용 위치에는 앱 휴지통 폴더를 만들지 않고 운영체제 휴지통(Windows 휴지통·macOS 휴지통)으로 보낸다.
-        let system = request.entries.iter().all(|location| location.root_id.starts_with(crate::volumes::PLACE_PREFIX));
+        if request.entries.iter().all(|location| location.root_id.starts_with(crate::volumes::PLACE_PREFIX)) {
+            let (kept, result) = trash::put_system(&sources);
+            kept.into_iter().for_each(|kept| log.add(Change::Trashed(kept)));
+            return result.map(|()| json!({"count":sources.len(),"records":[]}));
+        }
         let mut records = vec![];
         for source in &sources {
-            let kept = trash::put(engine, source, system)?;
+            let kept = trash::put(engine, source)?;
             records.extend(kept.item.clone());
             log.add(Change::Trashed(kept));
         }

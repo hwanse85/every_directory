@@ -82,7 +82,7 @@ fn sweep(folder: &Path, log: &mut Log) {
 
 // 대상 자리를 비우고 준비한 항목을 놓는다. 놓지 못하면 비운 파일을 제자리로 돌린다.
 fn place(engine: &Engine, plan: &Plan, log: &mut Log, put: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
-    let kept = if plan.replace { Some(trash::put(engine, &plan.target, false)?) } else { None };
+    let kept = if plan.replace { Some(trash::put(engine, &plan.target)?) } else { None };
     if let Err(error) = put(&plan.target) {
         if let Some(kept) = &kept {
             trash::restore(kept).map_err(|failed| format!("{error}; 바꾸려던 파일은 휴지통에 있습니다: {failed}"))?;
@@ -151,7 +151,7 @@ fn shift(engine: &Engine, plans: Vec<Plan>, destination: &Path, log: &mut Log) -
         let mut kept = vec![];
         for plan in &far {
             if plan.replace {
-                kept.push(trash::put(engine, &plan.target, false)?);
+                kept.push(trash::put(engine, &plan.target)?);
             }
         }
         let pairs: Vec<_> = far.iter().map(|plan| (plan.source.clone(), plan.target.clone())).collect();
@@ -176,7 +176,7 @@ fn shift(engine: &Engine, plans: Vec<Plan>, destination: &Path, log: &mut Log) -
     {
         copy(engine, &far, destination, log)?;
         for plan in &far {
-            log.add(Change::Trashed(trash::put(engine, &plan.source, false)?));
+            log.add(Change::Trashed(trash::put(engine, &plan.source)?));
         }
         Ok(())
     }

@@ -2096,8 +2096,8 @@ h2 {
 }
 .toast {
   position: fixed;
-  bottom: 46px;
-  left: 50%;
+  inset: auto auto 46px 50%;
+  margin: 0;
   transform: translateX(-50%);
   padding: 12px 14px;
   display: flex;

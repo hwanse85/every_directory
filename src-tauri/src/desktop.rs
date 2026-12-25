@@ -86,11 +86,12 @@ fn tray_image() -> tauri::image::Image<'static> {
 // 앱 시작 시 트레이 메뉴와 창 복원 단축키를 등록한다.
 pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let engine = app.state::<Arc<Engine>>();
+    // 아직 저장한 설정이 없으면 부서 기본 설정을 따른다. 포터블은 따로 정하지 않는 한 자동 시작하지 않는다.
+    let first = DesktopSettings { auto_start: crate::preferences::portable_directory().is_none(), ..Default::default() };
     let mut settings: DesktopSettings = std::fs::read(engine.data.join("desktop.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default();
-    if !engine.data.join("desktop.json").exists()&&crate::preferences::portable_directory().is_some(){settings.auto_start=false;}
+        .unwrap_or_else(|| crate::settings_file::initial(first, "desktop", |_| true));
     if !["normal", "initials", "wildcard", "regex", "fuzzy"]
         .contains(&settings.default_search_mode.as_str())
     {
@@ -335,7 +336,7 @@ pub async fn desktop_control(
     let settings = state.settings.lock().unwrap().clone();
     let auto_start_enabled = app.autolaunch().is_enabled().unwrap_or(false);
     Ok(
-        json!({"shortcut":settings.shortcut, "keepRunning":state.keep_running.load(Ordering::Relaxed), "shortcutError":*state.shortcut_error.lock().unwrap(), "tray":app.tray_by_id("main-tray").is_some(), "visible":app.get_webview_window("main").and_then(|window|window.is_visible().ok()).unwrap_or(false), "autoStart":settings.auto_start,"autoStartEnabled":auto_start_enabled,"autoStartError":*state.auto_start_error.lock().unwrap(),"startInTray":settings.start_in_tray,"defaultSearchMode":settings.default_search_mode}),
+        json!({"shortcut":settings.shortcut, "keepRunning":state.keep_running.load(Ordering::Relaxed), "shortcutError":*state.shortcut_error.lock().unwrap(), "tray":app.tray_by_id("main-tray").is_some(), "visible":app.get_webview_window("main").and_then(|window|window.is_visible().ok()).unwrap_or(false), "autoStart":settings.auto_start,"autoStartEnabled":auto_start_enabled,"autoStartError":*state.auto_start_error.lock().unwrap(),"startInTray":settings.start_in_tray,"defaultSearchMode":settings.default_search_mode,"defaultsFile":crate::settings_file::defaults_path()}),
     )
 }
 

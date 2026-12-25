@@ -601,6 +601,12 @@
 :root .file-icon.document > svg { color: #185abd; }
 :root .file-icon.audio > svg { color: #ca5010; }
 :root .file-icon.archive > svg { color: #8e562e; }
+:root[data-theme="dark"] .file-icon.pdf > svg { color: #f1707b; }
+:root[data-theme="dark"] .file-icon.image > svg { color: #4fc4b0; }
+:root[data-theme="dark"] .file-icon.code > svg { color: #b991e6; }
+:root[data-theme="dark"] .file-icon.document > svg { color: #6cabf7; }
+:root[data-theme="dark"] .file-icon.audio > svg { color: #f29b63; }
+:root[data-theme="dark"] .file-icon.archive > svg { color: #d3a077; }
 :root .file-grid .file-row { border-radius: var(--fl-radius); }
 
 /* 폴더 트리 */
@@ -638,6 +644,14 @@
 }
 :root[data-theme="dark"] .modal-footer { background: #202020; }
 
+/* 첫 연결과 색인 진행 안내 띠 */
+:root .demo-banner,
+:root .index-banner { border: 1px solid var(--fl-stroke); background: var(--fl-surface); color: var(--fl-text-2); }
+:root .demo-banner strong,
+:root .index-banner strong { color: var(--fl-text); }
+:root .demo-banner .banner-icon,
+:root .demo-banner button { color: var(--fl-accent); }
+
 /* 알림 */
 :root .toast {
   border-radius: var(--fl-radius-lg);
@@ -646,6 +660,10 @@
   color: var(--fl-text);
   box-shadow: var(--fl-shadow-flyout);
 }
+:root .toast.error { border-color: #c4314b; }
+:root .toast.error > svg { flex: none; color: #c4314b; }
+:root[data-theme="dark"] .toast.error { border-color: #ff99a4; }
+:root[data-theme="dark"] .toast.error > svg { color: #ff99a4; }
 
 /* 도구 탭: 피벗(Pivot) 스타일 */
 :root .tools-tabs { gap: 4px; border-bottom: 1px solid var(--fl-stroke); }

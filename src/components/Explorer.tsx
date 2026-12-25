@@ -160,6 +160,8 @@ export function Explorer({
   const previousLocation = useRef(location);
   const selectedRef = useRef<FileEntry | undefined>(undefined);
   const entriesRef = useRef<FileEntry[]>([]);
+  // 목록에 보이는 폴더와 사용자가 새로고침한 횟수
+  const shownFolder = useRef("");
   const createdName = useRef<{ name: string; at: number; rename?: boolean } | undefined>(undefined);
   // 목록 안에서 이름을 고치고 있는 항목. 새로 만든 폴더·파일도 만든 직후 여기로 들어온다.
   const [renaming, setRenaming] = useState<{ id: string; token: number }>();
@@ -423,9 +425,8 @@ export function Explorer({
       setSelection(orderedEntries);
       setSelected(orderedEntries[0]);
     } else if (action === "invertSelection") {
-      const inverse = orderedEntries.filter(
-        (entry) => !selection.some((selected) => selected.id === entry.id),
-      );
+      const chosen = new Set(selection.map((entry) => entry.id));
+      const inverse = orderedEntries.filter((entry) => !chosen.has(entry.id));
       setSelection(inverse);
       setSelected(inverse[0]);
     } else if (action === "toggleHidden") setShowHidden((value) => !value);
@@ -586,7 +587,9 @@ export function Explorer({
       setLoading(false);
       return;
     }
-    setLoading(true);
+    // 보고 있는 폴더를 뒤에서 다시 읽을 때는 막지 않는다. 공유 폴더에서 다른 사람이 파일을 바꿀 때마다 단추와 단축키가 멈추지 않게 한다.
+    const folder = `${location.rootId}:${location.path}:${reload}`;
+    if (shownFolder.current !== folder) setLoading(true);
     client
       .request<FileEntry[]>("list", location)
       .then((result) => {
@@ -596,6 +599,7 @@ export function Explorer({
           cursorIntent.current = undefined;
           const before = selectedRef.current;
           const previousEntries = entriesRef.current;
+          shownFolder.current = folder;
           setEntries(result);
           if (!revealRef.current || revealed.current === revealRef.current) {
             if (intent) {
@@ -617,18 +621,18 @@ export function Explorer({
               setCursor({ token: performance.now(), id: created?.id, focus: !rename && active && keyboardInList() });
             } else if (before && !result.some((entry) => entry.id === before.id)) {
               // 삭제·이동은 같은 자리의 다음 항목을, 이름 변경은 새 이름의 항목을 선택한다.
-              const added = result.filter((entry) => !previousEntries.some((item) => item.id === entry.id));
+              const known = new Set(previousEntries.map((item) => item.id));
+              const added = result.filter((entry) => !known.has(entry.id));
               setCursor({ token: performance.now(), id: added.length === 1 ? added[0].id : undefined, replaced: before.id, focus: active && keyboardInList() });
             }
           }
           setSelected((previous) =>
             result.find((entry) => entry.id === previous?.id),
           );
-          setSelection((previous) =>
-            result.filter((entry) =>
-              previous.some((item) => item.id === entry.id),
-            ),
-          );
+          setSelection((previous) => {
+            const chosen = new Set(previous.map((item) => item.id));
+            return result.filter((entry) => chosen.has(entry.id));
+          });
         }
       })
       .catch((error) => {

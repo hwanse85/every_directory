@@ -119,6 +119,7 @@ import type {
   Placement,
   SearchResult,
   QuickAccess,
+  SavedSearch,
   SearchMode,
   ToolRequest,
   TableSort,
@@ -155,6 +156,8 @@ import { SearchTextInput } from "./components/SearchTextInput";
 import { AboutPanel } from "./components/AboutPanel";
 import { ContentSearchNotice } from "./components/ContentSearchNotice";
 import { normalizePeriod, periodStart, searchableLocation, searchPeriods, type SearchPeriod } from "./searchConditions";
+import { SettingsTransfer } from "./components/SettingsTransfer";
+import { applyStored, collectSettings, defaultToolbarItems, findLocation, folderNote, mergeSearches, readSettings, type FolderState, type Settings, type SettingsFile } from "./settingsFile";
 
 const filters = [
   { id: "all", icon: Search, name: "전체" },
@@ -260,8 +263,7 @@ const toolCards = [
 // 데스크톱 앱의 파일 엔진이 있어야 쓸 수 있는 도구
 const desktopTools = ["stats", "duplicates", "compare", "basket", "versions", "mkdirs"];
 const demoEntries = createDemoEntries();
-// 상단 편의 아이콘의 기본 구성과 고를 수 있는 전체 항목.
-const defaultToolbarItems = ["newTab", "newFolder", "refresh", "undo", "clipboard", "uuencode", "uudecode"];
+// 상단 편의 아이콘으로 고를 수 있는 전체 항목.
 const knownToolbarItems = ["newTab", "newFolder", "refresh", "undo", "redo", "clipboard", "uuencode", "uudecode", "home", "hidden", "copyOtherPane", "compare", "stats", "duplicates", "batchRename", "terminal", "trashList", "quickSearch", "palette", "basket", "versions", "mkdirs"];
 // 색인 없이 탐색만 하는 위치(홈·드라이브·볼륨)의 id인지 확인한다.
 const isPlace = (id: string) => id.startsWith("pc:");
@@ -287,21 +289,6 @@ const initialFavorites: Favorite[] = [
   { rootId: "demo-projects", path: "Brand Assets", name: "Brand Assets" },
 ];
 
-interface SavedSearch {
-  id: string;
-  name: string;
-  query: string;
-  mode: SearchMode;
-  category: FileCategory;
-  scope: string;
-  fullPath: boolean;
-  caseSensitive: boolean;
-  columns?: string[];
-  sort?: TableSort;
-  within?: Location;
-  period?: SearchPeriod;
-  searchContent?: boolean;
-}
 interface SavedWorkspace {
   id: string;
   name: string;
@@ -346,8 +333,10 @@ export default function App() {
   const composingSearch = searchEditing.composing;
   const [onboarding, setOnboarding] = useState(false);
   // 첫 실행 때 권하는 폴더와 고른 폴더, 여러 폴더를 차례로 색인할 때의 진행(몇 번째/전체)
-  const [suggested, setSuggested] = useState<{ label: string; path: string; estimate: number; connected: boolean }[]>([]);
+  const [suggested, setSuggested] = useState<(FolderState & { company?: boolean })[]>();
   const [suggestedPicked, setSuggestedPicked] = useState<string[]>([]);
+  // 부서 기본 설정의 즐겨찾기. 첫 폴더 연결이 끝나야 위치를 찾을 수 있어 그때까지 들고 있는다.
+  const [firstFavorites, setFirstFavorites] = useState<string[]>([]);
   const [bulkIndex, setBulkIndex] = useState<{ current: number; total: number; started: number }>();
   const [caseSensitive, setCaseSensitive] = useState(
     readPreference("caseSensitive", false),
@@ -510,6 +499,7 @@ export default function App() {
   }>();
   const closeSearchContext = useCallback(() => setSearchContext(undefined), []);
   const searchInput = useRef<HTMLInputElement>(null);
+  const toastBox = useRef<HTMLDivElement>(null);
   const panesRef = useRef(panes);
   panesRef.current = panes;
   const measurementStart = useRef(0);
@@ -710,14 +700,7 @@ export default function App() {
         if (isDesktop && !saved.length) {
           setOnboarding(true);
           setModal("folders");
-          // 문서·데스크톱·다운로드를 기본으로 권한다.
-          void client
-            .request<{ label: string; path: string; estimate: number; connected: boolean }[]>("suggestedRoots")
-            .then((list) => {
-              setSuggested(list);
-              setSuggestedPicked(list.filter((item) => !item.connected).map((item) => item.path));
-            })
-            .catch(() => undefined);
+          void prepareFirstRun.current();
         }
         setReady(true);
       })
@@ -764,6 +747,10 @@ export default function App() {
   useEffect(()=>{savePreference("searchSort",searchSort??null);},[searchSort]);
   useEffect(() => {
     if (!toast) return;
+    // 열려 있는 창보다 위에 보여 준다. 새 알림마다 맨 위로 다시 올린다.
+    const box = toastBox.current;
+    if (box?.matches(":popover-open")) box.hidePopover();
+    box?.showPopover?.();
     const timer = setTimeout(
       () => setToast(undefined),
       toast.error ? 8000 : toast.undo || toast.redo || toast.action ? 7000 : 3500,
@@ -1057,7 +1044,8 @@ export default function App() {
     }
   }
 
-  async function indexRoot(root: ConnectedRoot): Promise<ConnectedRoot | undefined> {
+  // 폴더를 연결하고 색인한다. show면 탐색창에 그 폴더를 연다(처음 연결한 폴더).
+  async function indexRoot(root: ConnectedRoot, show = demo || !roots.length): Promise<ConnectedRoot | undefined> {
     if (scanLock.current) {
       notify("현재 인덱싱이 끝난 뒤 다시 시도해 주세요.");
       return undefined;
@@ -1071,7 +1059,7 @@ export default function App() {
         ...previous.filter((r) => !r.demo && r.id !== updated.id),
         updated,
       ]);
-      if (demo || !roots.length) {
+      if (show) {
         setPanes((previous) =>
           previous.map((p) => ({
             ...p,
@@ -1102,19 +1090,139 @@ export default function App() {
     }
   }
 
-  // 첫 실행 때 고른 추천 폴더를 차례로 연결하고 색인한다.
-  async function connectSuggested() {
-    const picked = suggested.filter((item) => suggestedPicked.includes(item.path) && !item.connected);
-    if (!picked.length || scanning) return;
-    setModal(null);
+  // 폴더 여러 개를 차례로 연결하고 색인한다. 연결한 폴더를 돌려준다.
+  async function connectFolders(paths: string[]): Promise<ConnectedRoot[]> {
     const started = Date.now();
-    for (const [index, item] of picked.entries()) {
-      setBulkIndex({ current: index + 1, total: picked.length, started });
-      const done = await indexRoot({ id: "", name: item.path.split(/[\\/]/).pop() || item.label, absolutePath: item.path, count: 0, skipped: 0, lastIndexed: 0 });
-      if (!done) break;
+    const connected: ConnectedRoot[] = [];
+    for (const [index, path] of paths.entries()) {
+      setBulkIndex({ current: index + 1, total: paths.length, started });
+      const root = await indexRoot({ id: "", name: path.split(/[\\/]/).filter(Boolean).pop() || path, absolutePath: path, count: 0, skipped: 0, lastIndexed: 0 }, !roots.length && !connected.length);
+      if (root) connected.push(root);
     }
     setBulkIndex(undefined);
+    return connected;
+  }
+
+  // 첫 실행 때 고른 추천 폴더를 연결한다.
+  async function connectSuggested() {
+    const picked = suggested?.map((item) => item.path).filter((path) => suggestedPicked.includes(path));
+    if (!picked?.length || scanning) return;
+    setModal(null);
+    const connected = await connectFolders(picked);
     setOnboarding(false);
+    if (connected.length < picked.length) notify(`폴더 ${picked.length - connected.length}개를 연결하지 못했습니다. ‘폴더 관리’에서 다시 연결해 주세요.`, true);
+  }
+
+  // 화면 구성 설정마다 지금 값과, 설정 파일에서 읽은 값을 확인해 적용하는 함수
+  const choice = <T extends string>(allowed: readonly T[], apply: (value: T) => void) => (value: unknown) => { if (allowed.includes(value as T)) apply(value as T); };
+  const flag = (apply: (value: boolean) => void) => (value: unknown) => apply(value === true);
+  const percent = (min: number, max: number, apply: (value: number) => void) => (value: unknown) => apply(Math.max(min, Math.min(max, Number(value))));
+  const screen: Record<string, [unknown, (value: unknown) => void]> = {
+    theme: [theme, choice(["light", "dark", "system"], setTheme)],
+    density: [density, choice(["comfortable", "compact"], setDensity)],
+    fileColors: [fileColors, flag(setFileColors)],
+    toolbarItems: [toolbarItems, (value) => setToolbarItems(normalizeToolbar(value, knownToolbarItems, defaultToolbarItems))],
+    searchVisible: [searchVisible, flag(setSearchVisible)],
+    placement: [placement, choice(["left", "right", "top", "bottom"], setPlacement)],
+    ratio: [ratio, percent(25, 70, setRatio)],
+    arrangement: [arrangement, choice(["column", "row", "grid"], setArrangement)],
+    paneRatio: [paneRatio, percent(20, 80, setPaneRatio)],
+    sidebarCollapsed: [sidebarCollapsed, flag(setSidebarCollapsed)],
+    searchColumns: [searchColumns, (value) => setSearchColumns(normalizeSearchColumns(value))],
+    searchSort: [searchSort ?? null, (value) => setSearchSort(normalizeTableSort(value))],
+    fullPath: [fullPath, flag(setFullPath)],
+    caseSensitive: [caseSensitive, flag(setCaseSensitive)],
+  };
+  const currentSettings: Settings = {
+    preferences: { ...preferences },
+    desktop: { keepRunning: desktop?.keepRunning, shortcut: desktop?.shortcut, autoStart: desktop?.autoStart, startInTray: desktop?.startInTray, defaultSearchMode: defaultMode },
+    screen: Object.fromEntries(Object.entries(screen).map(([key, [value]]) => [key, value])),
+  };
+
+  // 설정을 바꾼다. 적히지 않은 설정은 그대로 두고, 바꾸지 못한 설정의 이유를 돌려준다.
+  async function applySettings(settings: Settings): Promise<string[]> {
+    for (const [key, value] of Object.entries(settings.screen)) screen[key]?.[1](value);
+    const failed = await applyStored(settings, currentSettings);
+    const status = await desktopControl();
+    setDesktop(status);
+    if (settings.desktop.defaultSearchMode) {
+      setDefaultMode(status.defaultSearchMode);
+      setMode(status.defaultSearchMode);
+    }
+    return failed;
+  }
+
+  // 경로로 적힌 즐겨찾기를 더하고, 지금 찾을 수 없어 넣지 못한 개수를 돌려준다.
+  async function addFavorites(paths: string[], known: ConnectedRoot[]): Promise<number> {
+    const locations = paths.flatMap((path) => findLocation(path, known) ?? []);
+    if (!locations.length) return paths.length;
+    const { favorites: added } = await quickAccess("addFavorites", { locations });
+    setFavorites(added);
+    return paths.length - locations.filter((location) => added.some((item) => item.rootId === location.rootId && item.path === location.path)).length;
+  }
+
+  // 가져올 내용을 적용한다. 설정은 바로 바꾸고, 폴더를 차례로 연결한 뒤 즐겨찾기를 더한다.
+  async function importSettings(file: SettingsFile) {
+    settingsClose.current();
+    const before = { settings: currentSettings, savedSearches };
+    const notes = await applySettings(file);
+    setSavedSearches((previous) => mergeSearches(previous, file.savedSearches));
+    const connected = await connectFolders(file.folders);
+    if (connected.length < file.folders.length) notes.push(`폴더 ${file.folders.length - connected.length}개를 연결하지 못했습니다.`);
+    const missing = await addFavorites(file.favorites, [...roots, ...connected, ...places]).catch(() => file.favorites.length);
+    if (missing) notes.push(`지금 찾을 수 없는 즐겨찾기 ${missing}개는 넣지 않았습니다.`);
+    setToast({
+      message: ["설정을 가져왔습니다.", ...notes].join(" "),
+      error: notes.length > 0,
+      action: {
+        label: "되돌리기",
+        run: () => {
+          setSavedSearches(before.savedSearches);
+          void applySettings(before.settings).then((failed) => notify(["가져오기 전 설정으로 되돌렸습니다. 연결한 폴더와 즐겨찾기는 그대로 둡니다.", ...failed].join(" "), failed.length > 0));
+        },
+      },
+    });
+  }
+
+  // 첫 실행 준비: 부서에서 정한 폴더를 먼저, 문서·데스크톱·다운로드를 그다음으로 권한다. 부서에서 정한 화면 구성과 저장한 검색은 바로 넣는다.
+  const prepareFirstRun = useRef(async () => {});
+  prepareFirstRun.current = async () => {
+    const [company, usual] = await Promise.all([
+      readSettings(currentSettings).catch((cause) => { notify(cause instanceof Error ? cause.message : String(cause), true); return undefined; }),
+      client.request<FolderState[]>("suggestedRoots").catch(() => [] as FolderState[]),
+    ]);
+    const folders = (company?.folders ?? []).map((folder) => ({ ...folder, company: true }));
+    const list = [...folders, ...usual.filter((item) => !folders.some((folder) => folder.path === item.path))];
+    setSuggested(list);
+    setSuggestedPicked(list.filter((item) => item.found && !item.connected).map((item) => item.path));
+    if (!company) return;
+    for (const [key, value] of Object.entries(company.file.screen)) screen[key]?.[1](value);
+    setSavedSearches((previous) => mergeSearches(previous, company.file.savedSearches));
+    setFirstFavorites(company.file.favorites);
+  };
+  useEffect(() => {
+    if (!firstFavorites.length || modal === "folders" || scanning || bulkIndex) return;
+    setFirstFavorites([]);
+    void addFavorites(firstFavorites, allRoots).catch((cause) => notify(String(cause), true));
+  }, [firstFavorites, modal, scanning, bulkIndex, allRoots]);
+
+  // 저장한 검색 조건을 되살린다. 다른 PC에서 가져온 검색은 폴더 경로로 위치를 찾는다.
+  function runSavedSearch(saved: SavedSearch) {
+    const folder = saved.folder ? findLocation(saved.folder, roots) : undefined;
+    const known = (rootId?: string) => roots.some((root) => root.id === rootId);
+    setQuery(saved.query);
+    setMode(saved.mode);
+    setCategory(saved.category);
+    setScope(folder && !folder.path ? folder.rootId : known(saved.scope) ? saved.scope : "");
+    setWithin(folder?.path ? folder : known(saved.within?.rootId) ? saved.within : undefined);
+    setUnindexed(undefined);
+    setPeriod(normalizePeriod(saved.period));
+    setSearchContent(saved.searchContent === true);
+    setFullPath(saved.fullPath);
+    setCaseSensitive(saved.caseSensitive);
+    if (saved.columns) setSearchColumns(normalizeSearchColumns(saved.columns));
+    setSearchSort(normalizeTableSort(saved.sort));
+    if (saved.folder && !folder) notify(`연결하지 않은 폴더라 모든 폴더에서 찾습니다: ${saved.folder}`);
   }
 
   // 서버의 실제 폴더 목록을 선택 대화상자로 연다.
@@ -2095,24 +2203,7 @@ export default function App() {
               <button
                 className="sidebar-folder"
                 title={saved.query}
-                onClick={() => {
-                  setQuery(saved.query);
-                  setMode(saved.mode);
-                  setCategory(saved.category);
-                  setScope(
-                    roots.some((root) => root.id === saved.scope)
-                      ? saved.scope
-                      : "",
-                  );
-                  setWithin(saved.within && roots.some((root) => root.id === saved.within!.rootId) ? saved.within : undefined);
-                  setUnindexed(undefined);
-                  setPeriod(normalizePeriod(saved.period));
-                  setSearchContent(saved.searchContent === true);
-                  setFullPath(saved.fullPath);
-                  setCaseSensitive(saved.caseSensitive);
-                  if(saved.columns)setSearchColumns(normalizeSearchColumns(saved.columns));
-                  setSearchSort(normalizeTableSort(saved.sort));
-                }}
+                onClick={() => runSavedSearch(saved)}
               >
                 <Search size={13} />
                 <span>{saved.name}</span>
@@ -2835,13 +2926,14 @@ export default function App() {
                   자주 쓰는 폴더를 골라 바로 시작하거나, 아래의 폴더 연결 버튼으로
                   다른 폴더를 선택하세요.
                 </p>
-                {suggested.length > 0 && (
+                {!suggested && <p role="status">추천 폴더를 확인하고 있습니다…</p>}
+                {!!suggested?.length && (
                   <div className="suggested-roots" aria-label="추천 폴더">
                     {suggested.map((item) => (
                       <label key={item.path}>
                         <input
                           type="checkbox"
-                          disabled={item.connected}
+                          disabled={item.connected || !item.found}
                           checked={item.connected || suggestedPicked.includes(item.path)}
                           onChange={(event) =>
                             setSuggestedPicked((previous) =>
@@ -2853,13 +2945,7 @@ export default function App() {
                           <strong>{item.label}</strong>
                           <small title={item.path}>{item.path}</small>
                         </span>
-                        <small>
-                          {item.connected
-                            ? "연결됨"
-                            : item.estimate >= 50000
-                              ? "항목이 많아 수 분 걸릴 수 있음"
-                              : `상위 항목 약 ${item.estimate.toLocaleString()}개 · ${item.estimate > 20000 ? "1분 안팎" : "수 초"}`}
-                        </small>
+                        <small>{item.company && "부서 지정 · "}{folderNote(item)}</small>
                       </label>
                     ))}
                     <button
@@ -3241,6 +3327,7 @@ export default function App() {
               </button>
             </div>
             <label className="setting-row"><span><strong>파일 종류별 색상</strong><p>문서·이미지·코드·미디어·압축 파일을 색으로 구분합니다.</p></span><input type="checkbox" className="toggle" checked={fileColors} onChange={event=>setFileColors(event.target.checked)} /></label>
+            {isDesktop && <SettingsTransfer current={currentSettings} collect={() => collectSettings(currentSettings, roots.filter((root) => !root.demo), places, savedSearches, favorites)} defaultsFile={desktop?.defaultsFile} onImport={(file) => void importSettings(file)} notify={notify} />}
             <AboutPanel />
             <div className="info-note">
               <Zap size={16} />
@@ -3354,6 +3441,8 @@ export default function App() {
       {conflicts && <ConflictDialog items={conflicts.items} moving={conflicts.moving} onAnswer={conflicts.answer} />}
       {toast && (
         <div
+          ref={toastBox}
+          popover="manual"
           className={`toast ${toast.error ? "error" : ""}`}
           role={toast.error ? "alert" : "status"}
         >

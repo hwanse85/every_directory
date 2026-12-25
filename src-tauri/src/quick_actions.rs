@@ -276,9 +276,7 @@ pub fn open_with(engine: &Engine, location: &Location, app: Option<&str>, owner:
 
 // 선택한 항목을 ZIP으로 묶어 앱 데이터의 보내기 폴더에 만든다. 하루 지난 이전 파일은 지운다.
 pub fn zip_for_sending(engine: &Engine, locations: &[Location]) -> Result<PathBuf, String> {
-    if locations.is_empty() || locations.len() > 200 {
-        return Err("압축할 항목을 1~200개 선택해 주세요.".into());
-    }
+    crate::operations::check_count(locations.len())?;
     let sources = locations.iter().map(|location| engine.resolve(location)).collect::<Result<Vec<_>, _>>()?;
     let outbox = engine.data.join("outbox");
     std::fs::create_dir_all(&outbox).map_err(|e| e.to_string())?;

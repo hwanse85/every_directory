@@ -143,6 +143,16 @@ fn record_query(access: &mut QuickAccess, query: &str) {
     access.recent.truncate(20);
 }
 
+// 지금 있는 항목만 즐겨찾기에 더한다. 이미 담긴 항목은 그대로 둔다.
+fn add_favorites(engine: &Engine, access: &mut QuickAccess, values: &Value) {
+    for value in values.as_array().into_iter().flatten() {
+        let Ok(favorite) = item(engine, value.clone()) else { continue };
+        if access.favorites.len() < 200 && !access.favorites.iter().any(|f| f.root_id == favorite.root_id && f.path == favorite.path) {
+            access.favorites.push(favorite);
+        }
+    }
+}
+
 // 저장값이 손상된 경우 원본을 보존하고 명확한 오류를 반환한다.
 fn read(engine: &Engine) -> Result<QuickAccess, String> {
     let path = engine.data.join("quick-access.json");
@@ -164,19 +174,7 @@ pub fn request(engine: &Engine, payload: Value) -> Result<Value, String> {
         "snapshot" => {}
         "migrate" => {
             if !access.initialized {
-                if let Some(favorites) = payload["favorites"].as_array() {
-                    for value in favorites.iter().take(200) {
-                        if let Ok(favorite) = item(engine, value.clone()) {
-                            if !access
-                                .favorites
-                                .iter()
-                                .any(|f| f.root_id == favorite.root_id && f.path == favorite.path)
-                            {
-                                access.favorites.push(favorite);
-                            }
-                        }
-                    }
-                }
+                add_favorites(engine, &mut access, &payload["favorites"]);
                 if let Some(recent) = payload["recent"].as_array() {
                     for query in recent.iter().take(20).rev().filter_map(Value::as_str) {
                         record_query(&mut access, query);
@@ -185,6 +183,7 @@ pub fn request(engine: &Engine, payload: Value) -> Result<Value, String> {
                 access.initialized = true;
             }
         }
+        "addFavorites" => add_favorites(engine, &mut access, &payload["locations"]),
         "favorite" => {
             let location: Location =
                 serde_json::from_value(payload["location"].clone()).map_err(|e| e.to_string())?;

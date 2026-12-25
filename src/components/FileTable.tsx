@@ -382,6 +382,12 @@ export function FileTable({
     return String(value || "—");
   }
 
+  // 끌어 옮길 항목. 고른 항목을 끌면 고른 것을 모두, 아니면 그 항목 하나만 옮긴다.
+  function draggedFiles(entry: FileEntry) {
+    const chosen = new Set(selectedIds);
+    return (chosen.has(entry.id) ? entries.filter((item) => chosen.has(item.id)) : [entry]).map(({ rootId, path }) => ({ rootId, path }));
+  }
+
   // Ctrl 또는 Command는 토글하고 Shift는 마지막 선택부터 범위를 선택한다.
   function selectEntry(entry: FileEntry, toggle = false, range = false): void {
     onSelect(entry,toggle||range);
@@ -614,26 +620,14 @@ export function FileTable({
                   }
                 }}
                 draggable={!isDesktop && renamingId !== entry.id}
-                onPointerDown={isDesktop ? (event) => {
-                  const dragged = selectedIds?.includes(entry.id)
-                    ? entries.filter((item) => selectedIds.includes(item.id)) : [entry];
-                  startFileDrag(event, dragged.map(({rootId, path}) => ({rootId, path})));
-                } : undefined}
+                onPointerDown={isDesktop ? (event) => startFileDrag(event, draggedFiles(entry)) : undefined}
                 onDragStart={(e) => {
                   if (isDesktop) { e.preventDefault(); return; }
                   e.dataTransfer.setData(
                     "application/x-ed-entry",
                     JSON.stringify(entry),
                   );
-                  const dragged = selectedIds?.includes(entry.id)
-                    ? entries.filter((item) => selectedIds.includes(item.id))
-                    : [entry];
-                  e.dataTransfer.setData(
-                    "application/x-ed-files",
-                    JSON.stringify(
-                      dragged.map(({ rootId, path }) => ({ rootId, path })),
-                    ),
-                  );
+                  e.dataTransfer.setData("application/x-ed-files", JSON.stringify(draggedFiles(entry)));
                   e.dataTransfer.effectAllowed = "copyMove";
                 }}
               >

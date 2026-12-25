@@ -144,5 +144,49 @@
     verify("건너뛰기는 두 폴더를 그대로 둠", same(await list("충돌/받은 폴더"), ["기존.txt", "보고서 (1).txt", "보고서.txt"]) && (await content("충돌/받은 폴더/보고서.txt")) === "예전 내용");
   });
 
+  await section("많은 파일을 한꺼번에", async () => {
+    const [from, to] = ["많은 파일", "많은 파일 받을 곳"];
+    const count = async (folder) => (await list(folder)).length;
+    // 작업을 시작하고 디스크가 바뀔 때까지 걸린 시간을 잰다.
+    async function timed(start, done, label) {
+      const began = performance.now();
+      await start();
+      await until(done, label, 30000);
+      return `${((performance.now() - began) / 1000).toFixed(1)}초`;
+    }
+    const undo = () => key(document.body, "z", command);
+    await go(to, "안내.txt", 2);
+    await go(from, "IMG_0001.txt", 1);
+    await select("IMG_0001.txt", 1);
+    key(document.activeElement, "a", command);
+    await until(() => kit.pane(1).querySelector(".selection-count")?.textContent.includes("1,200개 선택"), "모두 선택");
+    key(document.activeElement, "F5");
+    const start = await until(() => dialog()?.querySelector(".button.primary:not(:disabled)"), "복사 확인 창");
+    const copied = await timed(() => start.click(), async () => (await count(to)) === 1201, "1,200개 복사");
+    await until(() => !dialog() && toast()?.querySelector(".toast-action"), "복사 끝");
+    const back = await timed(undo, async () => (await count(to)) === 1, "복사 되돌리기");
+    verify(`1,200개를 한 번에 복사하고 되돌림(복사 ${copied}, 되돌리기 ${back})`, true);
+    // 바뀐 뒤에도 고른 항목이 그대로 남아 이어서 작업할 수 있어야 한다.
+    await until(() => kit.pane(1).querySelector(".selection-count")?.textContent.includes("1,200개 선택"), "선택 유지");
+    await menu("IMG_0001.txt", "일괄 이름 변경");
+    const prefix = await until(() => document.querySelector('[aria-label="이름 접두사"]'), "일괄 이름 창");
+    const shown = await timed(() => set(prefix, "현장_"), () => document.querySelector(".rename-preview")?.textContent.includes("현장_IMG_0001"), "일괄 미리보기");
+    const apply = await until(() => dialog().querySelector(".button.primary:not(:disabled)"), "적용 단추");
+    const renamed = await timed(() => apply.click(), async () => (await list(from)).every((name) => name.startsWith("현장_")), "1,200개 이름 변경");
+    await until(() => !dialog() && find("현장_IMG_0001.txt", 1), "바뀐 목록");
+    await timed(undo, async () => (await list(from)).every((name) => name.startsWith("IMG_")), "이름 되돌리기");
+    verify(`1,200개 이름을 한 번에 바꾸고 되돌림(미리보기 ${shown}, 적용 ${renamed})`, true);
+    await until(() => find("IMG_0001.txt", 1), "되돌린 목록");
+    await select("IMG_0001.txt", 1);
+    key(document.activeElement, "a", command);
+    await until(() => kit.pane(1).querySelector(".selection-count")?.textContent.includes("1,200개 선택"), "다시 모두 선택");
+    key(document.activeElement, "Delete");
+    const confirm = await until(() => dialog()?.querySelector(".button.danger"), "삭제 확인");
+    const removed = await timed(() => confirm.click(), async () => (await count(from)) === 0, "1,200개 삭제");
+    await until(() => !dialog() && toast()?.querySelector(".toast-action"), "삭제 끝");
+    const restored = await timed(undo, async () => (await count(from)) === 1200, "삭제 되돌리기");
+    verify(`1,200개를 한 번에 지우고 되돌림(삭제 ${removed}, 되돌리기 ${restored})`, true);
+  });
+
   await kit.finish();
 })();

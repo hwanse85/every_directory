@@ -77,3 +77,13 @@ mark { background:#ffe082; color:#302300; border-radius:2px; padding:0 1px; }
 [data-theme="dark"] .clipboard-list>button[data-kind="files"] .clip-kind { background:#43361a; color:#ffd27a; }
 [data-theme="dark"] .clipboard-preview img { background:repeating-conic-gradient(#333 0 25%,#444 0 50%) 0 0/16px 16px; }
 @media(max-width:650px) { .clipboard-workspace { grid-template-columns:1fr; height:52vh; } .clipboard-list { max-height:30vh; border-right:0; border-bottom:1px solid var(--fl-stroke,#e5e5e5); } .advanced-preferences .setting-row { gap:12px; flex-wrap:wrap; } }
+
+/* 설정 옮기기: 내보내거나 가져올 내용 고르기 */
+.settings-transfer-buttons { display:flex; flex-wrap:wrap; justify-content:flex-end; gap:8px; }
+.settings-picker fieldset { margin:0 0 16px; padding:0; border:0; }
+.settings-picker legend { width:100%; padding:0 0 6px; font-size:12px; font-weight:600; border-bottom:1px solid var(--border); }
+.settings-picker label { display:flex; align-items:center; gap:8px; min-width:0; padding:6px 0; font-size:12px; }
+.settings-picker fieldset > label { display:grid; grid-template-columns:auto minmax(0,2fr) minmax(0,3fr); }
+.settings-picker fieldset > label.disabled { opacity:.65; }
+.settings-picker strong { font-weight:500; overflow-wrap:anywhere; }
+.settings-picker small { color:var(--fg-soft); font-weight:400; overflow-wrap:anywhere; }

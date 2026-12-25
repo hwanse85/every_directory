@@ -1,6 +1,6 @@
 // 파일 작업 되돌리기와 다시 실행. 앱을 켜 둔 동안 이 앱에서 한 최근 작업만 기억한다.
 use crate::{
-    operations::relocate,
+    operations::{protect, relocate},
     store::Engine,
     trash::{self, Kept},
 };
@@ -101,7 +101,7 @@ fn revert(engine: &Engine, change: &Change) -> Result<Change, String> {
         }
         // 비어 있는 폴더는 휴지통에 쌓지 않고 바로 지운다. 안에 무엇이든 있으면 지워지지 않는다.
         Change::Created(path) if path.is_dir() && fs::remove_dir(path).is_ok() => Ok(Change::Removed(path.clone())),
-        Change::Created(path) => Ok(Change::Trashed(trash::put(engine, path, false)?)),
+        Change::Created(path) => Ok(Change::Trashed(trash::put(engine, path)?)),
         Change::Trashed(kept) => {
             trash::restore(kept)?;
             Ok(Change::Created(kept.original.clone()))
@@ -128,6 +128,12 @@ fn gone(change: &Change) -> bool {
 pub fn run(engine: &Engine, back: bool, log: &mut Log) -> Result<Value, String> {
     let step = engine.history.lock().unwrap().list(back).pop();
     let Step { label, mut changes } = step.ok_or(if back { "되돌릴 작업이 없습니다." } else { "다시 실행할 작업이 없습니다." })?;
+    // 만든 폴더를 그 뒤에 연결했다면 지우지 않는다.
+    let created: Vec<PathBuf> = changes.iter().filter_map(|change| if let Change::Created(path) = change { Some(path.clone()) } else { None }).collect();
+    if let Err(error) = protect(engine, &created) {
+        engine.history.lock().unwrap().list(back).push(Step { label, changes });
+        return Err(error);
+    }
     let mut done = vec![];
     while let Some(change) = changes.pop() {
         match revert(engine, &change) {

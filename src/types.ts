@@ -326,3 +326,21 @@ export interface DocumentContent {
   truncated: boolean;
   editor?: string | null;
 }
+
+// 이름을 붙여 저장한 검색 조건. 다른 PC에서 가져온 것은 폴더 번호 대신 folder에 폴더 경로를 적는다.
+export interface SavedSearch {
+  id: string;
+  name: string;
+  query: string;
+  mode: SearchMode;
+  category: FileCategory;
+  scope: string;
+  fullPath: boolean;
+  caseSensitive: boolean;
+  columns?: string[];
+  sort?: TableSort;
+  within?: Location;
+  folder?: string;
+  period?: import("./searchConditions").SearchPeriod;
+  searchContent?: boolean;
+}

@@ -1,8 +1,8 @@
 // 휴지통. 연결 폴더의 항목은 그 폴더 안 앱 휴지통에, 색인하지 않은 위치의 항목은 운영체제 휴지통에 보관한다.
 use crate::{
     model::{Root, TrashItem},
-    operations::{move_unused, protect},
-    store::{now, write_json, Engine},
+    operations::move_unused,
+    store::{now, Engine},
 };
 use std::{
     fs,
@@ -39,11 +39,11 @@ fn root_of(engine: &Engine, path: &Path) -> Option<Root> {
     engine.roots().into_iter().filter(|root| path.starts_with(&root.absolute_path)).max_by_key(|root| root.absolute_path.len())
 }
 
-// 항목을 휴지통으로 옮긴다. system이면 연결 폴더 안이라도 운영체제 휴지통을 쓴다.
-pub fn put(engine: &Engine, path: &Path, system: bool) -> Result<Kept, String> {
-    protect(engine, path)?;
-    let Some(root) = root_of(engine, path).filter(|_| !system) else {
-        return put_system(path);
+// 항목을 휴지통으로 옮긴다. 폴더를 버릴 때는 먼저 operations::protect로 연결 폴더가 들어 있지 않은지 확인한다.
+pub fn put(engine: &Engine, path: &Path) -> Result<Kept, String> {
+    let Some(root) = root_of(engine, path) else {
+        let (mut kept, result) = put_system(&[path.into()]);
+        return result.and_then(|()| kept.pop().ok_or_else(|| "휴지통으로 옮기지 못했습니다.".into()));
     };
     let directory = folder(Path::new(&root.absolute_path))?;
     let relative = path.strip_prefix(&root.absolute_path).map_err(|e| e.to_string())?;
@@ -55,9 +55,9 @@ pub fn put(engine: &Engine, path: &Path, system: bool) -> Result<Kept, String> {
         name: path.file_name().ok_or("파일명이 없습니다.")?.to_string_lossy().into_owned(),
         deleted_at: now(),
     };
-    // 복구 정보를 먼저 기록한 다음 원본을 옮긴다.
+    // 복구 정보를 먼저 기록한 다음 원본을 옮긴다. 파일마다 디스크 동기화를 기다리면 수백 개를 지울 때 몇 초씩 걸린다.
     let record = directory.join(format!("{id}.json"));
-    write_json(&record, &item)?;
+    fs::write(&record, serde_json::to_vec(&item).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     let stored = directory.join(&id);
     if let Err(error) = move_unused(path, &stored) {
         let _ = fs::remove_file(&record);
@@ -128,44 +128,54 @@ pub fn list(engine: &Engine) -> Result<Vec<TrashItem>, String> {
     Ok(result)
 }
 
-// 운영체제 휴지통으로 옮기고 휴지통 안의 실제 위치를 돌려준다.
+// 여러 항목을 운영체제 휴지통으로 옮긴다. 중간에 멈추면 이미 옮긴 항목과 이유를 함께 돌려준다.
 #[cfg(target_os = "macos")]
-fn put_system(path: &Path) -> Result<Kept, String> {
+pub fn put_system(paths: &[PathBuf]) -> (Vec<Kept>, Result<(), String>) {
     use objc2_foundation::{NSFileManager, NSString, NSURL};
-    let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
-    let mut stored = None;
-    NSFileManager::defaultManager()
-        .trashItemAtURL_resultingItemURL_error(&url, Some(&mut stored))
-        .map_err(|error| format!("휴지통으로 옮기지 못했습니다: {}", error.localizedDescription()))?;
-    let stored = stored.and_then(|url| url.path()).map(|path| PathBuf::from(path.to_string()));
-    Ok(Kept { original: path.into(), stored: stored.unwrap_or_default(), record: None, item: None })
+    let mut kept = vec![];
+    for path in paths {
+        let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+        let mut stored = None;
+        if let Err(error) = NSFileManager::defaultManager().trashItemAtURL_resultingItemURL_error(&url, Some(&mut stored)) {
+            return (kept, Err(format!("휴지통으로 옮기지 못했습니다: {}", error.localizedDescription())));
+        }
+        let stored = stored.and_then(|url| url.path()).map(|path| PathBuf::from(path.to_string()));
+        kept.push(Kept { original: path.clone(), stored: stored.unwrap_or_default(), record: None, item: None });
+    }
+    (kept, Ok(()))
 }
 
 #[cfg(windows)]
-fn put_system(path: &Path) -> Result<Kept, String> {
-    use std::os::windows::ffi::OsStrExt;
+pub fn put_system(paths: &[PathBuf]) -> (Vec<Kept>, Result<(), String>) {
     use windows_sys::Win32::UI::Shell::{SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING, FO_DELETE, SHFILEOPSTRUCTW};
-    // \\?\ 접두사는 셸 작업이 받지 않으므로 떼고, 목록 끝을 두 번의 0으로 표시한다.
-    let plain = crate::file_clipboard::path_text(path);
-    let mut wide: Vec<u16> = std::ffi::OsStr::new(&plain).encode_wide().collect();
-    wide.extend([0, 0]);
+    // \\?\ 접두사는 셸 작업이 받지 않으므로 떼고, 경로마다 0을 붙이고 목록 끝에 0을 하나 더 붙인다.
+    let plain: Vec<String> = paths.iter().map(|path| crate::file_clipboard::path_text(path)).collect();
+    let wide: Vec<u16> = plain.iter().flat_map(|path| path.encode_utf16().chain([0])).chain([0]).collect();
     let started = std::time::SystemTime::now() - std::time::Duration::from_secs(5);
     let mut operation: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
     operation.wFunc = FO_DELETE;
     operation.pFrom = wide.as_ptr();
     // 휴지통이 없는 네트워크 드라이브에서는 묻지 않고 영구 삭제하지 않도록 Windows가 먼저 확인을 받게 한다.
     operation.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOF_NOERRORUI | FOF_SILENT) as u16;
-    let result = unsafe { SHFileOperationW(&mut operation) };
-    if result != 0 || operation.fAnyOperationsAborted != 0 {
-        return Err(format!("휴지통으로 옮기지 못했습니다(오류 {result})."));
-    }
-    let (record, stored) = recycled(&plain, started).map_or((None, PathBuf::new()), |(record, stored)| (Some(record), stored));
-    Ok(Kept { original: path.into(), stored, record, item: None })
+    let code = unsafe { SHFileOperationW(&mut operation) };
+    let result = if code != 0 || operation.fAnyOperationsAborted != 0 { Err(format!("휴지통으로 옮기지 못했습니다(오류 {code}).")) } else { Ok(()) };
+    // 중간에 멈췄어도 이미 옮겨진 항목은 되돌릴 수 있게 찾아 둔다.
+    let mut found = recycled(&plain, started);
+    let kept = paths
+        .iter()
+        .zip(&plain)
+        .filter(|(path, _)| fs::symlink_metadata(path).is_err())
+        .map(|(path, plain)| {
+            let (record, stored) = found.remove(&plain.to_lowercase()).map_or((None, PathBuf::new()), |(_, record, stored)| (Some(record), stored));
+            Kept { original: path.clone(), stored, record, item: None }
+        })
+        .collect();
+    (kept, result)
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
-fn put_system(path: &Path) -> Result<Kept, String> {
-    Err(format!("이 운영체제에서는 휴지통을 쓸 수 없습니다: {}", path.display()))
+pub fn put_system(_paths: &[PathBuf]) -> (Vec<Kept>, Result<(), String>) {
+    (vec![], Err("이 운영체제에서는 휴지통을 쓸 수 없습니다.".into()))
 }
 
 // 휴지통 기록 파일($I…)에서 원래 경로를 읽는다. 버전 1은 260자 고정, 버전 2는 길이가 앞에 있다.
@@ -180,25 +190,27 @@ fn recycled_path(bytes: &[u8]) -> Option<String> {
     String::from_utf16(&text).ok()
 }
 
-// 방금 버린 항목의 기록($I…)과 실제 파일($R…)을 드라이브 휴지통에서 찾는다.
+// 방금 버린 항목의 기록($I…)과 실제 파일($R…)을 드라이브 휴지통에서 한 번에 찾는다: 소문자 원래 경로 → (버린 시각, 기록, 실제 파일)
 #[cfg(windows)]
-fn recycled(plain: &str, started: std::time::SystemTime) -> Option<(PathBuf, PathBuf)> {
-    let drive = Path::new(plain).ancestors().last()?;
-    let mut found: Option<(std::time::SystemTime, PathBuf, PathBuf)> = None;
+fn recycled(paths: &[String], started: std::time::SystemTime) -> std::collections::HashMap<String, (std::time::SystemTime, PathBuf, PathBuf)> {
+    use std::collections::{HashMap, HashSet};
+    let wanted: HashSet<String> = paths.iter().map(|path| path.to_lowercase()).collect();
+    let drives: HashSet<&Path> = paths.iter().filter_map(|path| Path::new(path).ancestors().last()).collect();
+    let mut found: HashMap<String, (std::time::SystemTime, PathBuf, PathBuf)> = HashMap::new();
     // 다른 사용자의 휴지통은 열리지 않으므로 건너뛴다.
-    for user in fs::read_dir(drive.join("$Recycle.Bin")).ok()?.flatten() {
+    for user in drives.into_iter().flat_map(|drive| fs::read_dir(drive.join("$Recycle.Bin"))).flatten().flatten() {
         for item in fs::read_dir(user.path()).into_iter().flatten().flatten() {
             let name = item.file_name().to_string_lossy().into_owned();
             let Some(rest) = name.strip_prefix("$I") else { continue };
             let Some(time) = item.metadata().ok().and_then(|metadata| metadata.modified().ok()).filter(|time| *time >= started) else { continue };
+            let Some(path) = fs::read(item.path()).ok().and_then(|bytes| recycled_path(&bytes)).map(|path| path.to_lowercase()).filter(|path| wanted.contains(path)) else { continue };
             let stored = user.path().join(format!("$R{rest}"));
-            let same = fs::read(item.path()).ok().and_then(|bytes| recycled_path(&bytes)).is_some_and(|path| path.to_lowercase() == plain.to_lowercase());
-            if same && stored.exists() && found.as_ref().is_none_or(|(last, ..)| time >= *last) {
-                found = Some((time, item.path(), stored));
+            if stored.exists() && found.get(&path).is_none_or(|(last, ..)| time >= *last) {
+                found.insert(path, (time, item.path(), stored));
             }
         }
     }
-    found.map(|(_, record, stored)| (record, stored))
+    found
 }
 
 #[cfg(test)]

@@ -671,10 +671,6 @@ impl Index {
                     stopped.store(true, Atomic::Relaxed);
                     break;
                 }
-                if Instant::now() > deadline {
-                    partial.store(true, Atomic::Relaxed);
-                    break;
-                }
                 let records = &part.table.records[*first..(first + CHUNK).min(part.table.records.len())];
                 for (i, record) in records.iter().enumerate().filter(|(_, record)| scan.possible(part, record)) {
                     examined += 1;
@@ -685,6 +681,11 @@ impl Index {
                 }
                 if hits.len() > end + 4 * CHUNK {
                     keep(&mut hits);
+                }
+                // 묶음을 다 본 뒤에 시간을 확인한다. 먼저 확인하면 바쁜 PC에서 준비만 하다가 0건으로 끝난다.
+                if Instant::now() > deadline && next.load(Atomic::Relaxed) < chunks.len() {
+                    partial.store(true, Atomic::Relaxed);
+                    break;
                 }
             }
             scanned.fetch_add(examined, Atomic::Relaxed);
@@ -770,4 +771,28 @@ fn snippet(text: &str, words: &[&str]) -> Option<String> {
     let from = if from == 0 { 0 } else { text[from..at].find(' ').map_or(from, |space| from + space + 1) };
     let to = text[at..].char_indices().nth(90).map_or(text.len(), |(i, _)| at + i);
     Some(format!("{}{}{}", if from > 0 { "…" } else { "" }, &text[from..to], if to < text.len() { "…" } else { "" }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    // 이름만 다른 파일 여러 개로 색인을 만든다.
+    fn index(count: usize) -> Index {
+        let mut index = Index::default();
+        index.replace((0..count).map(|i| serde_json::from_value(json!({"id":format!("r:보고 {i}.txt"),"rootId":"r","name":format!("보고 {i}.txt"),"path":format!("보고 {i}.txt"),"parent":"","kind":"file","extension":"txt","modified":1})).unwrap()).collect());
+        index
+    }
+
+    // 바쁜 PC에서 시간이 이미 지났어도 맡은 묶음은 훑는다. 다 보지 못했을 때만 일부 결과라고 알린다.
+    #[test]
+    fn a_late_search_still_returns_results() {
+        let options: SearchOptions = serde_json::from_value(json!({"query":"보고"})).unwrap();
+        for (count, partial) in [(300, false), (CHUNK, false), (PARALLEL * 4, true)] {
+            let result = index(count).search_once(&options, None, &|| false, Duration::ZERO, &HashMap::new()).unwrap();
+            assert_eq!(result.partial, partial, "{count}개");
+            assert!(result.total >= count.min(CHUNK), "{count}개 중 {}개", result.total);
+        }
+    }
 }

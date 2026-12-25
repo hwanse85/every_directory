@@ -83,6 +83,8 @@ export interface DesktopStatus {
   autoStartError?: string;
   startInTray: boolean;
   defaultSearchMode: import("./types").SearchMode;
+  // 부서 기본 설정 파일이 있으면 그 경로
+  defaultsFile?: string | null;
 }
 
 // 트레이 상태와 백그라운드 실행 설정을 네이티브 창 제어에 연결한다.

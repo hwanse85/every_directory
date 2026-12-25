@@ -667,25 +667,21 @@ impl Engine {
         let mut gathered = vec![];
         for root in self.roots() {
             let base = Path::new(&root.absolute_path);
-            let relevant: Vec<_> = paths
+            let mut changed: Vec<PathBuf> = paths
                 .iter()
                 .filter(|p| p.starts_with(base) && !excluded(p, &self.data)&&!user_excluded(&root,p))
+                .cloned()
                 .collect();
-            if relevant.is_empty() {
+            if changed.is_empty() {
                 continue;
             }
-            let mut changed = vec![];
-            for path in relevant {
-                if changed.iter().any(|p: &PathBuf| path.starts_with(p)) {
-                    continue;
-                }
-                changed.retain(|p| !p.starts_with(path));
-                changed.push(path.clone());
-            }
+            // 폴더 안의 경로는 그 폴더 바로 뒤에 놓이므로, 앞 경로에 든 것을 빼면 바깥쪽 경로만 남는다.
+            changed.sort_unstable();
+            changed.dedup_by(|path, outer| path.starts_with(outer));
             let relative = |path: &Path| path.strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/");
             let mut relatives = vec![];
             let mut table = Table::new(root.clone());
-            let mut read: Vec<PathBuf> = vec![];
+            let mut read = HashSet::new();
             for path in changed {
                 relatives.push(relative(&path));
                 if !fs::symlink_metadata(&path).is_ok_and(|metadata| !metadata.file_type().is_symlink()) {
@@ -693,10 +689,9 @@ impl Engine {
                 }
                 // 대소문자나 한글 표기만 바꾼 뒤에는 옛 이름으로도 파일이 열린다. 디스크에 적힌 이름으로 읽는다.
                 let real = crate::volumes::real_path(&path).ok().and_then(|real| real.file_name().map(|name| path.with_file_name(name))).unwrap_or(path);
-                if !read.contains(&real) {
+                if read.insert(real.clone()) {
                     relatives.push(relative(&real));
                     self.collect(&mut table, &real);
-                    read.push(real);
                 }
             }
             gathered.push((relatives, table));

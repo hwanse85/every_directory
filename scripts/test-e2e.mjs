@@ -8,10 +8,10 @@ import {
 } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
-import { prepare, suggestedFolders } from "./e2e-fixtures.mjs";
+import { companyDefaults, prepare, suggestedFolders } from "./e2e-fixtures.mjs";
 const suite = process.argv[2] ?? "search";
 // macOS(WKWebView)에서는 플랫폼 공용 스위트만 실행한다. shell-new·history-monitor·windows는 Windows 셸·클립보드 감시를 검증한다.
-const macSuites = ["ux", "quick", "empty", "desktop", "audit", "portable", "search", "explorer", "history", "layout", "columns", "tree", "actions", "grid", "clipboard", "drag", "transfer", "undo", "documents", "find", "work"];
+const macSuites = ["ux", "quick", "empty", "desktop", "audit", "portable", "search", "explorer", "history", "layout", "columns", "tree", "actions", "grid", "clipboard", "drag", "transfer", "undo", "documents", "find", "work", "company"];
 if (process.platform !== "win32" && !(process.platform === "darwin" && macSuites.includes(suite)))
   throw new Error(`Windows WebView2에서 실행하세요. macOS에서는 ${macSuites.join(", ")} 스위트를 지원합니다.`);
 const mac = process.platform === "darwin";
@@ -68,7 +68,7 @@ if(suite==="portable")await writeFile(path.join(temp,"portable.flag"),"portable 
 await prepare(root, suite);
 // 기존 검사는 검색 결과 선택 시 탐색창이 따라가는 흐름을 쓰므로 켜 두고, ux는 실제 기본값(꺼짐)부터 검증한다.
 // search는 본문 검색(content:)도 켜서 확인한다.
-if(!["ux","portable","empty"].includes(suite)){await mkdir(data,{recursive:true});await writeFile(path.join(data,"preferences.json"),JSON.stringify({followSearchSelection:true,...(suite==="search"?{contentSearch:true}:{})}));}
+if(!["ux","portable","empty","company"].includes(suite)){await mkdir(data,{recursive:true});await writeFile(path.join(data,"preferences.json"),JSON.stringify({followSearchSelection:true,...(suite==="search"?{contentSearch:true}:{})}));}
 const env = {
   ...process.env,
   EVERY_DIRECTORY_DATA: data,
@@ -94,12 +94,20 @@ if (["quick", "search"].includes(suite)) {
 }
 if(suite==="history-monitor")env.EVERY_DIRECTORY_TEST_CLIPBOARD_MONITOR="1";
 if (suite === "windows") env.EVERY_DIRECTORY_WINDOWS_UI = "1";
-if (suite === "empty") {
+if (["empty", "company"].includes(suite)) {
   // 첫 실행 추천 폴더는 사용자 폴더 대신 검증용 임시 폴더를 쓴다.
-  env.EVERY_DIRECTORY_SUGGESTED_ROOTS = (await suggestedFolders(path.join(temp, "추천"))).join(path.delimiter);
+  const suggested = await suggestedFolders(path.join(temp, "추천"));
+  env.EVERY_DIRECTORY_SUGGESTED_ROOTS = (suite === "empty" ? suggested : suggested.slice(0, 1)).join(path.delimiter);
   delete env.EVERY_DIRECTORY_SMOKE_ROOT;
+}
+if (suite === "empty") {
   delete env.EVERY_DIRECTORY_SKIP_SMOKE;
   env.EVERY_DIRECTORY_SMOKE_EMPTY = "1";
+}
+// 부서 기본 설정: 시험 폴더를 부서 공유 폴더로 삼는 설정 파일을 앱에 알려 준다.
+if (suite === "company") {
+  env.EVERY_DIRECTORY_DEFAULTS = path.join(temp, "every-directory-defaults.json");
+  await writeFile(env.EVERY_DIRECTORY_DEFAULTS, JSON.stringify(companyDefaults(root)));
 }
 if (!process.argv.includes("--no-build")) {
   const build = spawn(
@@ -149,6 +157,12 @@ try {
       const v = JSON.parse(
         await readFile(path.join(data, "smoke-report.json"), "utf8"),
       );
+      // 앱 밖의 다른 프로그램이 파일을 만드는 상황: 화면이 부탁한 파일을 여기서 만든다.
+      if (v.stage === "outside") {
+        await writeFile(v.path, v.content);
+        await writeFile(path.join(data, "smoke-report.json"), JSON.stringify({ stage: "running" }));
+        continue;
+      }
       if (v.finished || v.stage === "complete" || v.stage?.endsWith("failed")) {
         if(["history","portable"].includes(suite)&&v.restart&&!beforeRestart){
           beforeRestart=v;

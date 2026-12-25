@@ -8,7 +8,7 @@ window.edKit = (suite) => {
   // 엔진에 직접 요청한다. 화면 조작의 결과를 디스크에서 확인할 때 쓴다.
   const request = (kind, payload = {}) => invoke("ed_request", { kind, payload });
   const pause = (ms = 60) => new Promise((resolve) => setTimeout(resolve, ms));
-  // 조건이 맞을 때까지 기다린다. 화면에 보이는 알림도 실패 이유에 남긴다.
+  // 조건이 맞을 때까지 기다린다. 화면에 보이는 알림·메뉴와 고른 항목도 실패 이유에 남긴다.
   async function until(check, label, ms = 10000) {
     const end = Date.now() + ms;
     while (Date.now() < end) {
@@ -16,7 +16,8 @@ window.edKit = (suite) => {
       if (value) return value;
       await pause(40);
     }
-    throw new Error(`시간 초과: ${label} · 알림 ${document.querySelector(".toast")?.textContent ?? "없음"}`);
+    const text = (selector) => [...document.querySelectorAll(selector)].map((item) => item.textContent).join(" / ").slice(0, 300) || "없음";
+    throw new Error(`시간 초과: ${label} · 알림 ${text(".toast")} · 메뉴 ${text('[role="menu"]')} · 선택 ${text(".file-row.selected .file-name")}`);
   }
   function verify(name, condition, detail) {
     if (!condition) throw new Error(`검증 실패: ${name}${detail === undefined ? "" : ` · ${JSON.stringify(detail)}`}`);
@@ -35,7 +36,8 @@ window.edKit = (suite) => {
   const pane = (number) => document.querySelector(number ? `.explorer-pane[aria-label="탐색창 ${number}"]` : ".explorer-pane.active");
   const rows = (number) => [...pane(number).querySelectorAll(".file-row")];
   const find = (name, number) => rows(number).find((row) => row.title.split(/[\\/]/).pop() === name);
-  const dialog = () => document.querySelector("dialog[open]");
+  // 맨 위에 열린 창
+  const dialog = () => [...document.querySelectorAll("dialog[open]")].at(-1);
   // 글자나 이름표가 같은 단추를 찾는다.
   const button = (text, within = dialog() ?? document) => [...within.querySelectorAll("button")].find((item) => !item.disabled && (item.textContent.trim() === text || item.getAttribute("aria-label") === text));
   const press = async (text, within) => (await until(() => button(text, typeof within === "function" ? within() : within), `단추 ${text}`)).click();
@@ -49,14 +51,17 @@ window.edKit = (suite) => {
     const separator = base.includes("\\") ? "\\" : "/";
     return [base, ...path.split("/").filter(Boolean)].join(separator);
   }
-  // 주소 입력으로 폴더를 열고 expected 파일이 보일 때까지 기다린다.
+  // 폴더 경로의 표기(구분 기호·끝 기호·자모)를 맞춘다.
+  const folder = (path) => path.split(/[\\/]/).filter(Boolean).join("/").normalize();
+  // 주소 입력으로 폴더를 열고, 그 폴더의 expected 파일이 보일 때까지 기다린다. 이전 폴더에 있는 같은 이름의 파일과 헷갈리지 않는다.
   async function go(path, expected, number = 1) {
+    const target = path.startsWith("/") || /^[A-Z]:/i.test(path) ? path : absolute(path);
     pane(number).querySelector(".breadcrumbs").dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
     const address = await until(() => pane(number).querySelector(".address-form input"), "주소 입력칸");
-    set(address, path.startsWith("/") || /^[A-Z]:/i.test(path) ? path : absolute(path));
+    set(address, target);
     await pause();
     pane(number).querySelector(".address-form").requestSubmit();
-    if (expected) await until(() => find(expected, number), `${path || "맨 위 폴더"}에서 ${expected} 표시`);
+    if (expected) await until(() => { const row = find(expected, number); return row && folder(row.title) === folder(`${target}/${expected}`); }, `${path || "맨 위 폴더"}에서 ${expected} 표시`);
     await until(() => !pane(number).querySelector('[aria-label="추가 파일 도구"]').disabled, "목록 준비");
   }
   // 목록에서 파일을 고르고 초점을 둔다. 여러 개면 Ctrl/⌘로 더한다.
@@ -83,6 +88,15 @@ window.edKit = (suite) => {
     }
   }
   const toast = () => document.querySelector(".toast");
+  // 운영체제의 저장 창을 한 번 대신해 정한 경로로 답한다.
+  function answerSave(path) {
+    const original = window.fetch;
+    window.fetch = (url, options) => {
+      if (!decodeURIComponent(String(url)).includes("plugin:dialog|save")) return original(url, options);
+      window.fetch = original;
+      return Promise.resolve(new Response(JSON.stringify(path), { headers: { "Tauri-Response": "ok", "content-type": "application/json" } }));
+    };
+  }
   // 화면을 밝은 모양과 어두운 모양 그림으로 남긴다. EVERY_DIRECTORY_SHOTS 폴더를 지정했을 때만 동작한다.
   async function shot(name) {
     if (!(await request("smokeShot", { name: `${suite}-${name}` }))) return;
@@ -114,5 +128,5 @@ window.edKit = (suite) => {
     report.finished = new Date().toISOString();
     await request("smokeReport", report);
   }
-  return { invoke, request, report, pause, until, verify, set, key, mac, command, pane, rows, find, dialog, button, press, list, operation, content, plain, absolute, go, select, menu, toast, shot, section, start, finish, root: () => root };
+  return { invoke, request, report, pause, until, verify, set, key, mac, command, pane, rows, find, dialog, button, press, list, operation, content, plain, absolute, go, select, menu, toast, answerSave, shot, section, start, finish, root: () => root };
 };

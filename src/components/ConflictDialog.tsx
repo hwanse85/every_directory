@@ -4,6 +4,8 @@ import { formatSize } from "./FileIcon";
 import { Modal } from "./Modal";
 
 type Answer = Exclude<ConflictChoice, "ask">;
+// 항목마다 고를 수 있게 목록에 보여 줄 수. 수천 개가 겹쳐도 창이 느려지지 않게 한다.
+const SHOWN = 300;
 const labels: Record<Answer, string> = { replace: "바꾸기", both: "둘 다 보관", skip: "건너뛰기" };
 
 // 폴더끼리 겹치면 바꾸지 않고 내용을 합친다.
@@ -38,14 +40,14 @@ export function ConflictDialog({ items, moving, onAnswer }: {
   const every = (answer: Answer) => onAnswer(Object.fromEntries(items.map((item) => [item.key, answer])));
   return (
     <Modal
-      title={many ? `같은 이름이 ${items.length}개 있습니다` : "같은 이름이 이미 있습니다"}
+      title={many ? `같은 이름이 ${items.length.toLocaleString()}개 있습니다` : "같은 이름이 이미 있습니다"}
       subtitle={`${moving ? "이동" : "복사"}하기 전에 처리 방법을 골라 주세요. 아직 바뀐 파일은 없습니다.`}
       className="conflict-dialog"
       onClose={() => onAnswer()}
     >
       <div className="modal-content">
         <ul className="conflict-list" aria-label="이름이 겹친 항목">
-          {items.map((item) => (
+          {items.slice(0, SHOWN).map((item) => (
             <li key={item.key}>
               <strong>{item.name}</strong>
               {many && (
@@ -58,6 +60,7 @@ export function ConflictDialog({ items, moving, onAnswer }: {
             </li>
           ))}
         </ul>
+        {items.length > SHOWN && <p className="modal-footnote">처음 {SHOWN}개만 보입니다. 나머지 {(items.length - SHOWN).toLocaleString()}개는 아래 단추로 한꺼번에 정하며, 따로 고르고 진행하면 둘 다 보관합니다.</p>}
         <p className="modal-footnote">
           바꾸기를 고르면 이미 있던 파일은 휴지통에 보관합니다. 폴더끼리는 내용을 합치고 겹치는 파일만 바꿉니다. 끝난 뒤 실행 취소로 모두 되돌릴 수 있습니다.
         </p>

@@ -57,15 +57,18 @@ impl Desk {
             .collect()
     }
 
+    // 색인에 든 항목의 경로(이름 순서)
+    pub fn indexed(&self) -> Vec<String> {
+        let store = self.engine.store.lock().unwrap();
+        let table = store.index.tables.iter().find(|table| table.root.id == self.id).unwrap();
+        let mut paths: Vec<String> = table.records.iter().map(|record| table.path(record)).collect();
+        paths.sort();
+        paths
+    }
+
     // 색인에 든 항목이 디스크와 같은지 확인한다.
     pub fn check_index(&self) {
-        let mut indexed: Vec<String> = {
-            let store = self.engine.store.lock().unwrap();
-            let table = store.index.tables.iter().find(|table| table.root.id == self.id).unwrap();
-            table.records.iter().map(|record| table.path(record)).collect()
-        };
-        indexed.sort();
-        assert_eq!(indexed, self.disk().into_keys().collect::<Vec<_>>(), "색인과 디스크가 다릅니다");
+        assert_eq!(self.indexed(), self.disk().into_keys().collect::<Vec<_>>(), "색인과 디스크가 다릅니다");
     }
 
     // 작업 하나를 실행하고 되돌린 뒤 다시 실행해, 세 상태가 모두 맞는지 확인한다.
