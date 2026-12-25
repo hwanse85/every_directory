@@ -59,14 +59,14 @@ fn external_paste_preserves_sources_and_existing_destinations() {
         root_id: id.clone(),
         path: "대상".into(),
     };
-    operations::paste_external(&engine, &[source.clone()], &destination).unwrap();
+    operations::paste_external(&engine, &[source.clone()], &destination, &Default::default()).unwrap();
     assert_eq!(
         fs::read(root.join("대상/외부 문서.txt")).unwrap(),
         fs::read(&source).unwrap()
     );
     assert!(source.is_file());
-    operations::paste_external(&engine, &[source.clone()], &destination).unwrap();
-    operations::paste_external(&engine, &[source], &destination).unwrap();
+    operations::paste_external(&engine, &[source.clone()], &destination, &Default::default()).unwrap();
+    operations::paste_external(&engine, &[source], &destination, &Default::default()).unwrap();
     assert_eq!(engine.list(&destination).unwrap().len(), 3);
     assert_eq!(
         fs::read_to_string(root.join("대상/외부 문서 (2).txt")).unwrap(),
@@ -99,7 +99,7 @@ fn numbered_copies_preserve_folders_extensions_and_batch_names() {
     fs::create_dir(&folder).unwrap();
     fs::write(folder.join("원본.txt"), "nested").unwrap();
     for _ in 0..2 {
-        operations::paste_external(&engine, &[folder.clone()], &dest).unwrap();
+        operations::paste_external(&engine, &[folder.clone()], &dest, &Default::default()).unwrap();
     }
     assert_eq!(
         fs::read_to_string(root.join("대상/자료.v1 (1)/원본.txt")).unwrap(),
@@ -112,7 +112,7 @@ fn numbered_copies_preserve_folders_extensions_and_batch_names() {
     fs::create_dir(&b).unwrap();
     fs::write(a.join("same.txt"), "a").unwrap();
     fs::write(b.join("same.txt"), "b").unwrap();
-    operations::paste_external(&engine, &[a.join("same.txt"), b.join("same.txt")], &dest).unwrap();
+    operations::paste_external(&engine, &[a.join("same.txt"), b.join("same.txt")], &dest, &Default::default()).unwrap();
     assert_eq!(fs::read_to_string(root.join("대상/same.txt")).unwrap(), "a");
     assert_eq!(
         fs::read_to_string(root.join("대상/same (1).txt")).unwrap(),

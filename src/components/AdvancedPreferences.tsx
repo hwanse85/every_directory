@@ -5,13 +5,13 @@ import {invoke} from "@tauri-apps/api/core";
 import {isDesktop} from "../client";
 import {formatSize} from "./FileIcon";
 // 본문 색인 상태(문서 수·크기·남은 문서)
-type ContentStatus={enabled:boolean;documents:number;textBytes:number;diskBytes:number;sourceBytes:number;pending:number;failed:number};
+type ContentStatus={enabled:boolean;documents:number;textBytes:number;diskBytes:number;sourceBytes:number;pending:number;failed:number;skipped:number;limitBytes:number};
 // 본문 색인 진행 상태를 2초마다 읽어 보여 준다.
 function ContentIndexStatus(){
  const [status,setStatus]=useState<ContentStatus>();
  useEffect(()=>{if(!isDesktop)return;let alive=true;const read=()=>void invoke<ContentStatus>("ed_request",{kind:"contentStatus",payload:{}}).then(s=>{if(alive)setStatus(s);}).catch(()=>undefined);read();const timer=setInterval(read,2000);return()=>{alive=false;clearInterval(timer);};},[]);
  if(!status?.enabled)return null;
- return <p className="muted content-status" role="status">본문 색인: 문서 {status.documents.toLocaleString()}개 · 저장 {formatSize(status.diskBytes)}(원본 {formatSize(status.sourceBytes)}){status.pending?` · 남은 문서 ${status.pending.toLocaleString()}개`:" · 최신"}{status.failed?` · 읽지 못한 문서 ${status.failed}개`:""}</p>;
+ return <p className="muted content-status" role="status">본문 색인: 문서 {status.documents.toLocaleString()}개 · 저장 {formatSize(status.diskBytes)}(원본 {formatSize(status.sourceBytes)}){status.pending?` · 남은 문서 ${status.pending.toLocaleString()}개`:" · 최신"}{status.failed?` · 읽지 못한 문서 ${status.failed.toLocaleString()}개`:""}{status.skipped?` · 한도(${formatSize(status.limitBytes)})를 넘어 오래된 문서 ${status.skipped.toLocaleString()}개는 뺐습니다`:""}</p>;
 }
 // 사용자 설정을 편집하고, 창 아래에 고정한 저장 단추로 저장한다. 저장하지 않은 변경이 있으면 닫기 전에 묻는다.
 export function AdvancedPreferences({children,closeRequest,onClose}:{children?:ReactNode;closeRequest:MutableRefObject<()=>void>;onClose:()=>void}){
@@ -32,7 +32,7 @@ export function AdvancedPreferences({children,closeRequest,onClose}:{children?:R
  {toggle("highlightMatches","검색어 매칭 강조","초성·일반 검색에서 이름과 경로 등 표시된 속성의 일치 부분을 강조합니다.")}
  {toggle("followSearchSelection","검색 결과 선택 시 탐색창 따라가기","켜면 검색 결과를 클릭하거나 화살표로 옮길 때 활성 탐색창이 그 위치로 이동합니다. 기본값은 꺼짐이며, 이때는 Ctrl+Enter·‘새 탭에서 열기’·폴더 더블클릭으로 위치를 엽니다.")}
  {toggle("quickFullPath","빠른 검색에서 경로도 검색","파일명 외에 인덱스의 폴더 경로에서도 검색합니다.")}
- {toggle("contentSearch","본문 검색(content:)","문서 내용을 이 PC에 색인해 content:계약 처럼 본문으로 찾습니다. txt·md·코드·PDF·docx·xlsx·pptx·hwpx(파일당 20MB까지, 앞 64KB)를 읽습니다. 끄면 본문 색인을 지웁니다."+(navigator.platform.includes("Mac")?" 끈 상태에서 content:를 쓰면 macOS Spotlight 결과를 대신 보여 줍니다.":""))}
+ {toggle("contentSearch","본문 검색(content:)","문서 내용을 이 PC에 색인해 content:계약 처럼 본문으로 찾습니다. 한글(hwp·hwpx)·워드·엑셀·파워포인트(옛 doc·xls·ppt 포함)·PDF·텍스트를 파일당 20MB까지, 앞 64KB 글자를 읽습니다. 끄면 본문 색인을 지웁니다."+(navigator.platform.includes("Mac")?" 끈 상태에서 content:를 쓰면 macOS Spotlight 결과를 대신 보여 줍니다.":""))}
  {draft.contentSearch&&preferences.contentSearch&&<ContentIndexStatus/>}
  {toggle("quickApps","빠른 검색에 앱 표시",(navigator.platform.includes("Mac")?"응용 프로그램 폴더의 앱":"시작 메뉴의 앱")+"을 이름·초성으로 찾아 결과 맨 위에 보여 주고 Enter로 실행합니다. 기본값은 꺼짐입니다.")}
  {toggle("quickCalculator","빠른 검색 계산","12*3+4 처럼 계산식을 입력하면 결과를 맨 위에 보여 주고 Enter로 결과를 복사합니다. 2026-03 같은 날짜·번호는 계산하지 않습니다. 기본값은 꺼짐입니다.")}

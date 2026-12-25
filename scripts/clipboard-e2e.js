@@ -33,6 +33,11 @@
     if (!condition) throw new Error(name);
     report.tests.push({ name, passed: true });
   }
+  // 같은 이름이 있으면 열리는 충돌 창에서 처리 방법을 고른다.
+  async function resolveConflict(choice = "둘 다 보관") {
+    const dialog = await until(() => document.querySelector("dialog.conflict-dialog[open]"), "이름 충돌 창");
+    [...dialog.querySelectorAll("button")].find(x => x.textContent === choice).click();
+  }
   try {
     await until(() => pane(1)?.querySelector(".file-row"), "초기화");
     const root = (await invoke("ed_request", { kind: "init", payload: {} }))[0];
@@ -64,6 +69,7 @@
     for (let n = 1; n <= 2; n++) {
       await ready(pane(2));
       key(pane(2).querySelector('[role="tab"]'), "v");
+      await resolveConflict();
       await until(async () => (await list("대상")).some(x => x.name === `업무 보고서 (${n}).txt`), "번호 사본 붙여넣기");
       verify(`Ctrl+V 중복 사본 (${n}) 생성`, true);
     }

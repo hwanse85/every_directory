@@ -658,6 +658,8 @@
     [...document.querySelectorAll("dialog[open] .modal-footer button")]
       .find((button) => button.textContent === "복사")
       .click();
+    const conflict = await until(() => document.querySelector("dialog.conflict-dialog[open]"), "이름 충돌 창");
+    [...conflict.querySelectorAll("button")].find((button) => button.textContent === "둘 다 보관").click();
     await until(
       () =>
         !document.querySelector('dialog[open]') && [...document.querySelectorAll(".explorer-pane.active .file-row")].some((row) => row.textContent.includes("개발 계획 (1).pdf")),

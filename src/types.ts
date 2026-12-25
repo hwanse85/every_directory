@@ -79,6 +79,12 @@ export interface SearchOptions {
   descending?: boolean;
   // 결과가 없을 때 한/영 자판을 바꿔 다시 찾지 않는다.
   noCorrect?: boolean;
+  // 이 폴더와 그 아래에서만 찾는다(rootId와 함께 쓴다).
+  folder?: string;
+  // 이 시각(ms)부터 수정한 항목만 찾는다.
+  modifiedAfter?: number;
+  // 이름과 함께 문서 본문에서도 찾는다.
+  searchContent?: boolean;
 }
 
 export type SearchSortKey = "name" | "location" | "type" | "extension" | "size" | "modified" | "root" | "fullPath" | "created" | "accessed" | "attributes";
@@ -95,6 +101,8 @@ export interface SearchResult {
   corrected?: string;
   // 본문 조건을 macOS Spotlight로 찾았으면 "spotlight"
   contentSource?: "spotlight";
+  // 본문에서 찾은 파일의 id → 검색어가 든 문장
+  snippets?: Record<string, string>;
 }
 
 export interface IndexProgress {
@@ -119,6 +127,8 @@ export interface QuickSuggestions {
   access: QuickAccess;
   warning?: string;
   entries: FileEntry[];
+  // 색인에서 최근에 수정한 문서(최신순)
+  recent?: FileEntry[];
   roots: ConnectedRoot[];
 }
 
@@ -157,6 +167,10 @@ export interface FileProperties {
   sha256?: string;
   cached?: boolean;
   indexedAt?: number;
+  /** 10초 안에 다 세지 못해 일부만 센 결과인지 */
+  partial?: boolean;
+  /** 지금 이 파일을 편집하고 있는 사람 */
+  editor?: string | null;
 }
 
 export interface ImageResizeOptions {
@@ -219,6 +233,8 @@ export interface ToolRequest {
 }
 
 export type FileAction =
+  | "undo"
+  | "redo"
   | "mkdir"
   | "mkfile"
   | "duplicate"
@@ -246,4 +262,33 @@ export interface FileOperation {
   trashId?: string;
   image?: ImageResizeOptions;
   language?: "kor+eng" | "eng" | "kor";
+  conflict?: ConflictRequest;
+}
+
+// 이름이 겹칠 때의 처리 방법: 먼저 묻기 · 바꾸기(폴더는 합치기) · 둘 다 보관 · 건너뛰기
+export type ConflictChoice = "ask" | "replace" | "both" | "skip";
+export interface ConflictRequest { all?: ConflictChoice; each?: Record<string, ConflictChoice> }
+interface ConflictSide { directory: boolean; size: number; modified: number | null }
+// 옮기려는 항목과 대상 폴더에 이미 있는 같은 이름의 항목
+export interface ConflictItem { key: string; name: string; source: ConflictSide | null; target: ConflictSide | null }
+
+// 파일 작업 결과. undo가 있으면 그 이름의 작업을 되돌릴 수 있다.
+export interface OperationResult {
+  count?: number;
+  skipped?: number;
+  names?: string[];
+  label?: string;
+  undo?: string;
+  conflicts?: ConflictItem[];
+}
+
+// 엔진이 문서에서 읽은 조각: 제목(시트·슬라이드 이름), 글, 표
+export type DocumentBlock = { type: "title"; text: string } | { type: "text"; text: string } | { type: "table"; rows: string[][] };
+// 문서 미리보기 내용. 읽지 못한 이유(notice)와 지금 편집 중인 사람(editor)도 함께 온다.
+export interface DocumentContent {
+  blocks: DocumentBlock[];
+  image?: string | null;
+  notice?: string | null;
+  truncated: boolean;
+  editor?: string | null;
 }

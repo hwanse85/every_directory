@@ -1,6 +1,6 @@
 // 파일·폴더를 uuencode 텍스트로 바꾸고(폴더는 ZIP으로 묶은 뒤), uudecode로 되살린다.
 // 큰 파일도 화면이 멈추지 않도록 백그라운드에서 실행하고 진행률을 ed-job 이벤트로 보낸다.
-use crate::{model::Location, operations::validate_name, store::Engine};
+use crate::{model::Location, operations::validate_name, store::Engine, undo};
 use serde_json::json;
 use std::{
     collections::HashSet,
@@ -187,7 +187,11 @@ fn run(engine: &Arc<Engine>, kind: &str, source: &Path, target: &Path, progress:
         return Err(format!("같은 이름이 이미 있습니다: {}", target.file_name().unwrap_or_default().to_string_lossy()));
     }
     staging.persist_noclobber(target).map_err(|e| e.error.to_string())?;
-    let _ = engine.refresh(&[target.to_path_buf()]);
+    let _ = crate::operations::perform(engine, |log| {
+        log.label = undo::label(&[target.to_path_buf()], "만들기");
+        log.add(undo::Change::Created(target.to_path_buf()));
+        Ok(json!({}))
+    });
     Ok(())
 }
 

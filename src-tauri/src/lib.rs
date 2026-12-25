@@ -17,13 +17,22 @@ pub mod operations;
 pub mod pdf_text;
 pub mod ntfs;
 pub mod content;
+pub mod document;
+mod hwp;
+mod legacy_office;
+mod ole;
 pub mod query;
 pub mod quick_access;
 pub mod quick_actions;
 pub mod search;
+#[cfg(all(target_os = "macos", feature = "smoke-test"))]
+mod smoke;
 pub mod store;
 pub mod table;
 pub mod tags;
+pub mod transfer;
+pub mod trash;
+pub mod undo;
 #[cfg(windows)]
 mod windows_file_ops;
 #[cfg(windows)]
@@ -97,6 +106,10 @@ pub fn dispatch(engine: &Arc<Engine>, kind: &str, payload: Value) -> Result<Valu
         }
         "status" => Ok(engine.status()),
         "contentStatus" => Ok(content::status(engine)),
+        "documentPreview" => {
+            let location: Location = serde_json::from_value(payload).map_err(|e| e.to_string())?;
+            document::preview(engine, &location)
+        }
         "checkUpdate" => launcher::check_update(),
         "apps" => Ok(json!(launcher::apps())),
         "launchApp" => {
@@ -126,7 +139,7 @@ pub fn dispatch(engine: &Arc<Engine>, kind: &str, payload: Value) -> Result<Valu
             }).collect::<Vec<_>>()))
         }
         "quickAccess" => quick_access::request(engine, payload),
-        "quickSuggestions" => quick_access::suggestions(engine),
+        "quickSuggestions" => quick_access::suggestions(engine, payload["recent"] == true),
         "quickEntry" => {
             let location: Location = serde_json::from_value(payload).map_err(|e| e.to_string())?;
             serde_json::to_value(quick_access::entry(engine, &location)?).map_err(|e| e.to_string())
@@ -194,7 +207,7 @@ pub fn dispatch(engine: &Arc<Engine>, kind: &str, payload: Value) -> Result<Valu
             engine,
             serde_json::from_value::<Operation>(payload).map_err(|e| e.to_string())?,
         ),
-        "trash" => serde_json::to_value(operations::list_trash(engine)?).map_err(|e| e.to_string()),
+        "trash" => serde_json::to_value(trash::list(engine)?).map_err(|e| e.to_string()),
         "saveCopy" => {
             let location: Location =
                 serde_json::from_value(payload["location"].clone()).map_err(|e| e.to_string())?;
@@ -307,7 +320,7 @@ async fn ed_request(
     mut payload: Value,
     engine: State<'_, Arc<Engine>>,
 ) -> Result<Value, String> {
-    let smoke_report = cfg!(feature = "smoke-test") && (kind == "smokeReport" || kind == "smokeOpens");
+    let smoke_report = cfg!(feature = "smoke-test") && matches!(kind.as_str(), "smokeReport" | "smokeOpens" | "smokeShot");
     if window.label() == "quick-search"
         && !smoke_report
         && !matches!(
@@ -319,6 +332,7 @@ async fn ed_request(
                 | "quickPath"
                 | "quickPathFormats"
                 | "openWithApps"
+                | "documentPreview"
                 | "apps"
                 | "launchApp"
                 | "list"
@@ -339,6 +353,16 @@ async fn ed_request(
         let height = payload["height"].as_u64().unwrap_or(960).clamp(640, 1800);
         window.set_size(tauri::LogicalSize::new(width as f64, height as f64)).map_err(|error| error.to_string())?;
         return Ok(json!({"width":width,"height":height}));
+    }
+    // 화면 확인용 그림. EVERY_DIRECTORY_SHOTS 폴더를 지정했을 때만 남긴다.
+    #[cfg(feature = "smoke-test")]
+    if kind == "smokeShot" {
+        #[cfg(target_os = "macos")]
+        if let (Ok(folder), Some(name)) = (std::env::var("EVERY_DIRECTORY_SHOTS"), payload["name"].as_str()) {
+            smoke::snapshot(window.as_ref(), &std::path::Path::new(&folder).join(format!("{name}.png")));
+            return Ok(true.into());
+        }
+        return Ok(false.into());
     }
     #[cfg(all(windows,feature="smoke-test"))]
     if window.label()=="main"&&kind=="smokeShellNew"{
@@ -508,10 +532,12 @@ async fn paste_files(
     engine: State<'_, Arc<Engine>>,
     destination: Location,
     clipboard: Option<model::FileClipboard>,
+    conflict: Option<transfer::Conflict>,
 ) -> Result<Value, String> {
     if window.label() != "main" {
         return Err("붙여넣기는 메인 탐색창에서 실행해 주세요.".into());
     }
+    let conflict = conflict.unwrap_or_default();
     #[cfg(windows)]
     let owner = window.hwnd().map_err(|error| error.to_string())?.0 as isize;
     #[cfg(not(windows))]
@@ -526,12 +552,20 @@ async fn paste_files(
             let selected = clipboard.entries.iter().map(|location| engine.resolve(location)).collect::<Result<Vec<_>, _>>();
             let native = paths.iter().map(|path| path.canonicalize().map_err(|error| error.to_string())).collect::<Result<Vec<_>, _>>()?;
             if selected.as_ref().is_ok_and(|selected| selected.len() == native.len() && selected.iter().all(|path| native.contains(path))) {
-                let result = operations::operate(&engine, serde_json::from_value(json!({"action":if clipboard.cut { "move" } else { "copy" },"entries":clipboard.entries,"destination":destination})).map_err(|error| error.to_string())?)?;
-                if clipboard.cut { file_clipboard::finish_cut(owner, sequence); }
-                return Ok(json!({"result":result,"cut":clipboard.cut}));
+                let mut result = operations::operate(&engine, Operation {
+                    action: if clipboard.cut { "move" } else { "copy" }.into(),
+                    entries: clipboard.entries,
+                    destination: Some(destination),
+                    conflict,
+                    ..Default::default()
+                })?;
+                // 이름이 겹쳐 아직 옮기지 않았으면 잘라내기 상태를 그대로 둔다.
+                if clipboard.cut && result.get("conflicts").is_none() { file_clipboard::finish_cut(owner, sequence); }
+                result["cut"] = json!(clipboard.cut);
+                return Ok(result);
             }
         }
-        operations::paste_external(&engine, &paths, &destination)
+        operations::paste_external(&engine, &paths, &destination, &conflict)
     }).await.map_err(|error| error.to_string())?
 }
 
@@ -542,6 +576,7 @@ async fn import_files(
     engine: State<'_, Arc<Engine>>,
     paths: Vec<std::path::PathBuf>,
     destination: Location,
+    conflict: Option<transfer::Conflict>,
 ) -> Result<Value, String> {
     if window.label() != "main" {
         return Err("파일 가져오기는 메인 탐색창에서 실행해 주세요.".into());
@@ -552,7 +587,7 @@ async fn import_files(
     let engine = engine.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         engine.wait_roots()?;
-        operations::paste_external(&engine, &paths, &destination)
+        operations::paste_external(&engine, &paths, &destination, &conflict.unwrap_or_default())
     })
     .await
     .map_err(|error| error.to_string())?
@@ -747,6 +782,10 @@ pub fn run() {
             }
         })
         .on_page_load(|webview, payload| {
+            #[cfg(all(target_os = "macos", feature = "smoke-test"))]
+            if payload.event() == tauri::webview::PageLoadEvent::Started {
+                smoke::stay_in_front(webview);
+            }
             #[cfg(feature = "smoke-test")]
             {
                 let engine = webview.state::<Arc<Engine>>();
@@ -779,6 +818,19 @@ pub fn run() {
             #[cfg(feature = "smoke-test")]
             if webview.label() == "main" && payload.event() == tauri::webview::PageLoadEvent::Finished && std::env::var("EVERY_DIRECTORY_E2E_SUITE").as_deref() == Ok("ux") {
                 let _ = webview.eval(include_str!("../../scripts/ux-e2e.js"));
+            }
+            // 업무 기능 검증 묶음: 공용 도우미(e2e-kit.js)를 먼저 넣고 묶음별 스크립트를 실행한다.
+            #[cfg(feature = "smoke-test")]
+            if webview.label() == "main" && payload.event() == tauri::webview::PageLoadEvent::Finished {
+                let script = match std::env::var("EVERY_DIRECTORY_E2E_SUITE").as_deref() {
+                    Ok("undo") => Some(include_str!("../../scripts/undo-e2e.js")),
+                    Ok("documents") => Some(include_str!("../../scripts/documents-e2e.js")),
+                    _ => None,
+                };
+                if let Some(script) = script {
+                    let _ = webview.eval(include_str!("../../scripts/e2e-kit.js"));
+                    let _ = webview.eval(script);
+                }
             }
             #[cfg(feature = "smoke-test")]
             if webview.label()=="main"&&payload.event()==tauri::webview::PageLoadEvent::Finished&&std::env::var("EVERY_DIRECTORY_E2E_SUITE").as_deref()==Ok("history"){

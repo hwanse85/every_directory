@@ -809,6 +809,7 @@ export function FileActions({
                   {systemTrash
                     ? `색인하지 않은 위치라 ${isMac ? "macOS 휴지통" : "Windows 휴지통"}으로 보냅니다. 휴지통에서 복원할 수 있습니다.`
                     : "각 연결 폴더의 .every-directory-trash에 보관됩니다. 추가 도구의 앱 휴지통에서 복원할 수 있습니다."}
+                  {isDesktop && ` 바로 되돌리려면 ${isMac ? "⌘Z" : "Ctrl+Z"}를 누르세요.`}
                 </p>
               </>
             ) : dialog === "trashList" ? (
@@ -853,6 +854,9 @@ export function FileActions({
                         : ""}
                     </p>
                   )}
+                  {properties.partial && (
+                    <p className="modal-footnote">항목이 많아 10초 동안 센 만큼만 보여 줍니다. 실제 크기는 더 큽니다.</p>
+                  )}
                   <p>
                     <strong>경로</strong>
                     <span>{properties.path}</span>
@@ -877,6 +881,12 @@ export function FileActions({
                       {new Date(properties.modified).toLocaleString("ko-KR")}
                     </span>
                   </p>
+                  {properties.editor && (
+                    <p>
+                      <strong>편집 중</strong>
+                      <span>{properties.editor}</span>
+                    </p>
+                  )}
                   {entries[0]?.kind === "file" && (
                     <>
                       <button

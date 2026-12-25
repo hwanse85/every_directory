@@ -31,9 +31,15 @@
     if (cancel) window.dispatchEvent(new KeyboardEvent("keydown", {key:"Escape", bubbles:true}));
     else window.dispatchEvent(new PointerEvent("pointerup", {bubbles:true, cancelable:true, button:0, pointerId:1, ...b}));
   }
-  async function confirm() {
+  // 같은 이름이 있으면 열리는 충돌 창에서 처리 방법을 고른다.
+  async function resolveConflict(choice = "둘 다 보관") {
+    const dialog = await until(() => document.querySelector("dialog.conflict-dialog[open]"), "이름 충돌 창");
+    [...dialog.querySelectorAll("button")].find(x => x.textContent === choice).click();
+  }
+  async function confirm(conflict = false) {
     await until(() => document.querySelector("dialog[open]")?.textContent.includes("파일 가져오기"), "드롭 확인창");
     [...document.querySelectorAll("dialog[open] .modal-footer button")].find(x => x.textContent === "복사").click();
+    if (conflict) await resolveConflict();
     await until(() => !document.querySelector("dialog[open]"), "복사 완료");
   }
   try {
@@ -50,8 +56,8 @@
     verify("포인터 드래그로 폴더 행에 복사", (await list("대상")).some(x => x.name === "업무 보고서.txt"));
     await ready();
     pointer(row(pane(1), "업무 보고서.txt"), row(pane(2), "대상"));
-    await confirm();
-    verify("드래그 중복 이름은 번호 사본 생성", (await list("대상")).some(x => x.name === "업무 보고서 (1).txt"));
+    await confirm(true);
+    verify("드래그 중복 이름은 ‘둘 다 보관’으로 번호 사본 생성", (await list("대상")).some(x => x.name === "업무 보고서 (1).txt"));
     // 외부 OS 파일 경로를 Tauri가 전달하는 이벤트와 같은 대상으로 보낸다.
     await ready();
     const destination = row(pane(2), "문서");

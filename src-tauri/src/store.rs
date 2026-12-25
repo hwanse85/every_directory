@@ -65,6 +65,8 @@ pub struct Engine {
     pub data: PathBuf,
     pub store: Mutex<Store>,
     pub operations: Mutex<()>,
+    // 되돌리기와 다시 실행 목록
+    pub history: Mutex<crate::undo::History>,
     pub quick_access: Mutex<()>,
     pub quick_search_epoch: AtomicU64,
     pub progress: Mutex<Option<Value>>,
@@ -128,7 +130,7 @@ pub(crate) fn native_hidden(name:&str,metadata:&fs::Metadata)->bool{
     #[cfg(not(any(windows,target_os="macos")))]{let _=metadata;name.starts_with('.')}
 }
 // 파일 시각을 유닉스 밀리초로 바꾼다.
-fn millis(time: std::io::Result<SystemTime>) -> Option<u64> {
+pub(crate) fn millis(time: std::io::Result<SystemTime>) -> Option<u64> {
     time.ok()?.duration_since(UNIX_EPOCH).ok().map(|time| time.as_millis() as u64)
 }
 // 디스크에서 읽은 정보로 화면에 보낼 항목을 만든다.
@@ -191,6 +193,7 @@ impl Engine {
             data,
             store: Mutex::new(Store::default()),
             operations: Mutex::new(()),
+            history: Default::default(),
             quick_access: Mutex::new(()),
             quick_search_epoch: AtomicU64::new(0),
             progress: Mutex::new(None),
@@ -322,7 +325,9 @@ impl Engine {
         let startup = self.startup.lock().unwrap();
         let ready = startup.index.as_ref().is_some_and(|result| result.is_ok());
         let error = startup.index.as_ref().and_then(|result| result.as_ref().err());
-        json!({"ready":ready,"startupError":error,"startupElapsedMs":self.startup_elapsed_ms.load(Ordering::Relaxed),
+        let history = self.history.lock().unwrap();
+        let (undo, redo) = history.labels();
+        json!({"ready":ready,"undo":undo,"redo":redo,"startupError":error,"startupElapsedMs":self.startup_elapsed_ms.load(Ordering::Relaxed),
         "instanceId":self.instance,"roots":self.roots(),"version":self.store.lock().unwrap().version,
         "scanning":self.busy.load(Ordering::SeqCst)>0,"progress":self.progress.lock().unwrap().clone(),"runtime":"tauri"})
     }
@@ -677,22 +682,21 @@ impl Engine {
                 changed.retain(|p| !p.starts_with(path));
                 changed.push(path.clone());
             }
+            let relative = |path: &Path| path.strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/");
             let mut relatives = vec![];
             let mut table = Table::new(root.clone());
+            let mut read: Vec<PathBuf> = vec![];
             for path in changed {
-                let relative = path
-                    .strip_prefix(base)
-                    .unwrap()
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                relatives.push(relative);
-                if path.exists()
-                    && !fs::symlink_metadata(&path)
-                        .map_err(|e| e.to_string())?
-                        .file_type()
-                        .is_symlink()
-                {
-                    self.collect(&mut table, &path);
+                relatives.push(relative(&path));
+                if !fs::symlink_metadata(&path).is_ok_and(|metadata| !metadata.file_type().is_symlink()) {
+                    continue;
+                }
+                // 대소문자나 한글 표기만 바꾼 뒤에는 옛 이름으로도 파일이 열린다. 디스크에 적힌 이름으로 읽는다.
+                let real = crate::volumes::real_path(&path).ok().and_then(|real| real.file_name().map(|name| path.with_file_name(name))).unwrap_or(path);
+                if !read.contains(&real) {
+                    relatives.push(relative(&real));
+                    self.collect(&mut table, &real);
+                    read.push(real);
                 }
             }
             gathered.push((relatives, table));

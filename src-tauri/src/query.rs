@@ -482,7 +482,7 @@ impl Query {
             Query::Not(query) => query.matches(item).is_none().then_some(0),
             Query::Extension(exts) => (!item.directory && exts.iter().any(|ext| ext == item.extension)).then_some(0),
             Query::Kind(kind) => ((*kind == "directory") == item.directory).then_some(0),
-            Query::Category(group) => (crate::search::category(item.directory, item.extension) == *group).then_some(0),
+            Query::Category(group) => crate::search::in_category(item.directory, item.extension, group).then_some(0),
             Query::Attributes { readonly, hidden } => ((!readonly || item.readonly) && (!hidden || item.hidden)).then_some(0),
             Query::Tag(tag) => crate::tags::finder_tags(&(item.file)())
                 .iter()

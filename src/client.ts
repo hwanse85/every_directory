@@ -7,6 +7,13 @@ import type {
   SearchResult,
   QuickAccess,
   FileClipboard,
+  FileOperation,
+  ConflictChoice,
+  ConflictItem,
+  ConflictRequest,
+  OperationResult,
+  DocumentContent,
+  FileEntry,
 } from "./types";
 import { convertFileSrc, invoke, isTauri } from "@tauri-apps/api/core";
 
@@ -16,9 +23,38 @@ export const isWindows = /Win/i.test(navigator.platform);
 export const supportsOCR = !isDesktop;
 export const supportsWindowsNew = isDesktop && isWindows;
 export interface NativeNewResult {invoked:boolean;created:Location[]}
+
+// 이름이 겹칠 때 고르기를 취소하면 파일 작업이 이 문구로 끝난다. 화면은 오류가 아니라 안내로 보여 준다.
+export const cancelledMessage = "작업을 취소했습니다. 바뀐 파일은 없습니다.";
+type ConflictResolver = (items: ConflictItem[], moving: boolean) => Promise<Record<string, ConflictChoice> | undefined>;
+let resolveConflicts: ConflictResolver | undefined;
+let operationDone: ((result: OperationResult) => void) | undefined;
+
+// 이름이 겹칠 때 물어볼 화면과, 되돌릴 수 있는 작업이 끝났을 때 알릴 화면을 등록한다.
+// 등록하지 않은 창(빠른 검색)에서는 겹치는 이름에 번호를 붙인다.
+export function watchOperations(resolver: ConflictResolver, done: (result: OperationResult) => void): () => void {
+  resolveConflicts = resolver;
+  operationDone = done;
+  return () => { resolveConflicts = undefined; operationDone = undefined; };
+}
+
+// 파일 작업을 보내고 되돌릴 수 있으면 화면에 알린다. 복사·이동은 이름이 겹치면 고른 방법으로 다시 보낸다.
+async function runOperation<T extends OperationResult>(send: (conflict?: ConflictRequest) => Promise<T>, moving?: boolean): Promise<T> {
+  let each: Record<string, ConflictChoice> = {};
+  for (;;) {
+    const result = await send(moving === undefined || !resolveConflicts ? undefined : { all: "ask", each });
+    if (!result?.conflicts || !resolveConflicts) {
+      if (result?.undo) operationDone?.(result);
+      return result;
+    }
+    const chosen = await resolveConflicts(result.conflicts, moving!);
+    if (!chosen) throw new Error(cancelledMessage);
+    each = { ...each, ...chosen };
+  }
+}
 export async function windowsNewMenu(location:Location,point?:{x:number;y:number}):Promise<NativeNewResult>{
   const ratio=window.devicePixelRatio||1;
-  return invoke("shell_new_menu",{location,point:point?{x:Math.round(point.x*ratio),y:Math.round(point.y*ratio)}:null});
+  return invoke<NativeNewResult>("shell_new_menu",{location,point:point?{x:Math.round(point.x*ratio),y:Math.round(point.y*ratio)}:null});
 }
 
 export async function openExternalLink(url: string): Promise<void> {
@@ -121,7 +157,7 @@ export async function pasteFiles(
   destination: Location,
   clipboard?: FileClipboard,
 ): Promise<{ cut: boolean }> {
-  return invoke("paste_files", { destination, clipboard });
+  return runOperation((conflict) => invoke<OperationResult & { cut: boolean }>("paste_files", { destination, clipboard, conflict }), !!clipboard?.cut);
 }
 
 // 네트워크·웹 드라이브 주소(smb://, https:// WebDAV, \\서버\공유)를 운영체제에 연결하고 색인할 경로를 받는다.
@@ -130,8 +166,9 @@ export async function connectLocation(target: string): Promise<string> {
   return invoke<string>("connect_location", { target });
 }
 
+// 다른 프로그램에서 끌어온 파일을 폴더에 복사한다.
 export async function importDroppedFiles(paths: string[], destination: Location): Promise<void> {
-  await invoke("import_files", { paths, destination });
+  await runOperation((conflict) => invoke<OperationResult>("import_files", { paths, destination, conflict }), false);
 }
 
 // 모든 창이 공유하는 즐겨찾기와 최근 기록을 변경한다.
@@ -179,6 +216,9 @@ export interface ServerStatus {
   version: number;
   scanning: boolean;
   progress?: IndexProgress;
+  // 지금 되돌리거나 다시 실행할 수 있는 작업 이름. 웹 서버는 보내지 않는다.
+  undo?: string | null;
+  redo?: string | null;
 }
 
 // Tauri 엔진 또는 기존 웹 서버의 검색과 진행 상태를 화면에 연결한다.
@@ -230,13 +270,13 @@ export class IndexClient {
     if(type==="search"){const p=await loadPreferences();payload={showHidden:p.showHidden,showTemporary:p.showTemporary,showRecycleBin:p.showRecycleBin,...(payload as object)};}
     if (this.disposed) throw new Error("파일 엔진 연결이 종료되었습니다.");
     if (isDesktop) {
-      const result = await invoke<T>("ed_request", {
-        kind: type,
-        payload,
-      }).catch((error: unknown) => {
+      const send = (extra?: object) => invoke<T>("ed_request", { kind: type, payload: { ...(payload as object), ...extra } }).catch((error: unknown) => {
         throw new Error(String(error));
       });
-      return result;
+      if (type !== "operation") return send();
+      const { action } = payload as FileOperation;
+      const transfer = action === "copy" || action === "move";
+      return runOperation<T & OperationResult>((conflict) => send(conflict && { conflict }) as Promise<T & OperationResult>, transfer ? action === "move" : undefined);
     }
     const options: RequestInit = {
       method: "POST",
@@ -269,4 +309,16 @@ export function fileUrl(
 ): string {
   if (isDesktop) return convertFileSrc(`${rootId}/${path}`, "edfile");
   return `/api/file?${new URLSearchParams({ rootId, path, ...(download ? { download: "1" } : {}) })}`;
+}
+
+// 문서의 글·표·첫 장 그림을 읽는다. 웹 서버에는 해석기가 없어 글자 파일의 앞 256KB만 읽는다.
+export async function readDocument(entry: FileEntry): Promise<DocumentContent> {
+  if (isDesktop) {
+    const { rootId, path } = entry;
+    return invoke<DocumentContent>("ed_request", { kind: "documentPreview", payload: { rootId, path } })
+      .catch((error: unknown) => { throw new Error(String(error)); });
+  }
+  const response = await fetch(fileUrl(entry.rootId, entry.path), { headers: { Range: "bytes=0-262143" } });
+  if (!response.ok) throw new Error((await response.json()).error || "파일을 읽지 못했습니다.");
+  return { blocks: [{ type: "text", text: await response.text() }], truncated: (entry.size ?? 0) > 262144 };
 }

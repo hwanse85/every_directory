@@ -1,6 +1,9 @@
 use crate::{
-    model::{Location, Operation, RenameRule, TrashItem},
-    store::{now, write_json, Engine},
+    model::{Location, Operation, RenameRule},
+    store::Engine,
+    transfer::{self, Conflict},
+    trash,
+    undo::{self, Change, Log},
 };
 use image::{imageops::FilterType, GenericImageView, ImageFormat};
 use regex::RegexBuilder;
@@ -48,7 +51,7 @@ pub fn unused(path: &Path) -> Result<(), String> {
     }
 }
 // 파일 확장자와 폴더 이름을 보존하고 디스크 및 이번 작업의 예약 이름을 모두 확인한다.
-fn copy_target(
+pub(crate) fn copy_target(
     source: &Path,
     destination: &Path,
     reserved: &mut HashSet<String>,
@@ -90,30 +93,48 @@ fn copy_target(
     }
     Err("사용할 수 있는 사본 이름이 없습니다.".into())
 }
-// 동일 파일시스템 안에서 기존 대상 없이 이동한다.
-fn move_unused(source: &Path, target: &Path) -> Result<(), String> {
-    unused(target)?;
+// 같은 드라이브 안에서 옮긴다. 운영체제의 배타적 이동으로 검사 이후에 생긴 파일도 덮어쓰지 않는다.
+pub(crate) fn rename_new(source: &Path, target: &Path) -> std::io::Result<()> {
+    if fs::symlink_metadata(target).is_ok() {
+        return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
     #[cfg(target_os = "macos")]
     {
         use std::os::unix::ffi::OsStrExt;
-        let from =
-            std::ffi::CString::new(source.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
-        let to =
-            std::ffi::CString::new(target.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
-        // 운영체제의 배타적 이동으로 검사 이후의 덮어쓰기도 막는다.
+        let from = std::ffi::CString::new(source.as_os_str().as_bytes())?;
+        let to = std::ffi::CString::new(target.as_os_str().as_bytes())?;
         if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } != 0 {
-            return Err(std::io::Error::last_os_error().to_string());
+            return Err(std::io::Error::last_os_error());
         }
         Ok(())
     }
     #[cfg(target_os = "windows")]
     {
-        crate::windows_file_ops::rename(source, target).map_err(|error| error.to_string())
+        crate::windows_file_ops::rename(source, target)
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        fs::rename(source, target).map_err(|e| e.to_string())
+        fs::rename(source, target)
     }
+}
+// 파일을 옮기지 못한 까닭을 사용자가 할 일을 알 수 있는 말로 바꾼다.
+pub(crate) fn explain(error: std::io::Error, source: &Path, target: &Path) -> String {
+    let name = source.file_name().unwrap_or_default().to_string_lossy();
+    // 32·33: Windows에서 다른 프로그램이 파일을 열고 있을 때의 오류 번호
+    if cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33)) {
+        let user = crate::document::editor(source).map_or(String::new(), |user| format!(" (편집 중: {user})"));
+        return format!("다른 프로그램에서 열려 있습니다: {name}{user}. 그 프로그램에서 파일을 닫은 뒤 다시 시도해 주세요.");
+    }
+    match error.kind() {
+        std::io::ErrorKind::AlreadyExists => format!("이미 존재하는 이름입니다: {}", target.display()),
+        std::io::ErrorKind::PermissionDenied => format!("옮기거나 바꿀 수 없습니다: {name}. 권한이 있는지, 폴더라면 안에 열려 있는 파일이 있는지 확인해 주세요."),
+        std::io::ErrorKind::NotFound => format!("항목을 찾을 수 없습니다: {name}. 이름이 바뀌었거나 옮겨졌는지 확인해 주세요."),
+        _ => format!("{name}: {error}"),
+    }
+}
+// 기존 파일을 덮어쓰지 않고 옮긴다.
+pub(crate) fn move_unused(source: &Path, target: &Path) -> Result<(), String> {
+    rename_new(source, target).map_err(|error| explain(error, source, target))
 }
 // 외부 파일이 끼어들지 않도록 새 파일을 생성해 내용을 복사한다.
 fn copy_file(source: &Path, target: &Path) -> Result<(), String> {
@@ -143,62 +164,72 @@ fn copy_file(source: &Path, target: &Path) -> Result<(), String> {
         Ok(())
     }
 }
-// 사용자가 OS 클립보드에 복사한 외부 파일을 기존 파일을 덮어쓰지 않고 가져온다.
-pub fn paste_external(
-    engine: &Arc<Engine>,
-    paths: &[PathBuf],
-    location: &Location,
-) -> Result<Value, String> {
+// 파일 작업을 하나씩 차례로 실행한다. 중간에 실패해도 실제로 바뀐 만큼은 색인에 반영하고 되돌릴 수 있게 적는다.
+pub fn perform(engine: &Arc<Engine>, work: impl FnOnce(&mut Log) -> Result<Value, String>) -> Result<Value, String> {
+    let started = Instant::now();
+    let _operation = engine.operations.lock().unwrap();
+    let acquired = Instant::now();
+    let mut log = Log::default();
+    let result = work(&mut log);
+    let worked = Instant::now();
+    let refreshed = if log.touched.is_empty() { Ok(()) } else { engine.refresh(&log.touched) };
+    let undoable = !log.changes.is_empty();
+    if undoable {
+        engine.history.lock().unwrap().record(log.label.clone(), log.changes);
+    }
+    let mut result = result?;
+    refreshed?;
+    if let Some(object) = result.as_object_mut() {
+        // 화면은 이 이름이 있을 때 ‘실행 취소’ 버튼을 보여 준다.
+        if undoable {
+            object.insert("undo".into(), json!(log.label));
+        }
+        object.insert(
+            "timings".into(),
+            json!({
+                "queueMs": (acquired - started).as_secs_f64() * 1000.0,
+                "fileMs": (worked - acquired).as_secs_f64() * 1000.0,
+                "indexMs": worked.elapsed().as_secs_f64() * 1000.0,
+            }),
+        );
+    }
+    Ok(result)
+}
+// 고른 항목에서 중복과, 이미 고른 폴더 안에 든 항목을 뺀다.
+fn outermost(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut selected: Vec<PathBuf> = vec![];
+    for path in paths {
+        if !selected.contains(&path) {
+            selected.push(path);
+        }
+    }
+    let all = selected.clone();
+    selected.retain(|path| !all.iter().any(|other| other != path && path.starts_with(other)));
+    selected
+}
+// 다른 프로그램에서 복사하거나 끌어온 파일을 가져온다. 이름이 겹치면 고른 방법대로 처리한다.
+pub fn paste_external(engine: &Arc<Engine>, paths: &[PathBuf], location: &Location, conflict: &Conflict) -> Result<Value, String> {
     if paths.is_empty() || paths.len() > 200 {
         return Err("붙여넣을 파일을 1~200개 선택해 주세요.".into());
     }
-    let _operation = engine.operations.lock().unwrap();
-    let destination = engine.resolve(location)?;
-    if !destination.is_dir() {
-        return Err("붙여넣을 폴더를 선택해 주세요.".into());
-    }
-    let mut sources = vec![];
-    for path in paths {
-        if fs::symlink_metadata(path)
-            .map_err(|error| error.to_string())?
-            .file_type()
-            .is_symlink()
-        {
-            return Err("심볼릭 링크는 붙여넣기에서 제외합니다.".into());
+    perform(engine, |log| {
+        let destination = engine.resolve(location)?;
+        if !destination.is_dir() {
+            return Err("붙여넣을 폴더를 선택해 주세요.".into());
         }
-        let source = path.canonicalize().map_err(|error| error.to_string())?;
-        if !sources.contains(&source) {
-            sources.push(source);
+        let mut sources = vec![];
+        for path in paths {
+            if fs::symlink_metadata(path).map_err(|error| error.to_string())?.file_type().is_symlink() {
+                return Err("심볼릭 링크는 붙여넣기에서 제외합니다.".into());
+            }
+            sources.push(path.canonicalize().map_err(|error| error.to_string())?);
         }
-    }
-    let selected = sources.clone();
-    sources.retain(|path| {
-        !selected
-            .iter()
-            .any(|parent| parent != path && path.starts_with(parent))
-    });
-    let mut targets = vec![];
-    let mut names = HashSet::new();
-    for source in &sources {
-        let name = source
-            .file_name()
-            .ok_or("드라이브 전체는 붙여넣을 수 없습니다.")?;
-        validate_name(&name.to_string_lossy())?;
-        if source.is_dir() && destination.starts_with(source) {
-            return Err("같은 위치나 중복된 이름으로 붙여넣을 수 없습니다.".into());
-        }
-        let target = copy_target(source, &destination, &mut names)?;
-        targets.push(target);
-    }
-    let mut changed = vec![];
-    let result = (|| {
-        copy_prepared(&sources, &targets, &mut changed)?;
-        Ok(json!({"count":changed.len(),"cut":false}))
-    })();
-    if !changed.is_empty() {
-        engine.refresh(&changed)?;
-    }
-    result
+        let sources = outermost(sources);
+        log.label = undo::label(&sources, "붙여넣기");
+        let mut result = transfer::run(engine, &sources, &destination, false, conflict, log)?;
+        result["cut"] = json!(false);
+        Ok(result)
+    })
 }
 
 // 선택한 파일을 저장 대화상자의 새 경로에 사본으로 저장한다.
@@ -217,7 +248,7 @@ pub fn save_copy(engine: &Engine, location: &Location, destination: &Path) -> Re
     move_unused(&output, destination)
 }
 // 심볼릭 링크 없이 파일 또는 디렉터리 트리를 복사한다.
-fn copy_node(source: &Path, target: &Path) -> Result<(), String> {
+pub(crate) fn copy_node(source: &Path, target: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
         crate::windows_file_ops::transfer(&[(source.into(), target.into())], false)
@@ -243,79 +274,8 @@ fn copy_node(source: &Path, target: &Path) -> Result<(), String> {
     }
 }
 
-// One native batch gives Windows one progress/cancel window for the entire selection.
-// Commit completed copies by exclusive same-volume rename; failed copies leave originals intact.
-fn copy_prepared(
-    sources: &[PathBuf],
-    targets: &[PathBuf],
-    changed: &mut Vec<PathBuf>,
-) -> Result<(), String> {
-    if sources.is_empty() {
-        return Ok(());
-    }
-    let destination = targets[0].parent().ok_or("대상 폴더가 없습니다.")?;
-    let staging = tempfile::Builder::new()
-        .prefix(".ed-work-")
-        .tempdir_in(destination)
-        .map_err(|error| error.to_string())?;
-    let plans: Vec<_> = sources
-        .iter()
-        .zip(targets)
-        .map(|(source, target)| {
-            Ok((
-                source.clone(),
-                staging
-                    .path()
-                    .join(target.file_name().ok_or("대상 이름이 없습니다.")?),
-            ))
-        })
-        .collect::<Result<_, String>>()?;
-    #[cfg(windows)]
-    crate::windows_file_ops::transfer(&plans, false)?;
-    #[cfg(not(windows))]
-    for (source, output) in &plans {
-        copy_node(source, output)?;
-    }
-    for ((_, output), target) in plans.iter().zip(targets) {
-        move_unused(output, target)?;
-        changed.push(target.clone());
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn move_prepared(
-    sources: &[PathBuf],
-    targets: &[PathBuf],
-    changed: &mut Vec<PathBuf>,
-) -> Result<(), String> {
-    let mut cross_volume = vec![];
-    for (source, target) in sources.iter().zip(targets) {
-        if source == target {
-            continue;
-        }
-        match crate::windows_file_ops::rename(source, target) {
-            Ok(()) => {
-                changed.extend([source.clone(), target.clone()]);
-            }
-            Err(error)
-                if error.raw_os_error()
-                    == Some(windows_sys::Win32::Foundation::ERROR_NOT_SAME_DEVICE as i32) =>
-            {
-                cross_volume.push((source.clone(), target.clone()));
-            }
-            Err(error) => return Err(error.to_string()),
-        }
-    }
-    // The Shell can leave completed items on either side when a move is cancelled.
-    // Refresh both locations even on failure and keep all partial output visible and intact.
-    for (source, target) in &cross_volume {
-        changed.extend([source.clone(), target.clone()]);
-    }
-    crate::windows_file_ops::transfer(&cross_volume, true)
-}
 // 등록된 루트·탐색 위치(드라이브·홈)와 그 상위 항목을 보호한다.
-fn protect(engine: &Engine, path: &Path) -> Result<(), String> {
+pub(crate) fn protect(engine: &Engine, path: &Path) -> Result<(), String> {
     if engine
         .roots()
         .iter()
@@ -325,115 +285,6 @@ fn protect(engine: &Engine, path: &Path) -> Result<(), String> {
         return Err("연결 폴더 자체와 다른 연결 폴더의 상위 항목은 변경할 수 없습니다.".into());
     }
     Ok(())
-}
-// 루트 안에 앱 휴지통을 안전하게 생성한다.
-fn trash_dir(root: &Path) -> Result<PathBuf, String> {
-    let path = root.join(".every-directory-trash");
-    if !path.exists() {
-        fs::create_dir(&path).map_err(|e| e.to_string())?;
-    }
-    if fs::symlink_metadata(&path)
-        .map_err(|e| e.to_string())?
-        .file_type()
-        .is_symlink()
-        || !path.is_dir()
-    {
-        return Err("휴지통 경로가 올바르지 않습니다.".into());
-    }
-    Ok(path)
-}
-// 복구 정보를 먼저 기록한 다음 원본을 앱 휴지통으로 옮긴다.
-fn trash(engine: &Engine, location: &Location, source: &Path) -> Result<TrashItem, String> {
-    protect(engine, source)?;
-    let root = engine
-        .roots()
-        .into_iter()
-        .find(|r| r.id == location.root_id)
-        .ok_or("연결 폴더가 없습니다.")?;
-    let directory = trash_dir(Path::new(&root.absolute_path))?;
-    let id = Uuid::new_v4().to_string();
-    let item = TrashItem {
-        id: id.clone(),
-        root_id: root.id,
-        path: location.path.clone(),
-        name: source.file_name().unwrap().to_string_lossy().to_string(),
-        deleted_at: now(),
-    };
-    let record = directory.join(format!("{id}.json"));
-    write_json(&record, &item)?;
-    if let Err(error) = move_unused(source, &directory.join(&id)) {
-        let _ = fs::remove_file(record);
-        return Err(error);
-    }
-    Ok(item)
-}
-// 파일을 운영체제 휴지통으로 옮긴다. 휴지통에서 직접 되살릴 수 있다.
-fn system_trash(path: &Path) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    {
-        use objc2_foundation::{NSFileManager, NSString, NSURL};
-        let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
-        return NSFileManager::defaultManager()
-            .trashItemAtURL_resultingItemURL_error(&url, None)
-            .map_err(|error| format!("휴지통으로 옮기지 못했습니다: {}", error.localizedDescription()));
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::UI::Shell::{SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE, SHFILEOPSTRUCTW};
-        // \\?\ 접두사는 셸 작업이 받지 않으므로 떼고, 목록 끝을 두 번의 0으로 표시한다.
-        let text = path.to_string_lossy();
-        let plain = text.strip_prefix(r"\\?\").unwrap_or(&text);
-        let mut wide: Vec<u16> = std::ffi::OsStr::new(plain).encode_wide().collect();
-        wide.extend([0, 0]);
-        let mut operation: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
-        operation.wFunc = FO_DELETE;
-        operation.pFrom = wide.as_ptr();
-        operation.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT) as u16;
-        let result = unsafe { SHFileOperationW(&mut operation) };
-        if result != 0 || operation.fAnyOperationsAborted != 0 {
-            return Err(format!("휴지통으로 옮기지 못했습니다(오류 {result})."));
-        }
-        return Ok(());
-    }
-    #[allow(unreachable_code)]
-    Err(format!("이 운영체제에서는 휴지통을 쓸 수 없습니다: {}", path.display()))
-}
-
-// 복구할 수 있는 앱 휴지통 항목만 반환한다.
-pub fn list_trash(engine: &Engine) -> Result<Vec<TrashItem>, String> {
-    let mut result = vec![];
-    for root in engine.roots() {
-        let directory = Path::new(&root.absolute_path).join(".every-directory-trash");
-        if !directory.exists() {
-            continue;
-        }
-        if fs::symlink_metadata(&directory)
-            .map_err(|e| e.to_string())?
-            .file_type()
-            .is_symlink()
-        {
-            continue;
-        }
-        for item in fs::read_dir(&directory).map_err(|e| e.to_string())? {
-            let path = item.map_err(|e| e.to_string())?.path();
-            if path.extension().is_none_or(|e| e != "json") {
-                continue;
-            }
-            if let Ok(item) =
-                serde_json::from_slice::<TrashItem>(&fs::read(&path).map_err(|e| e.to_string())?)
-            {
-                if Uuid::parse_str(&item.id).is_ok()
-                    && item.root_id == root.id
-                    && directory.join(&item.id).exists()
-                {
-                    result.push(item);
-                }
-            }
-        }
-    }
-    result.sort_by_key(|i| std::cmp::Reverse(i.deleted_at));
-    Ok(result)
 }
 // 이름 변경 규칙을 미리 계산하고 중복을 검사한다.
 pub fn rename_names(sources: &[PathBuf], rule: &RenameRule) -> Result<Vec<String>, String> {
@@ -497,67 +348,40 @@ pub fn rename_names(sources: &[PathBuf], rule: &RenameRule) -> Result<Vec<String
     }
     Ok(names)
 }
-// 임시 이름을 거쳐 이름 교환을 지원하고 오류 시 원래 이름으로 되돌린다.
-fn batch_rename(sources: &[PathBuf], names: &[String]) -> Result<(), String> {
-    let targets: Vec<_> = sources
-        .iter()
-        .zip(names)
-        .map(|(p, n)| p.parent().unwrap().join(n))
-        .collect();
-    for target in &targets {
-        let selected = sources.contains(target)
-            || target.canonicalize().is_ok_and(|absolute| {
-                sources
-                    .iter()
-                    .any(|source| source.canonicalize().is_ok_and(|p| p == absolute))
-            });
-        if !selected {
+// 여러 항목을 한꺼번에 옮기거나 이름을 바꾼다. 서로 이름을 맞바꿀 수 있고, 하나라도 실패하면 모두 제자리로 돌린다.
+pub(crate) fn relocate(pairs: &[(PathBuf, PathBuf)]) -> Result<(), String> {
+    let same = |first: &Path, second: &Path| first == second || first.canonicalize().is_ok_and(|first| second.canonicalize().is_ok_and(|second| first == second));
+    for (_, target) in pairs {
+        // 함께 옮기는 항목의 자리는 비게 되므로 써도 된다.
+        if !pairs.iter().any(|(source, _)| same(source, target)) {
             unused(target)?;
         }
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
     }
-    let staged: Vec<_> = sources
+    if let [(source, target)] = pairs {
+        match rename_new(source, target) {
+            // 대소문자만 바꾸는 경우처럼 같은 파일이면 아래에서 임시 이름을 거친다.
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && same(source, target) => {}
+            // 다른 드라이브로 옮겼던 항목을 되돌릴 때는 운영체제의 이동 기능을 쓴다.
+            #[cfg(windows)]
+            Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => return crate::windows_file_ops::transfer(pairs, true),
+            result => return result.map_err(|error| explain(error, source, target)),
+        }
+    }
+    let staged: Vec<PathBuf> = pairs.iter().map(|(source, _)| source.with_file_name(format!(".ed-work-{}", Uuid::new_v4()))).collect();
+    // (지금 위치, 옮길 위치): 모두 임시 이름으로 옮긴 다음 새 이름으로 옮긴다.
+    let steps: Vec<(&Path, &Path)> = pairs
         .iter()
-        .map(|p| {
-            p.parent()
-                .unwrap()
-                .join(format!(".ed-work-{}", Uuid::new_v4()))
-        })
+        .zip(&staged)
+        .map(|((source, _), stage)| (source.as_path(), stage.as_path()))
+        .chain(pairs.iter().zip(&staged).map(|((_, target), stage)| (stage.as_path(), target.as_path())))
         .collect();
-    let mut staged_count = 0;
-    let mut moved_count = 0;
-    let result = (|| {
-        for (source, stage) in sources.iter().zip(&staged) {
-            move_unused(source, stage)?;
-            staged_count += 1;
-        }
-        for (stage, target) in staged.iter().zip(&targets) {
-            move_unused(stage, target)?;
-            moved_count += 1;
-        }
-        Ok::<_, String>(())
-    })();
-    if let Err(error) = result {
-        let mut recovery = vec![];
-        for i in (0..moved_count).rev() {
-            if let Err(e) = move_unused(&targets[i], &staged[i]) {
-                recovery.push(e);
-            }
-        }
-        for i in (0..staged_count).rev() {
-            if staged[i].exists() {
-                if let Err(e) = move_unused(&staged[i], &sources[i]) {
-                    recovery.push(e);
-                }
-            }
-        }
-        return Err(if recovery.is_empty() {
-            error
-        } else {
-            format!(
-                "{error}; 복구하지 못한 임시 파일이 있습니다: {}",
-                recovery.join(", ")
-            )
-        });
+    for (done, (from, to)) in steps.iter().enumerate() {
+        let Err(error) = move_unused(from, to) else { continue };
+        let kept: Vec<String> = steps[..done].iter().rev().filter_map(|(from, to)| move_unused(to, from).err()).collect();
+        return Err(if kept.is_empty() { error } else { format!("{error}; 복구하지 못한 임시 파일이 있습니다: {}", kept.join(", ")) });
     }
     Ok(())
 }
@@ -627,20 +451,14 @@ fn unzip(source: &Path, destination: &Path) -> Result<(), String> {
     let mut names = HashSet::new();
     for i in 0..archive.len() {
         let mut item = archive.by_index(i).map_err(|e| e.to_string())?;
-        let name = item.name().to_string();
-        let relative = item
-            .enclosed_name()
-            .ok_or("ZIP 경로가 폴더 밖을 가리킵니다.")?;
-        if name.contains('\\')
-            || name.starts_with('/')
-            || item.unix_mode().is_some_and(|m| m & 0o170000 == 0o120000)
-        {
-            return Err("ZIP에 허용하지 않는 경로나 링크가 있습니다.".into());
+        let relative = PathBuf::from(crate::document::zip_name(&item));
+        if item.unix_mode().is_some_and(|m| m & 0o170000 == 0o120000) {
+            return Err("ZIP에 허용하지 않는 링크가 있습니다.".into());
         }
         for part in relative.components() {
             match part {
                 std::path::Component::Normal(s) => validate_name(&s.to_string_lossy())?,
-                _ => return Err("ZIP 경로가 올바르지 않습니다.".into()),
+                _ => return Err("ZIP에 폴더 밖을 가리키는 경로가 있습니다.".into()),
             }
         }
         if !names.insert(
@@ -852,8 +670,10 @@ fn properties(engine: &Engine, request: &Operation) -> Result<Value, String> {
     } else {
         None
     };
+    // 파일 하나를 볼 때는 지금 편집 중인 사람도 알려 준다.
+    let editor = (sources.len() == 1 && sources[0].is_file()).then(|| crate::document::editor(&sources[0])).flatten();
     Ok(
-        json!({"path":crate::file_clipboard::path_text(&sources[0]),"files":files,"directories":directories,"bytes":bytes,"modified":modified,"sha256":hash,"cached":indexed_at.is_some(),"indexedAt":indexed_at,"partial":partial}),
+        json!({"path":crate::file_clipboard::path_text(&sources[0]),"files":files,"directories":directories,"bytes":bytes,"modified":modified,"sha256":hash,"cached":indexed_at.is_some(),"indexedAt":indexed_at,"partial":partial,"editor":editor}),
     )
 }
 
@@ -991,7 +811,6 @@ fn check_opener(command: &mut Command) -> Result<(), String> {
 }
 // 검증된 연결 폴더 안에서 파일 작업을 직렬 실행한다.
 pub fn operate(engine: &Arc<Engine>, request: Operation) -> Result<Value, String> {
-    let started = Instant::now();
     if ["properties", "hash"].contains(&request.action.as_str()) {
         return properties(engine, &request);
     }
@@ -1053,222 +872,118 @@ pub fn operate(engine: &Arc<Engine>, request: Operation) -> Result<Value, String
         }
         return Ok(json!({"count":1}));
     }
-    let _operation = engine.operations.lock().unwrap();
-    let acquired = Instant::now();
+    perform(engine, |log| change(engine, &request, log))
+}
+
+// 파일을 바꾸는 작업을 실행하고, 무엇이 바뀌었는지 log에 적는다.
+fn change(engine: &Engine, request: &Operation, log: &mut Log) -> Result<Value, String> {
+    let action = request.action.as_str();
+    if ["undo", "redo"].contains(&action) {
+        return undo::run(engine, action == "undo", log);
+    }
+    if action == "restore" {
+        let kept = trash::find(engine, request.trash_id.as_deref().ok_or("복구 항목을 선택해 주세요.")?)?;
+        trash::restore(&kept)?;
+        log.label = undo::label(std::slice::from_ref(&kept.original), "복원");
+        log.add(Change::Created(kept.original));
+        return Ok(json!({"count":1}));
+    }
     if request.entries.len() > 200 {
         return Err("한 번에 200개까지 선택해 주세요.".into());
     }
-    let mut locations = vec![];
-    let mut sources = vec![];
-    for location in &request.entries {
-        let source = engine.resolve(location)?;
-        if !sources.contains(&source) {
-            locations.push(location.clone());
-            sources.push(source);
+    let sources = outermost(request.entries.iter().map(|location| engine.resolve(location)).collect::<Result<Vec<_>, _>>()?);
+    if sources.is_empty() && !["mkdir", "mkfile"].contains(&action) {
+        return Err("파일이나 폴더를 선택해 주세요.".into());
+    }
+    if ["move", "trash", "rename", "batchRename", "duplicate"].contains(&action) {
+        for source in &sources {
+            protect(engine, source)?;
         }
     }
-    let selected = sources.clone();
-    let filtered: Vec<_> = sources
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| {
-            !selected
-                .iter()
-                .any(|other| other != *p && p.starts_with(other))
-        })
-        .map(|(i, p)| (locations[i].clone(), p.clone()))
-        .collect();
-    let locations: Vec<_> = filtered.iter().map(|(l, _)| l.clone()).collect();
-    let sources: Vec<_> = filtered.into_iter().map(|(_, p)| p).collect();
-    let mut changed = vec![];
-    let result = (|| {
-        if request.action == "restore" {
-            let id = request
-                .trash_id
-                .as_deref()
-                .ok_or("복구 항목을 선택해 주세요.")?;
-            Uuid::parse_str(id).map_err(|_| "휴지통 번호가 올바르지 않습니다.")?;
-            let item = list_trash(engine)?
-                .into_iter()
-                .find(|i| i.id == id)
-                .ok_or("휴지통 항목이 없습니다.")?;
-            let root = engine
-                .roots()
-                .into_iter()
-                .find(|r| r.id == item.root_id)
-                .ok_or("연결 폴더가 없습니다.")?;
-            let relative = Path::new(&item.path);
-            if relative.is_absolute()
-                || item.path.contains('\\')
-                || relative
-                    .components()
-                    .any(|c| !matches!(c, std::path::Component::Normal(_)))
-            {
-                return Err("복구 경로가 올바르지 않습니다.".into());
-            }
-            let parent = relative.parent().unwrap_or(Path::new(""));
-            let destination = engine.resolve(&Location {
-                root_id: item.root_id.clone(),
-                path: parent.to_string_lossy().replace('\\', "/"),
-            })?;
-            let target = destination.join(relative.file_name().ok_or("복구 파일명이 없습니다.")?);
-            validate_name(&target.file_name().unwrap().to_string_lossy())?;
-            let directory = trash_dir(Path::new(&root.absolute_path))?;
-            let source = directory.join(id);
-            if fs::symlink_metadata(&source)
-                .map_err(|e| e.to_string())?
-                .file_type()
-                .is_symlink()
-            {
-                return Err("링크는 복구할 수 없습니다.".into());
-            }
-            move_unused(&source, &target)?;
-            changed.push(target);
-            fs::remove_file(directory.join(format!("{id}.json"))).map_err(|e| e.to_string())?;
-            return Ok(json!({"count":1}));
-        }
-        if sources.is_empty() && !["mkdir", "mkfile"].contains(&request.action.as_str()) {
-            return Err("파일이나 폴더를 선택해 주세요.".into());
-        }
-        if ["move", "trash", "rename", "batchRename", "duplicate"]
-            .contains(&request.action.as_str())
-        {
-            for source in &sources {
-                protect(engine, source)?;
-            }
-        }
-        if request.action == "duplicate" {
-            let mut names = vec![];
-            for source in &sources {
-                let parent = source.parent().ok_or("상위 폴더가 없습니다.")?;
-                let extension = if source.is_file() {
-                    source
-                        .extension()
-                        .and_then(|s| s.to_str())
-                        .map(|s| format!(".{s}"))
-                        .unwrap_or_default()
-                } else {
-                    String::new()
-                };
-                let stem = if source.is_file() {
-                    source.file_stem()
-                } else {
-                    source.file_name()
-                }
-                .ok_or("파일명이 없습니다.")?
-                .to_string_lossy();
-                let target = (1..=9999)
-                    .map(|number| {
-                        parent.join(format!(
-                            "{stem} 사본{}{extension}",
-                            if number == 1 {
-                                String::new()
-                            } else {
-                                format!(" {number}")
-                            }
-                        ))
-                    })
-                    .find(|target| {
-                        fs::symlink_metadata(target)
-                            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-                    })
-                    .ok_or("사본 이름을 만들 수 없습니다.")?;
-                validate_name(&target.file_name().unwrap().to_string_lossy())?;
-                let staging = tempfile::Builder::new()
-                    .prefix(".ed-work-")
-                    .tempdir_in(parent)
-                    .map_err(|e| e.to_string())?;
-                let output = staging.path().join("result");
-                copy_node(source, &output)?;
-                move_unused(&output, &target)?;
-                names.push(target.file_name().unwrap().to_string_lossy().to_string());
-                changed.push(target);
-            }
-            return Ok(json!({"count":names.len(), "names":names}));
-        }
-        if request.action == "trash" {
-            let mut records = vec![];
-            for (location, source) in locations.iter().zip(&sources) {
-                // 탐색 전용 위치에는 앱 휴지통 폴더를 만들지 않고 운영체제 휴지통(Windows 휴지통·macOS 휴지통)으로 보낸다.
-                if location.root_id.starts_with(crate::volumes::PLACE_PREFIX) {
-                    protect(engine, source)?;
-                    system_trash(source)?;
-                } else {
-                    records.push(trash(engine, location, source)?);
-                }
-                changed.push(source.clone());
-            }
-            return Ok(json!({"count":records.len(),"records":records}));
-        }
-        if ["rename", "batchRename"].contains(&request.action.as_str()) {
-            let names = if request.action == "rename" {
-                if sources.len() != 1 {
-                    return Err("이름을 바꿀 항목 하나를 선택해 주세요.".into());
-                }
-                vec![request.name.clone().ok_or("새 이름을 입력해 주세요.")?]
-            } else {
-                rename_names(
-                    &sources,
-                    request.rule.as_ref().ok_or("이름 변경 규칙이 없습니다.")?,
-                )?
-            };
-            for name in &names {
-                validate_name(name)?;
-            }
-            batch_rename(&sources, &names)?;
-            for (source, name) in sources.iter().zip(&names) {
-                changed.push(source.clone());
-                changed.push(source.parent().unwrap().join(name));
-            }
-            return Ok(json!({"count":sources.len(),"names":names}));
-        }
-        let destination = engine.resolve(
-            request
-                .destination
-                .as_ref()
-                .ok_or("대상 폴더를 선택해 주세요.")?,
-        )?;
-        if !destination.is_dir() {
-            return Err("대상은 폴더여야 합니다.".into());
-        }
-        if ["mkdir", "mkfile", "zip", "unzip", "resizeImages"].contains(&request.action.as_str()) {
-            let name = request.name.as_deref().ok_or("이름을 입력해 주세요.")?;
-            validate_name(name)?;
-            let target = destination.join(name);
-            unused(&target)?;
-            if sources.iter().any(|s| target.starts_with(s)) {
-                return Err("원본 내부에 결과를 만들 수 없습니다.".into());
-            }
-            if request.action == "mkdir" {
-                fs::create_dir(&target).map_err(|e| e.to_string())?;
-                changed.push(target);
-                return Ok(json!({"count":1}));
-            }
-            if request.action == "mkfile" {
-                OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&target)
-                    .map_err(|e| e.to_string())?;
-                changed.push(target);
-                return Ok(json!({"count":1}));
-            }
-            if request.action == "resizeImages" {
-                let result = resize(
-                    &sources,
-                    &destination,
-                    name,
-                    request.image.as_ref().ok_or("이미지 옵션이 없습니다.")?,
-                )?;
-                changed.push(target);
-                return Ok(result);
-            }
-            let staging = tempfile::Builder::new()
-                .prefix(".ed-work-")
-                .tempdir_in(&destination)
-                .map_err(|e| e.to_string())?;
+    if action == "duplicate" {
+        log.label = undo::label(&sources, "사본 만들기");
+        let mut names = vec![];
+        for source in &sources {
+            let parent = source.parent().ok_or("상위 폴더가 없습니다.")?;
+            let target = duplicate_target(source, parent)?;
+            let staging = tempfile::Builder::new().prefix(".ed-work-").tempdir_in(parent).map_err(|e| e.to_string())?;
             let output = staging.path().join("result");
-            if request.action == "zip" {
+            copy_node(source, &output)?;
+            move_unused(&output, &target)?;
+            names.push(target.file_name().unwrap().to_string_lossy().to_string());
+            log.add(Change::Created(target));
+        }
+        return Ok(json!({"count":names.len(), "names":names}));
+    }
+    if action == "trash" {
+        log.label = undo::label(&sources, "삭제");
+        // 탐색 전용 위치에는 앱 휴지통 폴더를 만들지 않고 운영체제 휴지통(Windows 휴지통·macOS 휴지통)으로 보낸다.
+        let system = request.entries.iter().all(|location| location.root_id.starts_with(crate::volumes::PLACE_PREFIX));
+        let mut records = vec![];
+        for source in &sources {
+            let kept = trash::put(engine, source, system)?;
+            records.extend(kept.item.clone());
+            log.add(Change::Trashed(kept));
+        }
+        return Ok(json!({"count":sources.len(),"records":records}));
+    }
+    if ["rename", "batchRename"].contains(&action) {
+        let names = if action == "rename" {
+            if sources.len() != 1 {
+                return Err("이름을 바꿀 항목 하나를 선택해 주세요.".into());
+            }
+            vec![request.name.clone().ok_or("새 이름을 입력해 주세요.")?]
+        } else {
+            rename_names(&sources, request.rule.as_ref().ok_or("이름 변경 규칙이 없습니다.")?)?
+        };
+        for name in &names {
+            validate_name(name)?;
+        }
+        let pairs: Vec<_> = sources.iter().zip(&names).map(|(source, name)| (source.clone(), source.with_file_name(name))).filter(|(source, target)| source != target).collect();
+        relocate(&pairs)?;
+        if !pairs.is_empty() {
+            log.label = undo::label(&sources, "이름 변경");
+            log.add(Change::Moved(pairs));
+        }
+        return Ok(json!({"count":sources.len(),"names":names}));
+    }
+    let destination = engine.resolve(request.destination.as_ref().ok_or("대상 폴더를 선택해 주세요.")?)?;
+    if !destination.is_dir() {
+        return Err("대상은 폴더여야 합니다.".into());
+    }
+    if ["copy", "move"].contains(&action) {
+        let moving = action == "move";
+        log.label = undo::label(&sources, if moving { "이동" } else { "복사" });
+        return transfer::run(engine, &sources, &destination, moving, &request.conflict, log);
+    }
+    if !["mkdir", "mkfile", "zip", "unzip", "resizeImages"].contains(&action) {
+        return Err("지원하지 않는 파일 작업입니다.".into());
+    }
+    let name = request.name.as_deref().ok_or("이름을 입력해 주세요.")?;
+    validate_name(name)?;
+    let target = destination.join(name);
+    unused(&target)?;
+    if sources.iter().any(|source| target.starts_with(source)) {
+        return Err("원본 내부에 결과를 만들 수 없습니다.".into());
+    }
+    let mut result = json!({"count":sources.len().max(1)});
+    let kind = match action {
+        "mkdir" => {
+            fs::create_dir(&target).map_err(|e| e.to_string())?;
+            "폴더 만들기"
+        }
+        "mkfile" => {
+            OpenOptions::new().write(true).create_new(true).open(&target).map_err(|e| e.to_string())?;
+            "파일 만들기"
+        }
+        "resizeImages" => {
+            result = resize(&sources, &destination, name, request.image.as_ref().ok_or("이미지 옵션이 없습니다.")?)?;
+            "이미지 변환"
+        }
+        _ => {
+            let staging = tempfile::Builder::new().prefix(".ed-work-").tempdir_in(&destination).map_err(|e| e.to_string())?;
+            let output = staging.path().join("result");
+            if action == "zip" {
                 if !name.to_lowercase().ends_with(".zip") {
                     return Err("압축 파일 이름은 .zip으로 끝나야 합니다.".into());
                 }
@@ -1280,100 +995,25 @@ pub fn operate(engine: &Arc<Engine>, request: Operation) -> Result<Value, String
                 unzip(&sources[0], &output)?;
             }
             move_unused(&output, &target)?;
-            changed.push(target);
-            return Ok(json!({"count":sources.len()}));
+            if action == "zip" { "압축" } else { "압축 풀기" }
         }
-        if !["copy", "move"].contains(&request.action.as_str()) {
-            return Err("지원하지 않는 파일 작업입니다.".into());
-        }
-        let mut unique = HashSet::new();
-        let mut targets = vec![];
-        for source in &sources {
-            if source.is_dir() && destination.starts_with(source) {
-                return Err("원본 폴더 내부로 복사하거나 이동할 수 없습니다.".into());
-            }
-            if request.action == "copy" {
-                targets.push(copy_target(source, &destination, &mut unique)?);
-            } else {
-                targets.push(destination.join(source.file_name().unwrap()));
-            }
-        }
-        unique.clear();
-        for (source, target) in sources.iter().zip(&targets) {
-            if request.action == "move" && source == target {
-                continue;
-            }
-            unused(target)?;
-            if target.starts_with(source) || !unique.insert(target.to_string_lossy().to_lowercase())
-            {
-                return Err("원본 내부 또는 중복된 대상으로 복사할 수 없습니다.".into());
-            }
-        }
-        if request.action == "copy" {
-            copy_prepared(&sources, &targets, &mut changed)?;
-            return Ok(json!({"count":sources.len()}));
-        }
-        #[cfg(windows)]
-        {
-            move_prepared(&sources, &targets, &mut changed)?;
-            return Ok(json!({"count":sources.len()}));
-        }
-        #[cfg(not(windows))]
-        for (i, (source, target)) in sources.iter().zip(&targets).enumerate() {
-            if request.action == "move" && source == target {
-                continue;
-            }
-            let staging = tempfile::Builder::new()
-                .prefix(".ed-work-")
-                .tempdir_in(&destination)
-                .map_err(|e| e.to_string())?;
-            let output = staging.path().join("result");
-            if request.action == "move" && move_unused(source, &output).is_ok() {
-                if let Err(error) = move_unused(&output, target) {
-                    if let Err(recovery) = move_unused(&output, source) {
-                        let kept = staging.keep();
-                        return Err(format!(
-                            "{error}; 원본 복구 실패: {recovery}. 보관 위치: {}",
-                            kept.display()
-                        ));
-                    }
-                    return Err(error);
-                }
-                changed.push(source.clone());
-            } else {
-                copy_node(source, &output)?;
-                move_unused(&output, target)?;
-                if request.action == "move" {
-                    changed.push(target.clone());
-                    trash(engine, &locations[i], source)?;
-                    changed.push(source.clone());
-                }
-            }
-            changed.push(target.clone());
-        }
-        #[cfg(not(windows))]
-        Ok(json!({"count":sources.len()}))
-    })();
-    let transferred = Instant::now();
-    if !changed.is_empty() {
-        let refreshed = engine.refresh(&changed);
-        if result.is_ok() {
-            refreshed?;
-        }
-    }
-    result.map(|mut result| {
-        if let Some(object) = result.as_object_mut() {
-            object.insert(
-                "timings".into(),
-                json!({
-                    "queueMs":(acquired-started).as_secs_f64()*1000.0,
-                    "fileMs":(transferred-acquired).as_secs_f64()*1000.0,
-                    "indexMs":transferred.elapsed().as_secs_f64()*1000.0,
-                }),
-            );
-        }
-        result
-    })
+    };
+    log.label = undo::label(std::slice::from_ref(&target), kind);
+    log.add(Change::Created(target));
+    Ok(result)
+}
+
+// ‘이름 사본’, ‘이름 사본 2’처럼 비어 있는 사본 이름을 찾는다.
+fn duplicate_target(source: &Path, parent: &Path) -> Result<PathBuf, String> {
+    let file = source.is_file();
+    let extension = source.extension().filter(|_| file).map(|extension| format!(".{}", extension.to_string_lossy())).unwrap_or_default();
+    let stem = (if file { source.file_stem() } else { source.file_name() }).ok_or("파일명이 없습니다.")?.to_string_lossy();
+    let target = (1..=9999)
+        .map(|number| parent.join(format!("{stem} 사본{}{extension}", if number == 1 { String::new() } else { format!(" {number}") })))
+        .find(|target| fs::symlink_metadata(target).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))
+        .ok_or("사본 이름을 만들 수 없습니다.")?;
+    validate_name(&target.file_name().unwrap().to_string_lossy())?;
+    Ok(target)
 }
 
 // LiteralPath와 작은따옴표 이스케이프로 UNC·공백·대괄호·따옴표가 든 경로를 연다.

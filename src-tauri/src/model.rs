@@ -149,7 +149,7 @@ pub struct ImageOptions {
 }
 
 // 파일 작업 요청을 하나의 명확한 자료형으로 전달한다.
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Operation {
     pub action: String,
@@ -160,10 +160,13 @@ pub struct Operation {
     pub rule: Option<RenameRule>,
     pub trash_id: Option<String>,
     pub image: Option<ImageOptions>,
+    // 복사·이동할 이름이 겹칠 때의 처리 방법. 없으면 복사는 번호를 붙이고 이동은 멈춘다.
+    #[serde(default)]
+    pub conflict: crate::transfer::Conflict,
 }
 
 // 앱 휴지통에 보관된 원본 위치와 삭제 시각이다.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrashItem {
     pub id: String,

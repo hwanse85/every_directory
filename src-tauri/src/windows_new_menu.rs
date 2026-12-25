@@ -394,24 +394,22 @@ pub fn show(
             if id < FIRST || id > 0x7fff {
                 return Err("Windows 메뉴 명령이 올바르지 않습니다.".into());
             }
-            let _operation = engine.operations.lock().unwrap();
-            if engine.resolve(&location)? != path {
-                return Err("메뉴를 연 뒤 폴더 위치가 변경되었습니다. 다시 시도해 주세요.".into());
-            }
-            let before = names(&path)?;
-            let command = menu.invoke(id, &path);
-            let created: Vec<PathBuf> = names(&path)?
-                .difference(&before)
-                .map(|name| path.join(name))
-                .collect();
-            let refreshed = if created.is_empty() {
-                Ok(())
-            } else {
-                engine.refresh(&created)
-            };
+            let mut created: Vec<PathBuf> = vec![];
+            let result = crate::operations::perform(&engine, |log| {
+                if engine.resolve(&location)? != path {
+                    return Err("메뉴를 연 뒤 폴더 위치가 변경되었습니다. 다시 시도해 주세요.".into());
+                }
+                let before = names(&path)?;
+                let command = menu.invoke(id, &path);
+                created = names(&path)?.difference(&before).map(|name| path.join(name)).collect();
+                log.label = crate::undo::label(&created, "만들기");
+                for path in &created {
+                    log.add(crate::undo::Change::Created(path.clone()));
+                }
+                command.map(|_| serde_json::json!({}))
+            });
             *engine.progress.lock().unwrap() = None;
-            command?;
-            refreshed?;
+            result?;
             Ok(NewResult {
                 invoked: true,
                 created: created

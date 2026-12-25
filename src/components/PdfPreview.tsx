@@ -45,7 +45,7 @@ export default function PdfPreview({ url }: { url: string }) {
         if (alive) {
           setError(
             cause.name === "PasswordException"
-              ? "암호가 필요한 PDF입니다. 다운로드 후 열어 주세요."
+              ? "암호가 걸린 PDF입니다. 기본 앱에서 열어 암호를 입력해 주세요."
               : `PDF를 읽지 못했습니다: ${cause.message}`,
           );
           setLoading(false);

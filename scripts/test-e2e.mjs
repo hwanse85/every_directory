@@ -11,7 +11,7 @@ import os from "node:os";
 import { prepare, suggestedFolders } from "./e2e-fixtures.mjs";
 const suite = process.argv[2] ?? "search";
 // macOS(WKWebView)에서는 플랫폼 공용 스위트만 실행한다. shell-new·history-monitor·windows는 Windows 셸·클립보드 감시를 검증한다.
-const macSuites = ["ux", "quick", "empty", "desktop", "audit", "portable", "search", "explorer", "history", "layout", "columns", "tree", "actions", "grid", "clipboard", "drag", "transfer"];
+const macSuites = ["ux", "quick", "empty", "desktop", "audit", "portable", "search", "explorer", "history", "layout", "columns", "tree", "actions", "grid", "clipboard", "drag", "transfer", "undo", "documents"];
 if (process.platform !== "win32" && !(process.platform === "darwin" && macSuites.includes(suite)))
   throw new Error(`Windows WebView2에서 실행하세요. macOS에서는 ${macSuites.join(", ")} 스위트를 지원합니다.`);
 const mac = process.platform === "darwin";
@@ -126,6 +126,8 @@ await copyFile(
   path.resolve(process.env.CARGO_TARGET_DIR || "src-tauri/target", mac ? "debug/every-directory" : "debug/every-directory.exe"),
   executable,
 );
+// 앱이 끝날 때까지 기다린다. 신호로 죽은 앱은 exitCode가 비어 있으므로 signalCode도 본다.
+const ended = (app) => new Promise((resolve) => app.exitCode !== null || app.signalCode ? resolve() : app.once("exit", resolve));
 let child = spawn(executable, [], {
   env,
   stdio: "inherit",
@@ -141,8 +143,8 @@ try {
   let beforeRestart;
   while (Date.now() < deadline) {
     if (startupError) throw startupError;
-    if (child.exitCode !== null)
-      throw new Error(`앱 조기 종료 ${child.exitCode}`);
+    if (child.exitCode !== null || child.signalCode)
+      throw new Error(`앱 조기 종료 ${child.exitCode ?? child.signalCode}`);
     try {
       const v = JSON.parse(
         await readFile(path.join(data, "smoke-report.json"), "utf8"),
@@ -150,7 +152,7 @@ try {
       if (v.finished || v.stage === "complete" || v.stage?.endsWith("failed")) {
         if(["history","portable"].includes(suite)&&v.restart&&!beforeRestart){
           beforeRestart=v;
-          child.kill();await new Promise(resolve=>child.exitCode!==null?resolve():child.once("exit",resolve));
+          child.kill();await ended(child);
           await writeFile(path.join(data,"smoke-report.json"),JSON.stringify({stage:"restarting"}));
           child=spawn(executable,[],{env:{...env,EVERY_DIRECTORY_HISTORY_RESTART:"1"},stdio:"inherit",windowsHide:true});
           child.once("error",e=>{startupError=e;});
@@ -184,9 +186,7 @@ try {
   if (!report?.passed) process.exitCode = 1;
 } finally {
   child.kill();
-  await new Promise((r) =>
-    child.exitCode !== null ? r() : child.once("exit", r),
-  );
+  await ended(child);
   if (clipboardGuard) {
     const restored = new Promise((resolve, reject) => {
       let output = "";

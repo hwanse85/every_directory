@@ -2013,7 +2013,7 @@ h2 {
   color: #a3b1c8;
   font-size: 10px;
   padding: 12px 24px;
-  background: #fbfbfc;
+  background: var(--surface-soft);
 }
 .preview-meta > .button {
   margin-left: auto;

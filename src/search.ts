@@ -16,53 +16,13 @@ import type {
 // "und"(언어 미지정)는 한국어 Windows에서 기본 언어인 ko-KR로 풀려 같은 문제가 남으므로 "en"을 명시한다.
 export const fileCollator = new Intl.Collator("en", { numeric: true });
 
+// 파일 유형별 확장자. 엔진(src-tauri/src/search.rs)의 목록과 같게 유지한다.
 const extensions: Record<Exclude<FileCategory, "all" | "folder">, string[]> = {
-  document: [
-    "pdf",
-    "doc",
-    "docx",
-    "hwp",
-    "hwpx",
-    "txt",
-    "md",
-    "xlsx",
-    "xls",
-    "ppt",
-    "pptx",
-    "csv",
-  ],
-  image: [
-    "png",
-    "jpg",
-    "jpeg",
-    "gif",
-    "svg",
-    "webp",
-    "avif",
-    "heic",
-    "fig",
-    "psd",
-    "ai",
-  ],
-  code: [
-    "js",
-    "jsx",
-    "ts",
-    "tsx",
-    "py",
-    "json",
-    "html",
-    "css",
-    "scss",
-    "go",
-    "rs",
-    "java",
-    "yml",
-    "yaml",
-    "sh",
-  ],
-  audio: ["mp3", "wav", "flac", "m4a", "ogg", "mp4", "mov", "webm"],
-  archive: ["zip", "7z", "rar", "tar", "gz"],
+  document: "pdf doc docx docm dot dotx rtf hwp hwpx hwt txt md xls xlsx xlsm xlsb xlt xltx csv tsv ppt pptx pptm pps ppsx pot potx odt ods odp show cell msg eml dwg dxf dgn".split(" "),
+  image: "png jpg jpeg gif svg webp avif heic bmp tif tiff ico fig psd ai".split(" "),
+  code: "js jsx ts tsx py json html css scss go rs java yml yaml sh xml sql ipynb c h cpp cs bat ps1".split(" "),
+  audio: "mp3 wav flac m4a ogg mp4 mov webm avi mkv wmv".split(" "),
+  archive: "zip 7z rar tar gz tgz alz egg".split(" "),
 };
 
 // 한글 조합과 대소문자 차이를 정규화한다.
@@ -139,6 +99,13 @@ function composingAlternative(char: string): string | undefined {
   return `${escapePattern(base)}${separatorRun}${initialClass(split[1])}`;
 }
 
+// 문서 번호를 하이픈·밑줄·점 없이 입력해도 이름의 구분 기호를 건너뛰어 맞춘다(엔진과 같은 조건: 숫자가 든 영문·숫자 네 글자 이상).
+function numberPattern(text: string): RE2JS | undefined {
+  const letters = Array.from(text).filter((letter) => !separatorChars.includes(letter) && letter !== " ");
+  if (!/^[\x20-\x7e]*\d[\x20-\x7e]*$/.test(text) || letters.length < 4) return undefined;
+  return RE2JS.compile(letters.map(escapePattern).join(separatorRun), RE2JS.CASE_INSENSITIVE);
+}
+
 // 입력한 초성만 한글 음절 범위로 펼쳐 일반 검색과 함께 적용한다.
 // 한글이 들어간 검색어는 글자 사이의 공백·구분 기호를 건너뛰고, 입력 중인 마지막 음절의 받침도 다음 글자 첫소리로 본다.
 export function initialPattern(value: string): RE2JS | undefined {
@@ -148,7 +115,7 @@ export function initialPattern(value: string): RE2JS | undefined {
   );
   const wildcard = /[*?]/.test(text);
   const korean = hasInitial || /[가-힣]/.test(text);
-  if (!korean && !wildcard) return undefined;
+  if (!korean && !wildcard) return numberPattern(text);
   const letters = Array.from(korean ? text.replace(/\s/gu, "") : text);
   let lastLetter = letters.length - 1;
   while (lastLetter >= 0 && /[*?]/.test(letters[lastLetter])) lastLetter--;
@@ -339,7 +306,7 @@ export class FileIndex {
           const korean = /[ㄱ-ㅎ가-힣]/.test(literal);
           const keys = korean
             ? initialGrams(choseong(literal))
-            : !options.fullPath
+            : !options.fullPath && !numberPattern(literal)
               ? trigrams(literal)
               : [];
           for (const gram of keys) {
@@ -379,6 +346,8 @@ export class FileIndex {
       const entry = this.entries[i];
       if(!visibleFile(entry,{showHidden:options.showHidden??false,showTemporary:options.showTemporary??false,showRecycleBin:options.showRecycleBin??false}))continue;
       if (options.rootId && entry.rootId !== options.rootId) continue;
+      if (options.rootId && options.folder && !entry.path.startsWith(`${options.folder}/`)) continue;
+      if (options.modifiedAfter !== undefined && (entry.modified ?? 0) < options.modifiedAfter) continue;
       if (options.category !== "all" && categoryOf(entry) !== options.category)
         continue;
       if (

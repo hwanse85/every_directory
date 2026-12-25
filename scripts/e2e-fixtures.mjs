@@ -1,8 +1,9 @@
 import {execFileSync} from "node:child_process";
 import { createWriteStream } from "node:fs";
-import { mkdir, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, utimes, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
+import { gunzipSync } from "node:zlib";
 import sharp from "sharp";
 import yazl from "yazl";
 
@@ -41,12 +42,47 @@ function koreanPdf() {
 async function contentFixtures(folder) {
   await mkdir(folder, { recursive: true });
   await officeFile(path.join(folder, "초안 문서.docx"), [["word/document.xml", "<w:document><w:body><w:p><w:r><w:t>계약 </w:t></w:r><w:r><w:t>해지 조건을 정리합니다</w:t></w:r></w:p></w:body></w:document>"]]);
-  await officeFile(path.join(folder, "정산 표.xlsx"), [["xl/sharedStrings.xml", "<sst><si><t>계약 해지 위약금</t></si></sst>"]]);
+  await officeFile(path.join(folder, "정산 표.xlsx"), [["xl/sharedStrings.xml", "<sst><si><t>계약 해지 위약금</t></si></sst>"], ["xl/worksheets/sheet1.xml", '<worksheet><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c></row></sheetData></worksheet>']]);
   await officeFile(path.join(folder, "발표 자료.pptx"), [["ppt/slides/slide1.xml", "<p:sld><a:p><a:r><a:t>계약 해지 일정</a:t></a:r></a:p></p:sld>"]]);
   await officeFile(path.join(folder, "검토 의견.hwpx"), [["Contents/section0.xml", "<hs:sec><hp:p><hp:run><hp:t>계약 해지 검토</hp:t></hp:run></hp:p></hs:sec>"]]);
   await writeFile(path.join(folder, "스캔 본.pdf"), koreanPdf());
   // CP949(EUC-KR)로 저장한 메모: 계약 해지
   await writeFile(path.join(folder, "옛날 메모.txt"), Buffer.from([0xb0, 0xe8, 0xbe, 0xe0, 0x20, 0xc7, 0xd8, 0xc1, 0xf6]));
+}
+
+// 미리보기 검증 문서: 한글·옛 오피스는 저장소의 시험 문서를 쓰고, 나머지는 여기서 만든다.
+async function documentFixtures(folder) {
+  await mkdir(folder, { recursive: true });
+  const samples = path.resolve("src-tauri/tests/documents");
+  const hangul = await readFile(path.join(samples, "report.hwp"));
+  await writeFile(path.join(folder, "설계 보고서.hwp"), hangul);
+  await copyFile(path.join(samples, "contract.doc"), path.join(folder, "용역 계약.doc"));
+  await copyFile(path.join(samples, "settlement.xls"), path.join(folder, "정산 내역.xls"));
+  await writeFile(path.join(folder, "분기 발표.ppt"), gunzipSync(await readFile(path.join(samples, "slides.ppt.gz"))));
+  await officeFile(path.join(folder, "회의록.docx"), [["word/document.xml", "<w:document><w:body><w:p><w:r><w:t>주간 회의록</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>담당</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>기한</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p><w:r><w:t>배관팀</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>3월 15일</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>"]]);
+  await officeFile(path.join(folder, "예산.xlsx"), [
+    ["xl/workbook.xml", '<workbook><sheets><sheet name="집행" r:id="rId1"/><sheet name="계획" r:id="rId2"/></sheets></workbook>'],
+    ["xl/_rels/workbook.xml.rels", '<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Target="worksheets/sheet2.xml"/></Relationships>'],
+    ["xl/worksheets/sheet1.xml", '<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>항목</t></is></c><c r="B1" t="inlineStr"><is><t>금액</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>출장비</t></is></c><c r="B2"><v>125000</v></c></row></sheetData></worksheet>'],
+    ["xl/worksheets/sheet2.xml", '<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>다음 분기 계획</t></is></c></row></sheetData></worksheet>'],
+  ]);
+  await officeFile(path.join(folder, "발표 초안.pptx"), [["ppt/slides/slide1.xml", "<p:sld><a:p><a:r><a:t>첫 장 제목</a:t></a:r></a:p></p:sld>"], ["ppt/slides/slide2.xml", "<p:sld><a:p><a:r><a:t>둘째 장 내용</a:t></a:r></a:p></p:sld>"]]);
+  await officeFile(path.join(folder, "검토서.hwpx"), [["Contents/section0.xml", "<hs:sec><hp:p><hp:run><hp:t>한글 새 형식 검토서</hp:t></hp:run></hp:p></hs:sec>"]]);
+  await officeFile(path.join(folder, "자료 묶음.zip"), [["도면/배관도.dwg", "x"], ["읽어 보세요.txt", "안내"]]);
+  await writeFile(path.join(folder, "안내.pdf"), pdf());
+  // 암호를 건 한글 문서: 머리글의 암호 표시(2)를 켠다.
+  const locked = Buffer.from(hangul);
+  locked[locked.indexOf("HWP Document File") + 36] |= 2;
+  await writeFile(path.join(folder, "암호 문서.hwp"), locked);
+  // 문서 보안 프로그램이 감싼 파일: 원래 형식의 표시가 사라진다.
+  await writeFile(path.join(folder, "보안 문서.docx"), Buffer.concat([Buffer.from("SECURED\0\x01\x02"), Buffer.from(Array.from({ length: 4000 }, (_, n) => (n * 31) % 251))]));
+  // 다른 사람이 열어 둔 문서: 오피스가 만드는 ~$ 파일(1바이트 길이 + 이름, 54바이트부터 유니코드 이름)
+  await officeFile(path.join(folder, "공동 작업.docx"), [["word/document.xml", "<w:document><w:body><w:p><w:r><w:t>공동 작업 문서</w:t></w:r></w:p></w:body></w:document>"]]);
+  const owner = Buffer.alloc(162);
+  const name = "김예시";
+  owner.writeUInt16LE(name.length, 54);
+  owner.write(name, 56, "utf16le");
+  await writeFile(path.join(folder, "~$동 작업.docx"), owner);
 }
 
 // PDF 렌더러 검증용 최소 3페이지 문서. 각 객체의 실제 바이트 위치로 xref를 만든다.
@@ -120,6 +156,28 @@ export async function prepare(root, suite) {
     // 색인하지 않은 위치(이 PC)의 탐색·작업 검증용. 연결 폴더 바깥(같은 임시 폴더)에 둔다.
     await mkdir(path.join(path.dirname(root),"색인 밖 폴더","하위"),{recursive:true});
     await writeFile(path.join(path.dirname(root),"색인 밖 폴더","바깥 파일.txt"),"색인 밖 원본");
+    return;
+  }
+  if (suite === "documents") {
+    await documentFixtures(path.join(root, "문서"));
+    return;
+  }
+  if (suite === "undo") {
+    const write = async (name, text) => { await mkdir(path.dirname(path.join(root, name)), { recursive: true }); await writeFile(path.join(root, name), text); };
+    for (const folder of ["옮기기/대상", "충돌/받은 폴더"]) await mkdir(path.join(root, folder), { recursive: true });
+    await write("이름/가.txt", "이름");
+    for (const number of [1, 2, 3]) await write(`일괄/사진 ${number}.txt`, `사진 ${number}`);
+    await write("삭제/지울 문서.txt", "지울 내용");
+    await write("삭제/남길 문서.txt", "남길 내용");
+    await write("옮기기/자료.txt", "자료");
+    await write("충돌/받은 폴더/보고서.txt", "예전 내용");
+    await write("충돌/받은 폴더/기존.txt", "기존");
+    await utimes(path.join(root, "충돌/받은 폴더/보고서.txt"), new Date("2026-01-05"), new Date("2026-01-05"));
+    await write("충돌/보고서.txt", "새 내용");
+    // 색인하지 않은 위치(이 PC). 여기서 지우면 운영체제 휴지통으로 간다.
+    await mkdir(path.join(path.dirname(root), "색인 밖 폴더"), { recursive: true });
+    await writeFile(path.join(path.dirname(root), "색인 밖 폴더", "바깥 문서.txt"), "바깥 내용");
+    await writeFile(path.join(path.dirname(root), "색인 밖 폴더", "바깥 이웃.txt"), "이웃");
     return;
   }
   if(suite==="audit"){

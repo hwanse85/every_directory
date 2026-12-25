@@ -46,6 +46,7 @@ import {
   Terminal,
   TextCursorInput,
   Trash2,
+  Undo2,
   type LucideIcon,
 } from "lucide-react";
 import { createPortal } from "react-dom";
@@ -56,6 +57,7 @@ type Action = ToolRequest["action"];
 interface Item {
   action?: Action;
   group?: string;
+  run?: () => void;
   label: string;
   icon: LucideIcon;
   shortcut?: string;
@@ -78,6 +80,7 @@ export function FileContextMenu({
   onClose,
   pasteLabel = "현재 폴더에 붙여넣기",
   onWindowsNew,
+  undo,
 }: {
   x: number;
   y: number;
@@ -89,6 +92,8 @@ export function FileContextMenu({
   onClose: () => void;
   pasteLabel?: string;
   onWindowsNew?:(point:{x:number;y:number})=>void;
+  // 되돌릴 수 있는 마지막 파일 작업. 빈 곳을 눌렀을 때만 보여 준다.
+  undo?: { label: string; run: () => void };
 }) {
   const layer = useRef<HTMLDivElement>(null);
   const menu = useRef<HTMLDivElement>(null);
@@ -111,6 +116,7 @@ export function FileContextMenu({
           : entries[0].name
         : "현재 폴더",
       items: [
+        ...(undo && !count ? [{ run: undo.run, label: `실행 취소: ${undo.label}`, icon: Undo2, shortcut: `${mod}Z` }] : []),
         {
           action: "open",
           label: "기본 앱으로 열기",
@@ -467,7 +473,10 @@ export function FileContextMenu({
   function choose(item: Item,source?:HTMLElement) {
     if (item.disabled) return;
     if(item.action==="nativeNew"&&onWindowsNew){const bounds=(source??document.activeElement as HTMLElement)?.getBoundingClientRect();const point={x:bounds?.left??x,y:bounds?.bottom??y};onClose();onWindowsNew(point);return;}
-    if (item.action) {
+    if (item.run) {
+      onClose();
+      item.run();
+    } else if (item.action) {
       onAction(item.action);
       onClose();
     }
@@ -477,6 +486,13 @@ export function FileContextMenu({
     const modifier = event.metaKey || event.ctrlKey;
     const key = event.key.toLowerCase();
     let action: Action | undefined;
+    if (modifier && key === "z" && !event.shiftKey && undo) {
+      event.preventDefault();
+      event.stopPropagation();
+      onClose();
+      undo.run();
+      return;
+    }
     if (modifier) {
       if (event.shiftKey && key === "c") action = "copyPath";
       else if (event.shiftKey && key === "n") action = "mkdir";

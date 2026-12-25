@@ -238,29 +238,21 @@ pub fn initial_pattern(value: &str) -> Result<Option<regex::Regex>, String> {
         .map_err(|error| error.to_string())
 }
 
-// 파일 확장자와 폴더 여부로 분류를 결정한다.
-pub(crate) fn category(directory: bool, extension: &str) -> &'static str {
-    if directory {
-        return "folder";
+// 파일 유형별 확장자. 화면의 src/search.ts 목록과 같게 유지한다.
+const CATEGORIES: [(&str, &str); 5] = [
+    ("document", "pdf doc docx docm dot dotx rtf hwp hwpx hwt txt md xls xlsx xlsm xlsb xlt xltx csv tsv ppt pptx pptm pps ppsx pot potx odt ods odp show cell msg eml dwg dxf dgn"),
+    ("image", "png jpg jpeg gif svg webp avif heic bmp tif tiff ico fig psd ai"),
+    ("code", "js jsx ts tsx py json html css scss go rs java yml yaml sh xml sql ipynb c h cpp cs bat ps1"),
+    ("audio", "mp3 wav flac m4a ogg mp4 mov webm avi mkv wmv"),
+    ("archive", "zip 7z rar tar gz tgz alz egg"),
+];
+
+// 항목이 고른 유형(문서·이미지·폴더 등)에 드는지 본다.
+pub(crate) fn in_category(directory: bool, extension: &str, group: &str) -> bool {
+    if directory || group == "folder" {
+        return directory && group == "folder";
     }
-    for (group, extensions) in [
-        (
-            "document",
-            "pdf doc docx hwp hwpx txt md xlsx xls ppt pptx csv",
-        ),
-        ("image", "png jpg jpeg gif svg webp avif heic fig psd ai"),
-        (
-            "code",
-            "js jsx ts tsx py json html css scss go rs java yml yaml sh",
-        ),
-        ("audio", "mp3 wav flac m4a ogg mp4 mov webm"),
-        ("archive", "zip 7z rar tar gz"),
-    ] {
-        if extensions.split_whitespace().any(|e| e == extension) {
-            return group;
-        }
-    }
-    "all"
+    CATEGORIES.iter().any(|(name, extensions)| *name == group && extensions.split(' ').any(|item| item == extension))
 }
 
 // 인접 글자 뒤바뀜을 포함한 편집 거리를 계산한다.
@@ -443,7 +435,7 @@ impl<'a> Scan<'a> {
         if part.scope.as_ref().is_some_and(|scope| !scope[record.folder as usize])
             || self.options.modified_after.is_some_and(|start| record.modified < start)
             || !self.visible(record.flags | folder.flags)
-            || (self.options.category != "all" && category(record.directory(), record.extension()) != self.options.category)
+            || (self.options.category != "all" && !in_category(record.directory(), record.extension(), &self.options.category))
         {
             return None;
         }
@@ -560,10 +552,6 @@ impl Index {
             self.content.remove(id);
         }
         self.content.extend(added);
-    }
-    // 본문 색인 항목을 차례로 돌려준다(저장용).
-    pub fn content_entries(&self) -> impl Iterator<Item = (&String, &String)> {
-        self.content.iter()
     }
     // 본문 색인에 든 항목 수와 본문 글자 바이트 수
     pub fn content_size(&self) -> (usize, usize) {

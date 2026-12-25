@@ -1,12 +1,13 @@
 // 본문 검색: 설정에서 켜면 연결 폴더의 문서 글자를 뽑아 메모리 색인에 두고,
-// 앱 데이터의 content-index.bin에 압축해 저장한다. 끄면 색인과 파일을 지운다.
-use crate::store::Engine;
+// 앱 데이터의 content-index-2.bin에 압축해 저장한다. 끄면 색인과 파일을 지운다.
+use crate::{document, store::Engine};
 use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
-    io::{Read, Write},
+    cmp::Reverse,
+    collections::{HashMap, HashSet},
+    io::{BufReader, Write},
     path::Path,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -16,21 +17,21 @@ use std::{
 };
 
 // 글자를 그대로 읽는 형식
-const TEXT_TYPES: &[&str] = &[
+pub(crate) const TEXT_TYPES: &[&str] = &[
     "txt", "md", "markdown", "csv", "tsv", "log", "json", "xml", "html", "htm", "css", "js", "jsx", "ts", "tsx", "py", "rs", "go", "java", "kt",
     "swift", "c", "h", "cpp", "hpp", "cs", "sh", "bat", "ps1", "yml", "yaml", "ini", "toml", "sql", "rtf",
 ];
-// 압축 안의 XML에서 글자를 뽑는 형식
-const OFFICE_TYPES: &[&str] = &["docx", "xlsx", "pptx", "hwpx"];
 // 파일 하나의 최대 크기와 뽑아 둘 최대 글자 바이트
 const MAX_FILE: u64 = 20 * 1024 * 1024;
 const MAX_TEXT: usize = 64 * 1024;
-// 전체 본문 색인 한도(메모리)
+// 전체 본문 색인 한도(메모리). 넘으면 오래된 문서부터 뺀다.
 const MAX_TOTAL: usize = 256 * 1024 * 1024;
+// 새 문서를 넣는 동안 잠시 한도를 넘어도 되는 크기
+const MARGIN: usize = 16 * 1024 * 1024;
 
 // 본문 색인 대상 확장자인지 확인한다.
 pub fn supported(extension: &str) -> bool {
-    TEXT_TYPES.contains(&extension) || OFFICE_TYPES.contains(&extension) || extension == "pdf"
+    TEXT_TYPES.contains(&extension) || document::office(extension) || extension == "pdf"
 }
 
 // UTF-8·UTF-16(BOM)·CP949(완성형 한글) 순서로 바이트를 글자로 바꾼다.
@@ -86,102 +87,13 @@ fn cp949(_bytes: &[u8]) -> Option<String> {
     None
 }
 
-// XML에서 태그를 빼고 글자만 남긴다. 문단·셀 끝은 줄바꿈으로 둔다.
-pub fn xml_text(xml: &str) -> String {
-    let mut out = String::with_capacity(xml.len() / 3);
-    let mut rest = xml;
-    while let Some(start) = rest.find('<') {
-        entities(&rest[..start], &mut out);
-        let Some(end) = rest[start..].find('>') else { break };
-        let tag = &rest[start + 1..start + end];
-        // 문단(w:p, a:p, hp:p, text:p)·표 셀·줄바꿈·탭은 낱말이 붙지 않도록 띄운다.
-        let name = tag.trim_start_matches('/').split(|c: char| c.is_whitespace() || c == '/').next().unwrap_or("");
-        let local = name.rsplit(':').next().unwrap_or(name);
-        if (tag.starts_with('/') && ["p", "tc", "si", "c", "row", "tr", "td", "li"].contains(&local)) || ["br", "tab", "cr", "lineBreak"].contains(&local) {
-            if !out.ends_with('\n') {
-                out.push('\n');
-            }
-        }
-        rest = &rest[start + end + 1..];
-    }
-    entities(rest, &mut out);
-    out
-}
-
-// XML 문자 참조(&amp; &#44228; 등)를 풀어 덧붙인다.
-fn entities(text: &str, out: &mut String) {
-    let mut rest = text;
-    while let Some(at) = rest.find('&') {
-        out.push_str(&rest[..at]);
-        let tail = &rest[at..];
-        let Some(end) = tail.find(';').filter(|e| *e <= 10) else {
-            out.push('&');
-            rest = &tail[1..];
-            continue;
-        };
-        let name = &tail[1..end];
-        let value = match name {
-            "amp" => Some('&'),
-            "lt" => Some('<'),
-            "gt" => Some('>'),
-            "quot" => Some('"'),
-            "apos" => Some('\''),
-            _ if name.starts_with("#x") => u32::from_str_radix(&name[2..], 16).ok().and_then(char::from_u32),
-            _ if name.starts_with('#') => name[1..].parse().ok().and_then(char::from_u32),
-            _ => None,
-        };
-        match value {
-            Some(c) => out.push(c),
-            None => out.push_str(&tail[..=end]),
-        }
-        rest = &tail[end + 1..];
-    }
-    out.push_str(rest);
-}
-
-// docx·xlsx·pptx·hwpx 압축에서 본문 XML을 골라 글자를 뽑는다.
-fn office(path: &Path, extension: &str) -> Result<String, String> {
-    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
-    let mut names: Vec<String> = archive
-        .file_names()
-        .filter(|name| match extension {
-            "docx" => name.starts_with("word/") && (name.ends_with("document.xml") || name.contains("/header") || name.contains("/footer") || name.ends_with("footnotes.xml")),
-            "xlsx" => *name == "xl/sharedStrings.xml" || (name.starts_with("xl/worksheets/sheet") && name.ends_with(".xml")),
-            "pptx" => name.starts_with("ppt/slides/slide") && name.ends_with(".xml"),
-            "hwpx" => name.starts_with("Contents/section") && name.ends_with(".xml"),
-            _ => false,
-        })
-        .map(str::to_owned)
-        .collect();
-    // 슬라이드·구역은 번호 순서대로 읽는다.
-    names.sort_by_key(|name| (name.len(), name.clone()));
-    let mut out = String::new();
-    for name in names {
-        let mut entry = archive.by_name(&name).map_err(|e| e.to_string())?;
-        let mut xml = String::new();
-        // 압축 폭탄을 막으려고 항목 하나는 16MB까지만 읽는다.
-        (&mut entry).take(16 * 1024 * 1024).read_to_string(&mut xml).map_err(|e| e.to_string())?;
-        out.push_str(&xml_text(&xml));
-        out.push('\n');
-        if out.len() >= MAX_TEXT {
-            break;
-        }
-    }
-    Ok(out)
-}
-
 // 파일 하나의 본문을 검색용(소문자·NFC)으로 뽑는다. 너무 크면 앞부분만 둔다.
 pub fn extract(path: &Path, extension: &str) -> Result<String, String> {
-    let text = if OFFICE_TYPES.contains(&extension) {
-        office(path, extension)?
-    } else if extension == "pdf" {
+    let text = if extension == "pdf" {
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
         crate::pdf_text::extract(&bytes, MAX_TEXT)
     } else {
-        let mut bytes = vec![];
-        std::fs::File::open(path).map_err(|e| e.to_string())?.take(MAX_TEXT as u64 * 2).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-        decode(&bytes)
+        document::plain(&document::read(path, extension, MAX_TEXT * 2, usize::MAX).map_err(|e| e.to_string())?.blocks)
     };
     // 연속 공백을 하나로 줄여 색인 크기를 줄인다.
     let mut compact = String::with_capacity(text.len().min(MAX_TEXT));
@@ -197,7 +109,7 @@ pub fn extract(path: &Path, extension: &str) -> Result<String, String> {
     Ok(crate::search::normalize(&compact))
 }
 
-// 저장 파일 한 줄: 항목 id, 수정 시각, 크기, 본문
+// 저장 파일에 이어 적는 문서 하나: 항목 id, 수정 시각, 크기, 본문
 #[derive(Serialize, Deserialize)]
 struct Saved {
     id: String,
@@ -211,19 +123,21 @@ struct Saved {
 pub struct ContentState {
     pub enabled: AtomicBool,
     running: AtomicBool,
-    // 색인한 항목 id → (수정 시각, 크기)
+    // 색인한 항목 id → (수정 시각, 크기). store와 함께 잠글 때는 store를 먼저 잠근다.
     known: Mutex<HashMap<String, (u64, u64)>>,
     pub pending: AtomicUsize,
     pub failed: AtomicUsize,
+    // 한도를 넘어 색인하지 않은 오래된 문서 수
+    skipped: AtomicUsize,
     // 색인한 원본 파일 크기 합
     source_bytes: AtomicUsize,
     wake: Mutex<bool>,
     signal: std::sync::Condvar,
 }
 
-// 저장 파일 위치
+// 저장 파일 위치. 글을 뽑는 방식이 크게 바뀌면 번호를 올려 처음부터 다시 만든다.
 fn saved_path(engine: &Engine) -> std::path::PathBuf {
-    engine.data.join("content-index.bin")
+    engine.data.join("content-index-2.bin")
 }
 
 // 본문 색인을 켜거나 끈다. 끄면 메모리와 저장 파일을 지운다.
@@ -234,6 +148,7 @@ pub fn set_enabled(engine: &Arc<Engine>, enabled: bool) {
         state.known.lock().unwrap().clear();
         state.source_bytes.store(0, Ordering::SeqCst);
         state.pending.store(0, Ordering::SeqCst);
+        state.skipped.store(0, Ordering::SeqCst);
         engine.store.lock().unwrap().index.set_content(HashMap::new());
         let _ = std::fs::remove_file(saved_path(engine));
         wake(engine);
@@ -253,136 +168,175 @@ pub fn wake(engine: &Engine) {
     engine.content.signal.notify_all();
 }
 
-// 저장해 둔 본문 색인을 읽어 메모리 색인에 넣는다.
+// 저장해 둔 본문 색인을 문서 하나씩 읽어 메모리 색인에 넣는다.
 fn load(engine: &Engine) {
     let Ok(file) = std::fs::File::open(saved_path(engine)) else { return };
-    let mut json = String::new();
-    if ZlibDecoder::new(file).read_to_string(&mut json).is_err() {
-        return;
-    }
-    let Ok(saved) = serde_json::from_str::<Vec<Saved>>(&json) else { return };
-    let mut known = engine.content.known.lock().unwrap();
-    let mut texts = HashMap::with_capacity(saved.len());
+    let (mut stamps, mut texts) = (HashMap::new(), HashMap::new());
     let mut bytes = 0usize;
-    for item in saved {
+    for item in serde_json::Deserializer::from_reader(BufReader::new(ZlibDecoder::new(file))).into_iter::<Saved>() {
+        // 끝이 잘린 파일은 읽은 데까지만 쓰고 나머지는 다시 뽑는다.
+        let Ok(item) = item else { break };
         bytes += item.size as usize;
-        known.insert(item.id.clone(), (item.modified, item.size));
+        stamps.insert(item.id.clone(), (item.modified, item.size));
         texts.insert(item.id, item.text);
     }
+    let mut store = engine.store.lock().unwrap();
+    let mut known = engine.content.known.lock().unwrap();
+    // 읽는 동안 본문 검색을 껐으면 넣지 않는다.
+    if !engine.content.enabled.load(Ordering::SeqCst) {
+        return;
+    }
+    *known = stamps;
     engine.content.source_bytes.store(bytes, Ordering::SeqCst);
-    engine.store.lock().unwrap().index.set_content(texts);
+    store.index.set_content(texts);
 }
 
-// 메모리 색인을 압축해 저장한다.
+// 메모리 색인을 압축해 저장한다. 검색을 막거나 메모리를 두 배로 쓰지 않도록 문서 하나씩 꺼내 적는다.
 fn save(engine: &Engine) -> Result<(), String> {
-    let saved: Vec<Saved> = {
-        let known = engine.content.known.lock().unwrap();
-        let store = engine.store.lock().unwrap();
-        store
-            .index
-            .content_entries()
-            .filter_map(|(id, text)| known.get(id).map(|(modified, size)| Saved { id: id.clone(), modified: *modified, size: *size, text: text.clone() }))
-            .collect()
-    };
-    let path = saved_path(engine);
+    let known: Vec<(String, (u64, u64))> = engine.content.known.lock().unwrap().iter().map(|(id, stamp)| (id.clone(), *stamp)).collect();
     let mut file = tempfile::NamedTempFile::new_in(&engine.data).map_err(|e| e.to_string())?;
-    {
-        let mut encoder = ZlibEncoder::new(file.as_file_mut(), Compression::default());
-        serde_json::to_writer(&mut encoder, &saved).map_err(|e| e.to_string())?;
-        encoder.finish().map_err(|e| e.to_string())?.flush().map_err(|e| e.to_string())?;
+    let mut encoder = ZlibEncoder::new(std::io::BufWriter::new(file.as_file_mut()), Compression::default());
+    for (id, (modified, size)) in known {
+        let Some(text) = engine.store.lock().unwrap().index.content.get(&id).cloned() else { continue };
+        serde_json::to_writer(&mut encoder, &Saved { id, modified, size, text }).map_err(|e| e.to_string())?;
     }
-    file.persist(path).map_err(|e| e.to_string())?;
+    encoder.finish().map_err(|e| e.to_string())?.flush().map_err(|e| e.to_string())?;
+    file.persist(saved_path(engine)).map_err(|e| e.to_string())?;
     Ok(())
 }
 
 // 새로 뽑을 문서 하나: 항목 id, 파일 경로, 확장자, 수정 시각, 크기
 type Document = (String, std::path::PathBuf, String, u64, u64);
 
-// 색인 항목과 본문 색인을 비교해 새로 뽑을 문서와 지울 문서를 고른다.
-fn plan(engine: &Engine) -> (Vec<Document>, Vec<String>) {
+// 이번에 할 일: 새로 뽑을 문서, 지울 문서, 한도를 넘어 빼 둔 문서 수
+#[derive(Default)]
+struct Plan {
+    todo: Vec<Document>,
+    removed: Vec<String>,
+    skipped: usize,
+}
+
+// 색인 항목과 본문 색인을 비교한다. 최근에 고친 문서부터 담고, 한도를 넘기는 오래된 문서는 뺀다.
+fn plan(engine: &Engine, limit: usize) -> Plan {
     let store = engine.store.lock().unwrap();
     let known = engine.content.known.lock().unwrap();
-    let mut todo = vec![];
-    let mut seen = std::collections::HashSet::new();
-    for table in &store.index.tables {
-        for record in &table.records {
-            if record.directory() || !supported(record.extension()) || record.size > MAX_FILE {
-                continue;
-            }
-            let id = table.id(record);
-            if known.get(&id) != Some(&(record.modified, record.size)) {
-                todo.push((id.clone(), table.file(record), record.extension().to_owned(), record.modified, record.size));
-            }
-            seen.insert(id);
+    let mut documents: Vec<_> = store
+        .index
+        .tables
+        .iter()
+        .flat_map(|table| table.records.iter().map(move |record| (table, record)))
+        .filter(|(_, record)| !record.directory() && record.size <= MAX_FILE && supported(record.extension()))
+        .collect();
+    documents.sort_unstable_by_key(|(_, record)| Reverse(record.modified));
+    let mut plan = Plan::default();
+    let mut kept = HashSet::new();
+    let mut used = 0;
+    for (table, record) in documents {
+        if used > limit {
+            plan.skipped += 1;
+            continue;
+        }
+        let id = table.id(record);
+        if known.get(&id) == Some(&(record.modified, record.size)) {
+            used += store.index.content.get(&id).map_or(0, String::len);
+        } else {
+            plan.todo.push((id.clone(), table.file(record), record.extension().to_owned(), record.modified, record.size));
+        }
+        kept.insert(id);
+    }
+    plan.removed = known.keys().filter(|id| !kept.contains(id.as_str())).cloned().collect();
+    plan
+}
+
+// 사라졌거나 한도를 넘은 문서를 본문 색인에서 뺀다.
+fn forget(engine: &Engine, removed: &[String]) {
+    let mut store = engine.store.lock().unwrap();
+    let mut known = engine.content.known.lock().unwrap();
+    for id in removed {
+        if let Some((_, size)) = known.remove(id) {
+            engine.content.source_bytes.fetch_sub(size as usize, Ordering::SeqCst);
         }
     }
-    let removed = known.keys().filter(|id| !seen.contains(id.as_str())).cloned().collect();
-    (todo, removed)
+    store.index.update_content(removed, vec![]);
+}
+
+// 문서 묶음의 본문을 뽑아 색인에 넣는다.
+fn read_documents(engine: &Engine, documents: &[Document]) {
+    let mut added = vec![];
+    for (id, path, extension, _, _) in documents {
+        // 읽지 못한 문서(암호·손상)도 같은 버전은 다시 시도하지 않도록 빈 본문으로 적어 둔다.
+        let text = extract(path, extension).unwrap_or_else(|_| {
+            engine.content.failed.fetch_add(1, Ordering::SeqCst);
+            String::new()
+        });
+        added.push((id.clone(), text));
+    }
+    // 뽑는 동안 본문 검색을 껐으면 넣지 않는다.
+    let mut store = engine.store.lock().unwrap();
+    let mut known = engine.content.known.lock().unwrap();
+    if !engine.content.enabled.load(Ordering::SeqCst) {
+        return;
+    }
+    for (id, _, _, modified, size) in documents {
+        if let Some((_, old)) = known.insert(id.clone(), (*modified, *size)) {
+            engine.content.source_bytes.fetch_sub(old as usize, Ordering::SeqCst);
+        }
+        engine.content.source_bytes.fetch_add(*size as usize, Ordering::SeqCst);
+    }
+    store.index.update_content(&[], added);
+}
+
+// 바뀐 문서를 한 차례 반영한다. 바뀐 것이 있었는지와, 한도에 닿아 바로 한 번 더 해야 하는지를 돌려준다.
+fn refresh(engine: &Engine, limit: usize) -> (bool, bool) {
+    let state = &engine.content;
+    let plan = plan(engine, limit);
+    state.pending.store(plan.todo.len(), Ordering::SeqCst);
+    state.skipped.store(plan.skipped, Ordering::SeqCst);
+    let changed = !plan.removed.is_empty() || !plan.todo.is_empty();
+    if !plan.removed.is_empty() {
+        forget(engine, &plan.removed);
+    }
+    let mut again = false;
+    // 100개씩 뽑아 넣어서 진행 중에도 검색할 수 있게 한다.
+    for (done, documents) in plan.todo.chunks(100).enumerate() {
+        if !state.enabled.load(Ordering::SeqCst) {
+            break;
+        }
+        // 한도에 닿으면 멈추고, 다음 차례에 오래된 문서를 뺀 뒤 이어 간다.
+        if done > 0 && engine.store.lock().unwrap().index.content_size().1 > limit + MARGIN {
+            again = true;
+            break;
+        }
+        read_documents(engine, documents);
+        state.pending.store(plan.todo.len().saturating_sub((done + 1) * 100), Ordering::SeqCst);
+    }
+    if !again {
+        state.pending.store(0, Ordering::SeqCst);
+    }
+    (changed, again)
 }
 
 // 본문 색인 작업 스레드: 처음에 저장본을 읽고, 이후 변경을 주기적으로 반영한다.
 fn worker(engine: Arc<Engine>) {
     let _ = engine.wait_ready();
+    let _ = std::fs::remove_file(engine.data.join("content-index.bin"));
     if engine.content.enabled.load(Ordering::SeqCst) {
         load(&engine);
     }
-    let mut dirty = false;
-    let mut last_save = Instant::now();
+    let mut unsaved = false;
+    let mut last_save: Option<Instant> = None;
     loop {
         if engine.content.enabled.load(Ordering::SeqCst) {
-            let (todo, removed) = plan(&engine);
-            engine.content.pending.store(todo.len(), Ordering::SeqCst);
-            if !removed.is_empty() {
-                let mut known = engine.content.known.lock().unwrap();
-                for id in &removed {
-                    if let Some((_, size)) = known.remove(id) {
-                        engine.content.source_bytes.fetch_sub(size as usize, Ordering::SeqCst);
-                    }
-                }
-                drop(known);
-                engine.store.lock().unwrap().index.update_content(&removed, vec![]);
-                dirty = true;
+            let (changed, again) = refresh(&engine, MAX_TOTAL);
+            unsaved |= changed;
+            if again {
+                continue;
             }
-            // 100개씩 뽑아 넣어서 진행 중에도 검색할 수 있게 한다.
-            for chunk in todo.chunks(100) {
-                if !engine.content.enabled.load(Ordering::SeqCst) {
-                    break;
-                }
-                let mut added = vec![];
-                let mut stamps = vec![];
-                for (id, path, extension, modified, size) in chunk {
-                    match extract(path, extension) {
-                        Ok(text) => added.push((id.clone(), text)),
-                        // 읽지 못한 문서(암호·손상)도 같은 버전은 다시 시도하지 않는다.
-                        Err(_) => {
-                            engine.content.failed.fetch_add(1, Ordering::SeqCst);
-                            added.push((id.clone(), String::new()));
-                        }
-                    }
-                    stamps.push((id.clone(), (*modified, *size)));
-                }
-                let total: usize = engine.store.lock().unwrap().index.content_size().1;
-                if total > MAX_TOTAL {
-                    break;
-                }
-                {
-                    let mut known = engine.content.known.lock().unwrap();
-                    for (id, stamp) in stamps {
-                        if let Some((_, old)) = known.insert(id, stamp) {
-                            engine.content.source_bytes.fetch_sub(old as usize, Ordering::SeqCst);
-                        }
-                        engine.content.source_bytes.fetch_add(stamp.1 as usize, Ordering::SeqCst);
-                    }
-                }
-                engine.store.lock().unwrap().index.update_content(&[], added);
-                engine.content.pending.fetch_sub(chunk.len().min(engine.content.pending.load(Ordering::SeqCst)), Ordering::SeqCst);
-                dirty = true;
-            }
-            engine.content.pending.store(0, Ordering::SeqCst);
-            if dirty && (last_save.elapsed() > Duration::from_secs(30) || plan(&engine).0.is_empty()) {
+            // 처음 색인을 마치면 바로, 이후에는 30초에 한 번까지만 저장한다.
+            if unsaved && last_save.is_none_or(|time| time.elapsed() > Duration::from_secs(30)) {
                 let _ = save(&engine);
-                dirty = false;
-                last_save = Instant::now();
+                unsaved = false;
+                last_save = Some(Instant::now());
             }
         }
         // 15초마다 또는 깨울 때까지 기다린다.
@@ -404,6 +358,8 @@ pub fn status(engine: &Engine) -> Value {
         "sourceBytes": engine.content.source_bytes.load(Ordering::SeqCst),
         "pending": engine.content.pending.load(Ordering::SeqCst),
         "failed": engine.content.failed.load(Ordering::SeqCst),
+        "skipped": engine.content.skipped.load(Ordering::SeqCst),
+        "limitBytes": MAX_TOTAL,
     })
 }
 
@@ -450,19 +406,49 @@ mod tests {
     }
 
     #[test]
-    fn extracts_office_documents_and_text() {
+    fn extracts_searchable_text() {
         let dir = tempfile::tempdir().unwrap();
         let docx = office_file(dir.path(), "a.docx", "word/document.xml", r#"<w:document><w:body><w:p><w:r><w:t>계약 </w:t></w:r><w:r><w:t>해지</w:t></w:r></w:p><w:p><w:r><w:t>조건 &amp; 위약금</w:t></w:r></w:p></w:body></w:document>"#);
         assert_eq!(extract(&docx, "docx").unwrap(), "계약 해지 조건 & 위약금");
-        let xlsx = office_file(dir.path(), "a.xlsx", "xl/sharedStrings.xml", r#"<sst><si><t>Invoice</t></si><si><t>합계</t></si></sst>"#);
-        assert_eq!(extract(&xlsx, "xlsx").unwrap(), "invoice 합계");
-        let pptx = office_file(dir.path(), "a.pptx", "ppt/slides/slide1.xml", r#"<p:sld><a:p><a:r><a:t>분기 실적</a:t></a:r></a:p></p:sld>"#);
-        assert_eq!(extract(&pptx, "pptx").unwrap(), "분기 실적");
         let hwpx = office_file(dir.path(), "a.hwpx", "Contents/section0.xml", r#"<hs:sec><hp:p><hp:run><hp:t>설계 검토</hp:t></hp:run></hp:p></hs:sec>"#);
         assert_eq!(extract(&hwpx, "hwpx").unwrap(), "설계 검토");
         let text = dir.path().join("a.txt");
         std::fs::write(&text, "  여러   줄\n\n본문\n").unwrap();
         assert_eq!(extract(&text, "txt").unwrap(), "여러 줄 본문");
+    }
+
+    #[test]
+    fn keeps_newest_documents_within_the_limit() {
+        let (data, files) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        for (name, day) in [("오래된.txt", 1), ("중간.txt", 2), ("최근.txt", 3)] {
+            let path = files.path().join(name);
+            std::fs::write(&path, format!("{name} {}", "가 ".repeat(1000))).unwrap();
+            let time = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + day * 86400);
+            std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_modified(time).unwrap();
+        }
+        let engine = Engine::start(data.path().to_path_buf(), false).unwrap();
+        engine.wait_ready().unwrap();
+        engine.scan(&json!({ "absolutePath": files.path().to_string_lossy() })).unwrap();
+        engine.content.enabled.store(true, Ordering::SeqCst);
+        // 본문 하나가 약 4KB이므로 두 개를 담으면 한도를 넘어 가장 오래된 문서를 뺀다.
+        let limit = 5000;
+        assert!(refresh(&engine, limit).0);
+        assert!(refresh(&engine, limit).0);
+        assert_eq!(refresh(&engine, limit), (false, false), "더 바뀔 것이 없어야 한다");
+        let names = |engine: &Engine| {
+            let mut names: Vec<String> = engine.store.lock().unwrap().index.content.values().map(|text| text.split(' ').next().unwrap().to_owned()).collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names(&engine), ["중간.txt", "최근.txt"]);
+        assert_eq!(status(&engine)["skipped"], 1);
+        // 저장한 본문 색인을 다시 읽으면 그대로 돌아온다.
+        save(&engine).unwrap();
+        engine.content.known.lock().unwrap().clear();
+        engine.store.lock().unwrap().index.set_content(HashMap::new());
+        load(&engine);
+        assert_eq!(names(&engine), ["중간.txt", "최근.txt"]);
+        assert_eq!(refresh(&engine, limit), (false, false));
     }
 
     #[test]

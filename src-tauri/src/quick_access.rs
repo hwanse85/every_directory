@@ -1,5 +1,5 @@
 use crate::{
-    model::{Entry, Location},
+    model::{Entry, Location, SearchOptions},
     store::{now, write_json, Engine},
 };
 use serde::{Deserialize, Serialize};
@@ -224,8 +224,15 @@ pub fn request(engine: &Engine, payload: Value) -> Result<Value, String> {
     serde_json::to_value(access).map_err(|e| e.to_string())
 }
 
-// 끊긴 위치는 제외하고 바로가기 순서대로 현재 파일 정보를 반환한다.
-pub fn suggestions(engine: &Engine) -> Result<Value, String> {
+// 색인에서 최근에 수정한 문서를 최신순으로 구한다. 이미 보여 주는 항목은 뺀다.
+fn recent_documents(engine: &Engine, shown: &[Entry]) -> Result<Vec<Entry>, String> {
+    let options: SearchOptions = serde_json::from_value(json!({"query": "", "category": "document", "limit": 24})).map_err(|e| e.to_string())?;
+    let found = engine.store.lock().unwrap().index.search(&options)?;
+    Ok(found.entries.into_iter().filter(|entry| shown.iter().all(|old| old.id != entry.id)).take(12).collect())
+}
+
+// 끊긴 위치는 제외하고 바로가기 순서대로 현재 파일 정보를 반환한다. recent면 최근 수정한 문서도 함께 준다.
+pub fn suggestions(engine: &Engine, recent: bool) -> Result<Value, String> {
     let (access, warning) = match request(engine, json!({})) {
         Ok(access) => (access, None),
         Err(error) => (json!(QuickAccess::default()), Some(error)),
@@ -248,5 +255,6 @@ pub fn suggestions(engine: &Engine) -> Result<Value, String> {
             break;
         }
     }
-    Ok(json!({"access":access, "entries":entries, "roots":engine.roots(), "warning":warning}))
+    let recent = if recent { recent_documents(engine, &entries)? } else { vec![] };
+    Ok(json!({"access":access, "entries":entries, "recent":recent, "roots":engine.roots(), "warning":warning}))
 }

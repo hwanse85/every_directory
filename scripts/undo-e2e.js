@@ -1,0 +1,148 @@
+// 되돌리기와 이름 충돌 E2E: 파일 작업을 화면에서 하고, 단축키·알림·메뉴로 되돌린 결과를 디스크에서 확인한다.
+(async () => {
+  const kit = window.edKit("undo");
+  const { until, verify, set, key, command, find, dialog, press, list, operation, content, go, select, menu, toast, section, pause } = kit;
+  const same = (left, right) => JSON.stringify([...left].sort()) === JSON.stringify([...right].sort());
+  // 목록에서 이름을 바로 바꾼다.
+  async function rename(from, to) {
+    await select(from);
+    key(find(from), "F2");
+    const input = await until(() => kit.pane().querySelector(".rename-field input"), "이름 입력칸");
+    set(input, to);
+    await pause();
+    key(input, "Enter");
+    await until(async () => (await list("이름")).includes(to), `이름 바꾸기 ${to}`);
+  }
+  await kit.start();
+
+  await section("이름 바꾸기 되돌리기", async () => {
+    await go("이름", "가.txt");
+    await rename("가.txt", "가 최종.txt");
+    const button = await until(() => toast()?.querySelector(".toast-action"), "알림의 실행 취소 단추");
+    verify("이름을 바꾸면 알림에 실행 취소 단추 표시", button.textContent.includes("실행 취소"));
+    button.click();
+    await until(async () => (await list("이름")).includes("가.txt"), "알림 단추로 되돌리기");
+    verify("알림의 실행 취소를 누르면 원래 이름으로 돌아옴", !(await list("이름")).includes("가 최종.txt"));
+    await until(() => find("가.txt"), "되돌린 이름이 목록에 표시");
+    const redo = await until(() => toast()?.querySelector(".toast-action")?.textContent.includes("다시 실행") && toast(), "다시 실행 안내");
+    verify("되돌린 뒤에는 다시 실행을 안내", !!redo);
+    find("가.txt").focus();
+    key(document.activeElement, "y", { ctrlKey: true });
+    await until(async () => (await list("이름")).includes("가 최종.txt"), "다시 실행 단축키");
+    verify("Ctrl+Y로 다시 실행", true);
+    await until(() => find("가 최종.txt"), "다시 실행한 이름 표시");
+    find("가 최종.txt").focus();
+    key(document.activeElement, "z", command);
+    await until(async () => (await list("이름")).includes("가.txt"), "실행 취소 단축키");
+    verify("Ctrl/⌘+Z로 실행 취소", true);
+  });
+
+  await section("일괄 이름 바꾸기 되돌리기", async () => {
+    const before = await list("일괄");
+    await go("일괄", "사진 1.txt");
+    await select(["사진 1.txt", "사진 2.txt", "사진 3.txt"]);
+    await menu("사진 3.txt", "일괄 이름 변경");
+    set(await until(() => document.querySelector('[aria-label="이름 접두사"]'), "일괄 이름 창"), "현장_");
+    await until(() => document.querySelector(".rename-preview")?.textContent.includes("현장_사진 1"), "일괄 미리보기");
+    await until(() => dialog().querySelector(".button.primary:not(:disabled)"), "적용 단추").then((item) => item.click());
+    await until(async () => (await list("일괄")).every((name) => name.startsWith("현장_")), "일괄 이름 적용");
+    await until(() => !dialog() && find("현장_사진 1.txt"), "바뀐 목록");
+    find("현장_사진 1.txt").focus();
+    key(document.activeElement, "z", command);
+    await until(async () => same(await list("일괄"), before), "일괄 이름 되돌리기");
+    verify("일괄 이름 변경 세 개를 한 번에 되돌림", true);
+  });
+
+  await section("삭제 되돌리기", async () => {
+    await go("삭제", "지울 문서.txt");
+    await select("지울 문서.txt");
+    key(document.activeElement, "Delete");
+    await until(() => dialog()?.querySelector(".button.danger"), "삭제 확인").then((item) => item.click());
+    await until(async () => !(await list("삭제")).includes("지울 문서.txt"), "앱 휴지통으로 이동");
+    await until(() => !dialog() && toast()?.querySelector(".toast-action"), "삭제 알림의 실행 취소");
+    key(document.body, "z", command);
+    await until(async () => (await list("삭제")).includes("지울 문서.txt"), "삭제 되돌리기");
+    verify("삭제한 파일을 단축키 한 번으로 원래 자리에 복원", (await content("삭제/지울 문서.txt")) === "지울 내용");
+    // 연결하지 않은 위치(이 PC)는 운영체제 휴지통으로 가며, 그것도 되돌린다.
+    const outside = kit.absolute().replace(/[\\/][^\\/]+$/, (tail) => tail[0] + "색인 밖 폴더");
+    await go(outside, "바깥 문서.txt");
+    await select("바깥 문서.txt");
+    key(document.activeElement, "Delete");
+    await until(() => dialog()?.querySelector(".button.danger"), "운영체제 휴지통 확인").then((item) => item.click());
+    await until(() => !dialog() && !find("바깥 문서.txt"), "운영체제 휴지통으로 이동");
+    await until(() => toast()?.querySelector(".toast-action"), "운영체제 휴지통 알림의 실행 취소");
+    key(document.body, "z", command);
+    await until(() => find("바깥 문서.txt"), "운영체제 휴지통에서 되돌리기");
+    verify("운영체제 휴지통으로 보낸 파일도 단축키로 복원", true);
+  });
+
+  await section("복사·이동·만들기 되돌리기", async () => {
+    await operation("copy", ["옮기기/자료.txt"], { destination: { rootId: kit.root().id, path: "옮기기/대상" } });
+    verify("복사 확인", (await list("옮기기/대상")).includes("자료.txt"));
+    await operation("undo", []);
+    verify("복사를 되돌리면 사본만 사라짐", !(await list("옮기기/대상")).includes("자료.txt") && (await list("옮기기")).includes("자료.txt"));
+    await operation("move", ["옮기기/자료.txt"], { destination: { rootId: kit.root().id, path: "옮기기/대상" } });
+    await operation("undo", []);
+    verify("이동을 되돌리면 원래 폴더로 돌아옴", (await list("옮기기")).includes("자료.txt") && !(await list("옮기기/대상")).includes("자료.txt"));
+    await go("옮기기", "자료.txt");
+    await menu(undefined, "새로 만들기", "새 폴더");
+    const input = await until(() => kit.pane().querySelector(".rename-field input"), "새 폴더 이름 입력칸");
+    key(input, "Escape");
+    const made = await until(async () => (await list("옮기기")).find((name) => name.startsWith("새 폴더")), "새 폴더");
+    await pause(150);
+    await menu(undefined, "실행 취소");
+    await until(async () => !(await list("옮기기")).includes(made), "빈 곳 메뉴의 실행 취소");
+    verify("빈 곳 오른쪽 단추 메뉴의 실행 취소로 새 폴더 만들기를 되돌림", true);
+  });
+
+  // 두 탐색창 사이로 복사해 충돌 창을 띄우고 처리 방법을 고른다.
+  async function collide(name, choice, all = true) {
+    await go("충돌/받은 폴더", "기존.txt", 2);
+    await go("충돌", name, 1);
+    await select(name, 1);
+    key(document.activeElement, "F5");
+    await until(() => dialog()?.querySelector(".button.primary:not(:disabled)"), "복사 확인 창").then((item) => item.click());
+    const conflict = await until(() => document.querySelector("dialog.conflict-dialog[open]"), "이름 충돌 창");
+    if (all) await press(choice, conflict);
+    await until(() => !document.querySelector("dialog.conflict-dialog[open]"), "충돌 창 닫힘");
+    return conflict;
+  }
+
+  await section("이름 충돌 처리", async () => {
+    await go("충돌/받은 폴더", "기존.txt", 2);
+    await go("충돌", "보고서.txt", 1);
+    await select("보고서.txt", 1);
+    key(document.activeElement, "F5");
+    await until(() => dialog()?.querySelector(".button.primary:not(:disabled)"), "복사 확인 창").then((item) => item.click());
+    const conflict = await until(() => document.querySelector("dialog.conflict-dialog[open]"), "이름 충돌 창");
+    verify("충돌 창에 바꾸기·둘 다 보관·건너뛰기와 양쪽 크기·날짜 표시", ["바꾸기", "둘 다 보관", "건너뛰기", "취소"].every((text) => kit.button(text, conflict)) && conflict.textContent.includes("더 최신"));
+    verify("충돌 창이 떠 있는 동안 기존 파일은 그대로", (await content("충돌/받은 폴더/보고서.txt")) === "예전 내용");
+    await press("취소", conflict);
+    await until(() => !dialog() || !document.querySelector("dialog.conflict-dialog[open]"), "충돌 취소");
+    verify("취소하면 아무것도 바뀌지 않음", same(await list("충돌/받은 폴더"), ["기존.txt", "보고서.txt"]) && (await content("충돌/받은 폴더/보고서.txt")) === "예전 내용");
+    if (dialog()) dialog().dispatchEvent(new Event("cancel", { cancelable: true }));
+    await until(() => !dialog(), "복사 창 닫힘");
+  });
+
+  await section("바꾸기와 되돌리기", async () => {
+    await collide("보고서.txt", "바꾸기");
+    await until(async () => (await content("충돌/받은 폴더/보고서.txt")) === "새 내용", "바꾸기 적용");
+    verify("바꾸기는 새 내용으로 덮고 이름을 늘리지 않음", same(await list("충돌/받은 폴더"), ["기존.txt", "보고서.txt"]));
+    await until(() => !dialog(), "전송 창 닫힘");
+    key(document.body, "z", command);
+    await until(async () => (await content("충돌/받은 폴더/보고서.txt")) === "예전 내용", "바꾸기 되돌리기");
+    verify("바꾸기를 되돌리면 덮였던 원래 파일이 돌아옴", true);
+  });
+
+  await section("둘 다 보관·건너뛰기", async () => {
+    await collide("보고서.txt", "둘 다 보관");
+    await until(async () => (await list("충돌/받은 폴더")).includes("보고서 (1).txt"), "둘 다 보관");
+    verify("둘 다 보관은 번호를 붙여 두 파일을 모두 남김", (await content("충돌/받은 폴더/보고서.txt")) === "예전 내용" && (await content("충돌/받은 폴더/보고서 (1).txt")) === "새 내용");
+    await until(() => !dialog(), "전송 창 닫힘");
+    await collide("보고서.txt", "건너뛰기");
+    await until(() => !dialog(), "건너뛴 뒤 창 닫힘");
+    verify("건너뛰기는 두 폴더를 그대로 둠", same(await list("충돌/받은 폴더"), ["기존.txt", "보고서 (1).txt", "보고서.txt"]) && (await content("충돌/받은 폴더/보고서.txt")) === "예전 내용");
+  });
+
+  await kit.finish();
+})();

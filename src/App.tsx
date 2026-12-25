@@ -74,6 +74,8 @@ import {
   FileText,
   Code2,
   Play,
+  Undo2,
+  Redo2,
 } from "lucide-react";
 import {
   IndexClient,
@@ -87,6 +89,8 @@ import {
   type DesktopStatus,
   type CodecJob,
   checkUpdate,
+  watchOperations,
+  cancelledMessage,
 } from "./client";
 import { demoRoots, createDemoEntries } from "./demo";
 import { readPreference, savePreference } from "./storage";
@@ -106,6 +110,9 @@ import type {
   SearchMode,
   ToolRequest,
   TableSort,
+  ConflictChoice,
+  ConflictItem,
+  OperationResult,
 } from "./types";
 import { Explorer, createPane, createTab } from "./components/Explorer";
 import { FileTable, type FileCursor } from "./components/FileTable";
@@ -117,6 +124,7 @@ import { FolderPicker } from "./components/FolderPicker";
 import { Preview } from "./components/Preview";
 import { ResizeHandle } from "./components/ResizeHandle";
 import { CommandPalette, type QuickCommand } from "./components/CommandPalette";
+import { ConflictDialog } from "./components/ConflictDialog";
 import { exportEntries } from "./export";
 import {IndexExclusions} from "./components/IndexExclusions";
 import { FileContextMenu } from "./components/FileContextMenu";
@@ -216,8 +224,8 @@ const toolCards = [
 ] as const;
 const demoEntries = createDemoEntries();
 // 상단 편의 아이콘의 기본 구성과 고를 수 있는 전체 항목.
-const defaultToolbarItems = ["newTab", "newFolder", "refresh", "clipboard", "uuencode", "uudecode"];
-const knownToolbarItems = ["newTab", "newFolder", "refresh", "clipboard", "uuencode", "uudecode", "home", "hidden", "copyOtherPane", "compare", "stats", "duplicates", "batchRename", "terminal", "trashList", "quickSearch", "palette"];
+const defaultToolbarItems = ["newTab", "newFolder", "refresh", "undo", "clipboard", "uuencode", "uudecode"];
+const knownToolbarItems = ["newTab", "newFolder", "refresh", "undo", "redo", "clipboard", "uuencode", "uudecode", "home", "hidden", "copyOtherPane", "compare", "stats", "duplicates", "batchRename", "terminal", "trashList", "quickSearch", "palette"];
 // 색인 없이 탐색만 하는 위치(홈·드라이브·볼륨)의 id인지 확인한다.
 const isPlace = (id: string) => id.startsWith("pc:");
 // 검색 방식 옆 도움말 툴팁에 보여 줄 짧은 사용법. 자세한 설명은 도움말의 section 절에 있다.
@@ -414,7 +422,10 @@ export default function App() {
   >();
   const [clipboard, setClipboard] = useState<FileClipboard>();
   const [preview, setPreview] = useState<FileEntry>();
-  const [toast, setToast] = useState<{ message: string; error?: boolean }>();
+  // undo·redo가 있으면 알림에 ‘실행 취소’·‘다시 실행’ 단추를 붙인다.
+  const [toast, setToast] = useState<{ message: string; error?: boolean; undo?: string; redo?: string }>();
+  const [history, setHistory] = useState<{ undo?: string; redo?: string }>({});
+  const [conflicts, setConflicts] = useState<{ items: ConflictItem[]; moving: boolean; answer: (choices?: Record<string, ConflictChoice>) => void }>();
   const [favorites, setFavorites] = useState<Favorite[]>(
     readPreference("favorites", initialFavorites),
   );
@@ -545,10 +556,38 @@ export default function App() {
   }
 
   // 오류와 처리 결과를 잠시 표시한다.
-  const notify = useCallback(
-    (message: string, error = false) => setToast({ message, error }),
-    [],
-  );
+  // 방금 끝난 파일 작업. 곧이어 나오는 완료 알림에 ‘실행 취소’ 단추를 이어 붙인다.
+  const finished = useRef<{ label: string; at: number } | undefined>(undefined);
+  const notify = useCallback((message: string, error = false) => {
+    const recent = finished.current && performance.now() - finished.current.at < 3000 ? finished.current.label : undefined;
+    finished.current = undefined;
+    // 이름 충돌 창에서 취소한 것은 오류가 아니다.
+    const problem = error && !message.includes(cancelledMessage);
+    setToast({ message: message.replace(/^Error: /, ""), error: problem, undo: problem ? undefined : recent });
+  }, []);
+  useEffect(() => watchOperations(
+    (items, moving) => new Promise((resolve) => setConflicts({ items, moving, answer: (choices) => { setConflicts(undefined); resolve(choices); } })),
+    (result) => {
+      finished.current = { label: result.undo!, at: performance.now() };
+      setHistory({ undo: result.undo });
+      setToast({ message: `${result.undo} 완료`, undo: result.undo });
+    },
+  ), []);
+  // 마지막 파일 작업을 되돌리거나(back) 되돌린 작업을 다시 실행한다.
+  const reverting = useRef(false);
+  const revertLast = useCallback(async (back: boolean) => {
+    if (reverting.current) return;
+    reverting.current = true;
+    try {
+      const result = await client.request<OperationResult>("operation", { action: back ? "undo" : "redo" });
+      setToast({ message: `${back ? "되돌렸습니다" : "다시 실행했습니다"}: ${result.label}`, [back ? "redo" : "undo"]: result.label });
+    } catch (cause) {
+      notify(cause instanceof Error ? cause.message : String(cause), true);
+    } finally {
+      reverting.current = false;
+      setRevision((value) => value + 1);
+    }
+  }, [notify]);
 
   // 창 밖으로 끌기를 시작하지 못한 이유를 알린다.
   useEffect(() => {
@@ -564,6 +603,8 @@ export default function App() {
       setScanning(status.scanning);
       setProgress(status.progress);
       setIndexReady(status.ready !== false);
+      const undo = status.undo ?? undefined, redo = status.redo ?? undefined;
+      setHistory((old) => old.undo === undo && old.redo === redo ? old : { undo, redo });
       const version = `${status.instanceId}:${status.version}`;
       if (version !== serverVersion.current) {
         serverVersion.current = version;
@@ -660,7 +701,7 @@ export default function App() {
     if (!toast) return;
     const timer = setTimeout(
       () => setToast(undefined),
-      toast.error ? 8000 : 3500,
+      toast.error ? 8000 : toast.undo || toast.redo ? 7000 : 3500,
     );
     return () => clearTimeout(timer);
   }, [toast]);
@@ -906,6 +947,14 @@ export default function App() {
         const tab = pane.tabs.find((t) => t.id === pane.activeTab)!;
         navigate(tab.history[tab.cursor], pane.id, true);
       }
+      // 글자를 입력하는 칸에서는 브라우저의 입력 되돌리기를 그대로 쓴다.
+      const typing = event.target instanceof Element && !!event.target.closest('input:not([type="checkbox"]),textarea,select,[contenteditable=true]');
+      const letter = event.key.toLowerCase();
+      if (isDesktop && (event.metaKey || event.ctrlKey) && !event.altKey && !typing && (letter === "z" || (letter === "y" && !event.shiftKey))) {
+        event.preventDefault();
+        if (!event.repeat) void revertLast(letter === "z" && !event.shiftKey);
+        return;
+      }
       if (event.key === "F6") {
         event.preventDefault();
         const next = (panes.findIndex((p) => p.id === activePane) + (event.shiftKey ? panes.length - 1 : 1)) % panes.length;
@@ -918,7 +967,7 @@ export default function App() {
     }
     document.addEventListener("keydown", shortcuts);
     return () => document.removeEventListener("keydown", shortcuts);
-  }, [panes, activePane, navigate]);
+  }, [panes, activePane, navigate, revertLast]);
 
   // 선택한 폴더를 인덱싱하고 완료된 스냅샷만 화면에 반영한다.
   // 네트워크·웹 드라이브 주소를 운영체제에 연결한 뒤 그 폴더를 색인한다.
@@ -1383,6 +1432,10 @@ export default function App() {
       detail: "전체 경로 검색과 설정",
       run: () => setModal("settings"),
     },
+    ...(isDesktop ? [
+      { id: "undo", title: "파일 작업 실행 취소", detail: history.undo ?? "되돌릴 작업 없음", keywords: "undo 되돌리기 취소", run: () => void revertLast(true) },
+      { id: "redo", title: "파일 작업 다시 실행", detail: history.redo ?? "다시 실행할 작업 없음", keywords: "redo 다시", run: () => void revertLast(false) },
+    ] : []),
     ...panes.map((pane, index) => ({
       id: `pane-${index + 1}`,
       title: `탐색창 ${index + 1} 활성화`,
@@ -1426,6 +1479,10 @@ export default function App() {
     { id: "newTab", label: "새 탭", icon: Plus, detail: "활성 탐색창 · Ctrl/⌘ T", run: () => { const pane = panes.find((p) => p.id === activePane) ?? panes[0]; const tab = pane.tabs.find((t) => t.id === pane.activeTab) ?? pane.tabs[0]; navigate(tab.history[tab.cursor], pane.id, true); } },
     { id: "newFolder", label: "새 폴더", icon: FolderPlus, detail: "Ctrl/⌘ Shift N", run: () => runTool("mkdir") },
     { id: "refresh", label: "새로 고침", icon: RefreshCw, detail: "활성 탐색창 목록", run: () => runTool("refresh") },
+    ...(isDesktop ? [
+      { id: "undo", label: "실행 취소", icon: Undo2, detail: `${history.undo ?? "되돌릴 작업 없음"} · Ctrl/⌘ Z`, run: () => void revertLast(true) },
+      { id: "redo", label: "다시 실행", icon: Redo2, detail: `${history.redo ?? "다시 실행할 작업 없음"} · ${isMac ? "⌘⇧Z" : "Ctrl Y"}`, run: () => void revertLast(false) },
+    ] : []),
     { id: "clipboard", label: "클립보드 이력", icon: ClipboardList, run: () => { setToolsTab("clipboard"); setModal("tools"); } },
     { id: "uuencode", label: "UU 인코딩", icon: Binary, detail: "선택한 파일·폴더 → .uue", run: () => runTool("uuencode") },
     { id: "uudecode", label: "UU 디코딩", icon: FileOutput, detail: "선택한 .uue → 원래 파일", run: () => runTool("uudecode") },
@@ -2300,6 +2357,7 @@ export default function App() {
                     {ready && (
                       <Explorer
                         pane={pane}
+                        undo={history.undo ? { label: history.undo, run: () => void revertLast(true) } : undefined}
                         compact={density === "compact"}
                         otherPane={
                           panes.length > 1
@@ -2963,9 +3021,11 @@ export default function App() {
         <Preview
           entry={preview}
           root={allRoots.find((r) => r.id === preview.rootId)!}
+          onOpen={(entry) => void openResult(entry)}
           onClose={() => setPreview(undefined)}
         />
       )}
+      {conflicts && <ConflictDialog items={conflicts.items} moving={conflicts.moving} onAnswer={conflicts.answer} />}
       {toast && (
         <div
           className={`toast ${toast.error ? "error" : ""}`}
@@ -2973,6 +3033,12 @@ export default function App() {
         >
           {toast.error ? <CircleHelp size={17} /> : <CheckCheck size={17} />}
           <span>{toast.message}</span>
+          {(toast.undo || toast.redo) && (
+            <button className="toast-action" title={`${toast.undo ? "실행 취소" : "다시 실행"}: ${toast.undo ?? toast.redo}`} onClick={() => void revertLast(!!toast.undo)}>
+              {toast.undo ? <Undo2 size={13} /> : <Redo2 size={13} />}
+              {toast.undo ? "실행 취소" : "다시 실행"}
+            </button>
+          )}
           <button
             className="icon-button"
             aria-label="알림 닫기"

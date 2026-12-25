@@ -92,6 +92,8 @@ interface Props {
   otherPane?: { location: Location; label: string };
   onNavigateOther: (location: Location) => void;
   onRevealLocation: (location: Location) => void;
+  // 되돌릴 수 있는 마지막 파일 작업
+  undo?: { label: string; run: () => void };
 }
 
 // 새로 만든 항목이 목록에 나타나길 기다리는 시간. 느린 디스크·네트워크 드라이브에서도 이름 입력칸을 연다.
@@ -123,6 +125,7 @@ export function Explorer({
   otherPane,
   onNavigateOther,
   onRevealLocation,
+  undo,
 }: Props) {
   const tab = pane.tabs.find((t) => t.id === pane.activeTab) ?? pane.tabs[0];
   const location = tab.history[tab.cursor];
@@ -1243,6 +1246,7 @@ export function Explorer({
           hidden={showHidden}
           onClose={closeContext}
           onAction={(action) => setLocalTool({ action, id: performance.now() })}
+          undo={undo}
           onWindowsNew={supportsWindowsNew&&!nativeCreating&&root&&!root.demo?(point)=>void createNative(point):undefined}
         />
       )}
@@ -1285,9 +1289,11 @@ export function Explorer({
               </div>
             </div>
             <p className="modal-footnote">
-              {paneTransfer === "copy"
-                ? "같은 이름이 있으면 (1), (2) 순서로 사본을 만듭니다."
-                : "같은 이름이 있으면 기존 파일을 보호하고 안내합니다."}
+              {isDesktop
+                ? "같은 이름이 있으면 바꾸기·둘 다 보관·건너뛰기 가운데 고를 수 있습니다."
+                : paneTransfer === "copy"
+                  ? "같은 이름이 있으면 (1), (2) 순서로 사본을 만듭니다."
+                  : "같은 이름이 있으면 기존 파일을 보호하고 안내합니다."}
             </p>
             {transferError && (
               <p className="operation-error" role="alert">
@@ -1327,8 +1333,8 @@ export function Explorer({
         >
           <div className="modal-content">
             <p>
-              선택한 폴더로 파일을 가져옵니다. 복사할 때 같은 이름이 있으면 (1), (2) 순서로 이름을 붙입니다.
-              {externalTransfer ? " 외부 파일은 원본을 보존하여 복사합니다." : " 이동할 때 이름이 충돌하면 기존 파일을 보호하고 안내합니다."}
+              선택한 폴더로 파일을 가져옵니다. {isDesktop ? "같은 이름이 있으면 바꾸기·둘 다 보관·건너뛰기 가운데 고를 수 있습니다." : "복사할 때 같은 이름이 있으면 (1), (2) 순서로 이름을 붙이고, 이동할 때는 기존 파일을 보호하고 안내합니다."}
+              {externalTransfer ? " 외부 파일은 원본을 보존하여 복사합니다." : ""}
             </p>
             {transferError && (
               <p className="operation-error" role="alert">
