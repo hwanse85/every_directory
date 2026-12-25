@@ -202,8 +202,16 @@
     key(document.activeElement, "v", command);
     const image = await until(() => pane().querySelector(".rename-field input"), "그림 이름 입력칸");
     verify("캡처한 그림을 붙여넣으면 PNG 파일을 만듦", /^캡처 \d{4}-\d\d-\d\d \d{6}\.png$/.test(image.value), image.value);
+    const pasted = image.value;
     key(image, "Escape");
     await until(() => !pane().querySelector(".rename-field"), "이름 입력 끝");
+    // 시험용 그림은 2×2 화소(빨강·초록·파랑·흰색)다.
+    const saved = await fetch(window.__TAURI_INTERNALS__.convertFileSrc(`${kit.root().id}/모을 곳/${pasted}`, "edfile"));
+    const bitmap = await createImageBitmap(await saved.blob());
+    const canvas = new OffscreenCanvas(2, 2).getContext("2d");
+    canvas.drawImage(bitmap, 0, 0);
+    const dots = [...canvas.getImageData(0, 0, 2, 2).data].join();
+    verify("붙여넣은 그림의 크기와 화소가 캡처한 그림과 같음", bitmap.width === 2 && bitmap.height === 2 && dots === "255,0,0,255,0,255,0,255,0,0,255,255,255,255,255,255", dots);
   });
 
   await section("여러 폴더 만들기", async () => {

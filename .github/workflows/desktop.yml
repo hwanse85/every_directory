@@ -19,12 +19,6 @@ jobs:
           workspaces: src-tauri
       - run: npm ci
       - run: npm run test:rust
-      # 작업 폴더(D:)와 임시 폴더(C:)가 다른 드라이브라 실제로 드라이브 사이를 옮기고, 관리 공유를 네트워크 드라이브로 연결해 본다.
-      - name: Two Windows drives and a mapped network drive
-        if: runner.os == 'Windows'
-        env:
-          ED_CROSS_VOLUME_DIRECTORY: ${{ github.workspace }}
-        run: cargo test --manifest-path src-tauri/Cargo.toml --test native_transfer_volumes --test network_drives -- --ignored --nocapture --test-threads=1
       - name: Windows dependency notices
         if: runner.os == 'Windows'
         run: npm run licenses:check -- --native
@@ -36,6 +30,13 @@ jobs:
         with:
           name: Windows-E2E-reports
           path: test-results/e2e/
+      # 작업 폴더(D:)와 임시 폴더(C:)가 다른 드라이브라 실제로 드라이브 사이를 옮기고, 관리 공유를 네트워크 드라이브로 연결해 본다.
+      - name: Two Windows drives and a mapped network drive
+        if: runner.os == 'Windows'
+        timeout-minutes: 15
+        env:
+          ED_CROSS_VOLUME_DIRECTORY: ${{ github.workspace }}
+        run: cargo test --manifest-path src-tauri/Cargo.toml --test native_transfer_volumes --test network_drives --no-fail-fast -- --ignored --nocapture --test-threads=1
       # 서명 인증서 비밀값이 등록돼 있으면 서명(macOS는 공증까지)하고, 없으면 지금처럼 서명 없이 빌드한다.
       # 필요한 비밀값은 docs/release-signing.md에 정리했다.
       - name: Build (signed when signing secrets exist)

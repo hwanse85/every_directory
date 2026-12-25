@@ -79,7 +79,7 @@ fn business_names_regression_table() {
             queries.push((typed, true));
         }
         // 3) 영문 이름의 약어 앞 세 글자
-        let short = acronym(name);
+        let short: String = acronym(name).collect();
         if short.len() >= 3 && stem(name).starts_with(|c: char| c.is_ascii_alphabetic()) {
             queries.push((short[..3].to_owned(), false));
         }
@@ -136,9 +136,9 @@ fn english_acronyms_rank_below_name_matches() {
             assert!(!run(&index, "ubs", full_path, quick, &none).0.contains(&"summary.txt".to_owned()));
         }
     }
-    assert_eq!(acronym("MyBigReport.pdf"), "mbr");
-    assert_eq!(acronym("report2026v2.txt"), "r2v2");
-    assert_eq!(acronym("보고서.txt"), "");
+    for (name, short) in [("MyBigReport.pdf", "mbr"), ("report2026v2.txt", "r2v2"), ("HTMLParser.rs", "hp"), ("2026년 KEPCO_plan v2.txt", "2kpv2"), ("보고서.txt", "")] {
+        assert_eq!(acronym(name).collect::<String>(), short);
+    }
 }
 
 #[test]

@@ -104,35 +104,31 @@ fn initial_class(index: usize) -> String {
     format!("[{consonant}{first}-{last}]")
 }
 
-// 영문·숫자 이름을 단어로 나눠 첫 글자만 모은 약어를 만든다. 확장자는 뺀다.
+// 영문·숫자 이름을 단어로 나눠 첫 글자를 차례로 꺼낸다(약어). 확장자는 뺀다.
 // 예: MyBigReport.pdf → mbr, user_build_script.sh → ubs, HTMLParser → hp, report2026v2 → r2v2
-pub fn acronym(name: &str) -> String {
+pub fn acronym(name: &str) -> impl Iterator<Item = char> + '_ {
     let stem = match name.rsplit_once('.') {
         Some((stem, ext)) if !stem.is_empty() && (1..=8).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_alphanumeric()) => stem,
         _ => name,
     };
-    let chars: Vec<char> = stem.chars().collect();
-    let mut out = String::new();
-    for (i, &c) in chars.iter().enumerate() {
-        if !c.is_alphanumeric() {
-            continue;
+    let mut letters = stem.chars().peekable();
+    let mut previous = None;
+    std::iter::from_fn(move || loop {
+        let c = letters.next()?;
+        let before = previous.replace(c);
+        let start = c.is_ascii_alphanumeric()
+            && match before {
+                None => true,
+                Some(p) if !p.is_alphanumeric() => true,
+                Some(p) if p.is_ascii_digit() != c.is_ascii_digit() => true,
+                Some(p) if p.is_lowercase() && c.is_uppercase() => true,
+                // 대문자 묶음 다음의 새 단어(HTMLParser의 P)
+                Some(p) => p.is_uppercase() && c.is_uppercase() && letters.peek().is_some_and(|next| next.is_lowercase()),
+            };
+        if start {
+            return Some(c.to_ascii_lowercase());
         }
-        let previous = i.checked_sub(1).map(|p| chars[p]);
-        let next = chars.get(i + 1).copied();
-        let start = match previous {
-            None => true,
-            Some(p) if !p.is_alphanumeric() => true,
-            Some(p) if p.is_ascii_digit() != c.is_ascii_digit() => true,
-            Some(p) if p.is_lowercase() && c.is_uppercase() => true,
-            // 대문자 묶음 다음의 새 단어(HTMLParser의 P)
-            Some(p) if p.is_uppercase() && c.is_uppercase() && next.is_some_and(char::is_lowercase) => true,
-            _ => false,
-        };
-        if start && c.is_ascii_alphanumeric() {
-            out.push(c.to_ascii_lowercase());
-        }
-    }
-    if out.len() >= 2 { out } else { String::new() }
+    })
 }
 
 // 약어로도 찾아볼 영문·숫자 검색어인지 확인한다(두 글자 이상, 16자 이하).

@@ -546,8 +546,9 @@ impl Query {
                 if compact.as_ref().is_some_and(|compact| squeeze(value).contains(compact.as_str())) {
                     return Some(3);
                 }
-                // 영문 약어(mbr → MyBigReport)도 찾되 이름 일치보다 뒤에 둔다.
-                (crate::search::acronym_query(text) && crate::search::acronym(original).starts_with(text.as_str())).then_some(BY_ACRONYM)
+                // 영문 약어(mbr → MyBigReport)도 찾되 이름 일치보다 뒤에 둔다. 다른 글자가 나오면 바로 그만 본다.
+                let mut short = crate::search::acronym(original);
+                (crate::search::acronym_query(text) && text.chars().all(|c| short.next() == Some(c))).then_some(BY_ACRONYM)
             }
             _ => None,
         }

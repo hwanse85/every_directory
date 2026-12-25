@@ -35,9 +35,9 @@ impl Two {
                 .collect()
         })
     }
-    // 다른 프로그램이 연 것처럼 파일을 잠근 채 옮긴다.
-    fn move_locked(&self, locked: &str, paths: &[&str], extra: Value) -> String {
-        let file = fs::OpenOptions::new().read(true).share_mode(0).open(self.desk.root.join(locked)).unwrap();
+    // 다른 프로그램이 연 것처럼 파일을 잠근 채 옮긴다. share는 그 프로그램이 허용하는 일이다(0: 아무것도, 4: 이름 바꾸기와 지우기만).
+    fn move_locked(&self, locked: &str, share: u32, paths: &[&str], extra: Value) -> String {
+        let file = fs::OpenOptions::new().read(true).share_mode(share).open(self.desk.root.join(locked)).unwrap();
         let error = self.desk.run("move", paths, extra).unwrap_err();
         drop(file);
         error
@@ -74,16 +74,21 @@ fn a_locked_file_between_volumes_loses_nothing() {
     let before = two.look();
     let mut replace = two.to.clone();
     replace["conflict"] = json!({"all":"replace"});
-    // 두 번째 파일이 잠겨 있다. 바꾸려던 파일은 그대로 있어야 한다.
-    let error = two.move_locked("2.txt", &["1.txt", "2.txt"], replace);
-    println!("바꾸기: {error}");
+    // 문서 프로그램처럼 완전히 잠근 파일은 시작할 때 알아채므로 아무것도 옮기지 않는다.
+    let error = two.move_locked("2.txt", 0, &["1.txt", "2.txt"], replace.clone());
+    println!("바꾸기 전: {error}");
+    assert!(error.contains("열려 있습니다: 2.txt"), "{error}");
+    assert_eq!(two.look(), before);
+    // 읽기만 막은 파일은 복사할 때에야 걸린다. 앞 파일은 이미 바꿨지만, 걸린 파일이 바꾸려던 파일은 그대로 있어야 한다.
+    let error = two.move_locked("2.txt", 4, &["1.txt", "2.txt"], replace);
+    println!("바꾸는 중: {error}");
     let now = two.look();
     assert_eq!((now[1]["1.txt"].as_str(), now[1]["2.txt"].as_str(), now[0]["2.txt"].as_str(), now[0].contains_key("1.txt")), ("새 1", "옛 2", "새 2", false));
     assert_eq!(now[1].len(), 2, "{now:?}");
     two.step("undo");
     assert_eq!(two.look(), before);
     // 폴더 안의 파일이 잠겨 있다. 양쪽에 나뉘었더라도 모든 파일이 어느 한쪽에는 온전히 있다.
-    let error = two.move_locked("자료/2.txt", &["자료"], two.to.clone());
+    let error = two.move_locked("자료/2.txt", 0, &["자료"], two.to.clone());
     println!("폴더: {error}");
     let now = two.look();
     for (path, content) in [("자료/1.txt", "하나"), ("자료/2.txt", "둘"), ("자료/속/3.txt", "셋")] {

@@ -56,6 +56,10 @@
     await until(() => find("방금 받은 파일.txt"), "새로고침 없이 표시", 15000);
     verify("새로고침하지 않아도 목록에 나타남", true, { 밀리초: Math.round(performance.now() - started) });
     await select("방금 받은 파일.txt");
+    key(document.activeElement, "Enter");
+    await until(async () => (await request("smokeOpens")).some((item) => String(item.path).endsWith("방금 받은 파일.txt") && item.accepted), "기본 앱으로 열기");
+    verify("방금 생긴 파일을 Enter로 바로 엶", true);
+    find("방금 받은 파일.txt").focus();
     key(document.activeElement, "F2");
     const name = await until(() => pane().querySelector(".rename-field input"), "이름 입력칸");
     set(name, "이름을 고친 파일.txt");

@@ -43,6 +43,13 @@
   await until(()=>!pane(2).querySelector('.explorer-footer .spin')&&pane(2).querySelector('.empty-files'),'두 번째 창의 빈 폴더 목록 준비');
   await choose(2,'.txt');const other=await until(async()=> (await list('대상')).find(entry=>entry.extension==='txt'),'다른 창에서 새 파일');
   await until(()=>[...pane(2).querySelectorAll('.file-row.selected')].some(row=>row.title.endsWith('\\'+other.name)),'두 번째 창의 새 파일 선택');verify('실행한 탐색창의 현재 폴더가 생성 대상',true);
+  // 메뉴에서 만든 파일도 다른 파일 작업처럼 되돌린다.
+  const press=key=>pane(2).querySelector('.explorer-files').dispatchEvent(new KeyboardEvent('keydown',{key,ctrlKey:true,bubbles:true,cancelable:true}));
+  const madeAgain=async()=>(await list('대상')).some(entry=>entry.id===other.id);
+  press('z');await until(async()=>!(await madeAgain()),'새로 만들기 실행 취소');
+  await until(()=>document.querySelector('.toast')?.textContent.includes('되돌렸습니다'),'실행 취소 알림');
+  press('y');await until(madeAgain,'새로 만들기 다시 실행');verify('메뉴로 만든 파일을 Ctrl+Z로 되돌리고 Ctrl+Y로 다시 만듦',true);
+  await until(()=>[...pane(2).querySelectorAll('.file-row')].some(row=>row.title.endsWith('\\'+other.name)),'다시 만든 파일 표시');
   // 고른 파일의 탐색기 메뉴: 앱 메뉴에서 열기, Shift+오른쪽 단추로 바로 열기, 취소, 잘못된 요청
   const shell=(action,extra={})=>invoke('ed_request',{kind:'smokeShellNew',payload:{action,...extra}});
   const fileRow=async name=>until(()=>[...pane(1).querySelectorAll('.file-row')].find(row=>row.title.endsWith('\\'+name)),`${name} 행`);
