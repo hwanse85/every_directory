@@ -50,6 +50,14 @@ async function contentFixtures(folder) {
   await writeFile(path.join(folder, "옛날 메모.txt"), Buffer.from([0xb0, 0xe8, 0xbe, 0xe0, 0x20, 0xc7, 0xd8, 0xc1, 0xf6]));
 }
 
+// 시트가 두 개인 예산 문서
+const budget = (file) => officeFile(file, [
+  ["xl/workbook.xml", '<workbook><sheets><sheet name="집행" r:id="rId1"/><sheet name="계획" r:id="rId2"/></sheets></workbook>'],
+  ["xl/_rels/workbook.xml.rels", '<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Target="worksheets/sheet2.xml"/></Relationships>'],
+  ["xl/worksheets/sheet1.xml", '<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>항목</t></is></c><c r="B1" t="inlineStr"><is><t>금액</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>출장비</t></is></c><c r="B2"><v>125000</v></c></row></sheetData></worksheet>'],
+  ["xl/worksheets/sheet2.xml", '<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>다음 분기 계획</t></is></c></row></sheetData></worksheet>'],
+]);
+
 // 미리보기 검증 문서: 한글·옛 오피스는 저장소의 시험 문서를 쓰고, 나머지는 여기서 만든다.
 async function documentFixtures(folder) {
   await mkdir(folder, { recursive: true });
@@ -60,14 +68,10 @@ async function documentFixtures(folder) {
   await copyFile(path.join(samples, "settlement.xls"), path.join(folder, "정산 내역.xls"));
   await writeFile(path.join(folder, "분기 발표.ppt"), gunzipSync(await readFile(path.join(samples, "slides.ppt.gz"))));
   await officeFile(path.join(folder, "회의록.docx"), [["word/document.xml", "<w:document><w:body><w:p><w:r><w:t>주간 회의록</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>담당</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>기한</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p><w:r><w:t>배관팀</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>3월 15일</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>"]]);
-  await officeFile(path.join(folder, "예산.xlsx"), [
-    ["xl/workbook.xml", '<workbook><sheets><sheet name="집행" r:id="rId1"/><sheet name="계획" r:id="rId2"/></sheets></workbook>'],
-    ["xl/_rels/workbook.xml.rels", '<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Target="worksheets/sheet2.xml"/></Relationships>'],
-    ["xl/worksheets/sheet1.xml", '<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>항목</t></is></c><c r="B1" t="inlineStr"><is><t>금액</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>출장비</t></is></c><c r="B2"><v>125000</v></c></row></sheetData></worksheet>'],
-    ["xl/worksheets/sheet2.xml", '<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>다음 분기 계획</t></is></c></row></sheetData></worksheet>'],
-  ]);
+  await budget(path.join(folder, "예산.xlsx"));
   await officeFile(path.join(folder, "발표 초안.pptx"), [["ppt/slides/slide1.xml", "<p:sld><a:p><a:r><a:t>첫 장 제목</a:t></a:r></a:p></p:sld>"], ["ppt/slides/slide2.xml", "<p:sld><a:p><a:r><a:t>둘째 장 내용</a:t></a:r></a:p></p:sld>"]]);
-  await officeFile(path.join(folder, "검토서.hwpx"), [["Contents/section0.xml", "<hs:sec><hp:p><hp:run><hp:t>한글 새 형식 검토서</hp:t></hp:run></hp:p></hs:sec>"]]);
+  const firstPage = await sharp({ create: { width: 180, height: 254, channels: 3, background: "#f4f6fb" } }).png().toBuffer();
+  await officeFile(path.join(folder, "검토서.hwpx"), [["Contents/section0.xml", "<hs:sec><hp:p><hp:run><hp:t>한글 새 형식 검토서</hp:t></hp:run></hp:p></hs:sec>"], ["Preview/PrvImage.png", firstPage]]);
   await officeFile(path.join(folder, "자료 묶음.zip"), [["도면/배관도.dwg", "x"], ["읽어 보세요.txt", "안내"]]);
   await writeFile(path.join(folder, "안내.pdf"), pdf());
   // 암호를 건 한글 문서: 머리글의 암호 표시(2)를 켠다.
@@ -292,6 +296,9 @@ export async function prepare(root, suite) {
     if (suite === "quick") {
       await writeFile(path.join(root, "문서", "YK5 정산표.xlsx"), "xlsx placeholder");
       await writeFile(path.join(root, "문서", "MyBigReport.pdf"), "acronym fixture");
+      // 빠른 검색 창 안에서 미리 볼 문서
+      await copyFile(path.resolve("src-tauri/tests/documents/report.hwp"), path.join(root, "문서", "현장 설계도.hwp"));
+      await budget(path.join(root, "문서", "출장 예산안.xlsx"));
       // 사용자 동작이 셸을 거치지 않는지 확인하는 위험한 이름(Windows에서도 쓸 수 있는 글자만)
       await writeFile(path.join(root, "주입 시험; touch hacked && echo $(id).txt"), "injection fixture");
     }

@@ -30,7 +30,9 @@
     verify("미리보기에서 기본 앱으로 열기·사본 저장 제공", ["기본 앱으로 열기", "사본 저장"].every((text) => kit.button(text)));
     await close();
     const modern = await preview("검토서.hwpx", (view) => view.textContent.includes("한글 새 형식 검토서"));
-    verify("hwpx 글 표시", !!modern);
+    const cover = modern.querySelector(".document-page img");
+    await until(() => cover?.complete && cover.naturalWidth === 180, "hwpx 첫 장 그림");
+    verify("hwpx도 글과 첫 장 그림 표시", cover.getBoundingClientRect().height > 100);
     await close();
   });
 

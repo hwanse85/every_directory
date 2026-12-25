@@ -130,6 +130,22 @@
     verify("이름의 날짜는 오늘로 바꿔 복제", true, today);
   });
 
+  await section("키보드만으로", async () => {
+    // 마우스 없이 파일 메뉴를 열고 화살표로 하위 메뉴까지 들어간다.
+    await select("용역 계약서_v1.txt");
+    key(document.activeElement, "F10", { shiftKey: true });
+    const inMenu = () => document.activeElement?.closest('[role="menuitem"]');
+    await until(inMenu, "키보드로 연 파일 메뉴");
+    for (let step = 0; step < 40 && inMenu().textContent.trim() !== "버전"; step++) { key(inMenu(), "ArrowDown"); await pause(20); }
+    key(inMenu(), "ArrowRight");
+    await until(() => inMenu()?.textContent.includes("버전 모아 보기"), "키보드로 들어간 하위 메뉴");
+    inMenu().click();
+    await until(() => dialog()?.classList.contains("versions-dialog"), "키보드로 연 버전 목록");
+    dialog().dispatchEvent(new Event("cancel", { cancelable: true }));
+    await until(() => !dialog(), "Esc로 닫기");
+    verify("파일 메뉴의 하위 메뉴까지 키보드만으로 실행하고 닫으면 파일로 초점 복귀", document.activeElement === find("용역 계약서_v1.txt"));
+  });
+
   await section("글과 그림을 파일로 붙여넣기", async () => {
     await go("모을 곳", "안내.txt");
     await select("안내.txt");

@@ -894,6 +894,12 @@ export function Explorer({
                   title={`${locationPath(roots.find(root=>root.id===loc.rootId),loc.path)} · 두 번 눌러 이름 변경${t.locked?" · 고정됨":""}`}
                   onClick={() => {if(!tabDrag.suppressClick(t.id))onChange({ ...pane, activeTab: t.id });}}
                   onDoubleClick={()=>setRenamingTab({id:t.id,name:t.title??""})}
+                  onKeyDown={event=>{
+                    if(event.key!=="ContextMenu"&&!(event.shiftKey&&event.key==="F10"))return;
+                    event.preventDefault();
+                    const box=event.currentTarget.getBoundingClientRect();
+                    setTabMenu({id:t.id,x:box.left,y:box.bottom});
+                  }}
                   onAuxClick={event=>{if(event.button===1){event.preventDefault();closeTab(t.id);}}}
                 >
                   <Folder size={14} />

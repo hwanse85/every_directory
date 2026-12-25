@@ -295,6 +295,21 @@
     verify("빠른 검색 미리보기(⌘/Ctrl+Y)로 텍스트 앞부분 표시", true);
     key("y", mac2 ? { metaKey: true } : { ctrlKey: true });
     await until(() => !document.querySelector(".quick-preview") && document.querySelector("#quick-results"), "미리보기 닫기");
+    // 업무 문서도 이 창에서 바로 본다. 글·표·첫 장 그림은 큰 미리보기와 같은 화면 요소다.
+    async function documentPreview(query, name, ready) {
+      search(query);
+      await until(() => !spin() && row0().includes(name), `검색 ${query}`);
+      key("y", mac2 ? { metaKey: true } : { ctrlKey: true });
+      const view = await until(() => { const box = document.querySelector(".quick-preview"); return box && ready(box) && box; }, `${name} 미리보기`);
+      key("Escape");
+      await until(() => !document.querySelector(".quick-preview"), `${name} 미리보기 닫기`);
+      return view;
+    }
+    const page = (box) => box.querySelector(".document-page img");
+    const hangul = await documentPreview("현장 설계도", "현장 설계도.hwp", (box) => box.textContent.includes("설계 검토 보고서") && page(box)?.naturalWidth > 0);
+    verify("빠른 검색 창에서 한글 문서의 글·표·첫 장 그림 표시", [...hangul.querySelectorAll("td")].some((cell) => cell.textContent === "배관"));
+    const sheet = await documentPreview("ㅊㅈ ㅇㅅㅇ", "출장 예산안.xlsx", (box) => box.querySelector("table"));
+    verify("빠른 검색 창에서 엑셀 표 표시", [...sheet.querySelectorAll("td")].some((cell) => cell.textContent === "125000"));
     // ── 4단계: 계산 결과와 앱 실행(설정에서 켠 상태)
     search("12*3+4");
     await until(() => document.querySelector(".quick-special.calc.active")?.textContent.includes("40"), "계산 결과 줄");

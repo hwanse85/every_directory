@@ -97,6 +97,17 @@ window.edKit = (suite) => {
       await pause(80);
     }
   }
+  // 화면에 나온 단추·입력칸·창 가운데 이름표가 없는 것을 모은다. 화면 낭독기는 이 이름을 읽는다.
+  const unnamed = new Set();
+  function checkNames() {
+    for (const item of document.querySelectorAll('button, a[href], input, select, textarea, dialog[open], [role="button"], [role="menuitem"], [role="tab"], [role="option"]')) {
+      if (!item.getClientRects().length) continue;
+      const labelled = (item.getAttribute("aria-labelledby") ?? "").split(/\s+/).map((id) => document.getElementById(id)?.textContent);
+      const labels = [...(item.labels ?? [])].map((label) => label.textContent);
+      const text = ["SELECT", "TEXTAREA", "DIALOG"].includes(item.tagName) ? "" : item.textContent;
+      if (![item.getAttribute("aria-label"), ...labelled, ...labels, item.title, text].some((name) => name?.trim())) unnamed.add(item.outerHTML.slice(0, 160));
+    }
+  }
   const toast = () => document.querySelector(".toast");
   // 운영체제의 저장 창을 한 번 대신해 정한 경로로 답한다.
   function answerSave(path) {
@@ -131,9 +142,11 @@ window.edKit = (suite) => {
   async function start() {
     await until(() => pane(1)?.querySelector(".file-row"), "초기 목록", 30000);
     root = (await request("init")).find((item) => !item.browse && !item.demo);
+    setInterval(checkNames, 300);
     return root;
   }
   async function finish() {
+    await section("이름표", async () => verify("화면에 나온 모든 단추·입력칸·창에 이름표가 있음", !unnamed.size, unnamed.size ? [...unnamed] : undefined));
     report.passed = !report.errors.length;
     report.finished = new Date().toISOString();
     await request("smokeReport", report);

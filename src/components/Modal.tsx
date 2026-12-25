@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ReactNode } from "react";
+import { useEffect, useId, useRef, type ReactNode } from "react";
 import { X } from "lucide-react";
 
 // 대화상자의 초점을 유지하고 Escape로 닫는 동작을 제공한다. 열자마자 쓸 칸에는 data-autofocus를 붙인다.
@@ -18,6 +18,7 @@ export function Modal({
   className?:string;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const heading = useId();
   useEffect(() => {
     const previous = document.activeElement as HTMLElement;
     const node = dialog.current;
@@ -33,6 +34,7 @@ export function Modal({
   return (
     <dialog
       ref={dialog}
+      aria-labelledby={heading}
       className={`modal ${wide ? "wide" : ""} ${className}`}
       onCancel={(e) => {
         e.preventDefault();
@@ -44,7 +46,7 @@ export function Modal({
     >
       <header className="modal-header">
         <div>
-          <h2>{title}</h2>
+          <h2 id={heading}>{title}</h2>
           {subtitle && <p>{subtitle}</p>}
         </div>
         <button className="icon-button" aria-label="닫기" onClick={onClose}>

@@ -165,8 +165,10 @@ fn reads_word_and_hangul_xml() {
         cell(0, 1, "적합"),
         cell(1, 1, "재확인")
     );
-    let hwpx = zipped(dir.path(), "검토.hwpx", &[("Contents/section0.xml", &section), ("Contents/section1.xml", "<hs:sec><hp:p><hp:run><hp:t>둘째 구역</hp:t></hp:run></hp:p></hs:sec>")]);
-    assert_eq!(read(&hwpx).blocks, [text("설계\t검토"), table(&[&["배관", "적합"], &["", "재확인"]]), text("둘째 구역")]);
+    let hwpx = zipped(dir.path(), "검토.hwpx", &[("Contents/section0.xml", &section), ("Contents/section1.xml", "<hs:sec><hp:p><hp:run><hp:t>둘째 구역</hp:t></hp:run></hp:p></hs:sec>"), ("Preview/PrvImage.png", "첫 장 그림")]);
+    let opened = read(&hwpx);
+    assert_eq!(opened.blocks, [text("설계\t검토"), table(&[&["배관", "적합"], &["", "재확인"]]), text("둘째 구역")]);
+    assert_eq!(opened.image.as_deref(), Some("첫 장 그림".as_bytes()));
     let locked = zipped(dir.path(), "암호.hwpx", &[("Contents/section0.xml", "???"), ("META-INF/manifest.xml", "<odf:encryption-data/>")]);
     assert!(read(&locked).notice.unwrap().contains("암호가 걸린"));
 }
