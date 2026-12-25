@@ -90,7 +90,8 @@ fn million_entries_initials_and_tense_consonants() {
 
 #[test]
 fn candidate_planning_preserves_a_direct_match_oracle() {
-    use every_directory_lib::{query::Query, search::normalize};
+    use every_directory_lib::{query::{Item, Query}, search::normalize};
+    use std::collections::HashSet;
     let index = fixture(100);
     for mode in ["normal", "wildcard", "initials"] {
         for full_path in [false, true] {
@@ -107,27 +108,25 @@ fn candidate_planning_preserves_a_direct_match_oracle() {
                 "보고ㅅ !ext:pdf",
             ] {
                 let expression = Query::parse(text, mode, false).unwrap();
-                let expected: Vec<_> = index
-                    .entries
-                    .iter()
+                // 미리 거르지 않고 모든 항목을 하나씩 검사한 결과
+                let expected: HashSet<_> = index
+                    .entries()
                     .filter(|entry| {
-                        expression
-                            .matches(
-                                entry,
-                                &normalize(if full_path { &entry.path } else { &entry.name }),
-                                &normalize(&entry.path),
-                                &every_directory_lib::query::Facts { acronym: &every_directory_lib::search::acronym(&entry.name), ..Default::default() },
-                            )
-                            .is_some()
+                        let (name, path) = (normalize(&entry.name), normalize(&entry.path));
+                        let item = Item {
+                            name: &name, path: &path, full_path, original: &entry.name, directory: false, readonly: false, hidden: false, extension: &entry.extension,
+                            size: 1, modified: 0, created: 0, accessed: 0, content: None, search_content: false, file: &|| entry.path.clone().into(),
+                        };
+                        expression.matches(&item).is_some()
                     })
-                    .map(|entry| entry.id.clone())
+                    .map(|entry| entry.id)
                     .collect();
                 let options: SearchOptions = serde_json::from_value(
                     serde_json::json!({"query":text,"mode":mode,"fullPath":full_path,"limit":1000}),
                 )
                 .unwrap();
                 let result = index.search(&options).unwrap();
-                let actual: Vec<_> = result.entries.into_iter().map(|entry| entry.id).collect();
+                let actual: HashSet<_> = result.entries.into_iter().map(|entry| entry.id).collect();
                 assert_eq!(
                     actual, expected,
                     "mode={mode} full_path={full_path} text={text}"

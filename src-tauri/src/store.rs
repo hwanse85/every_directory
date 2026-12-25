@@ -1,7 +1,9 @@
 use crate::{
+    index_file,
     journal::{Journal, Mutation, COMPACT_BYTES},
     model::{Entry, Location, Root},
     search::{normalize, Index},
+    table::{Record, Table, DIRECTORY, HIDDEN, READONLY},
 };
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
@@ -20,121 +22,13 @@ use std::{
 use uuid::Uuid;
 use walkdir::WalkDir;
 
-// 저장된 폴더와 파일 목록을 함께 복원한다.
+// 이전 형식의 연결 폴더 하나. 항목이 없으면 새 형식의 폴더 목록이다.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Snapshot {
     pub root: Root,
     pub entries: Vec<Entry>,
 }
-
-#[cfg(test)]
-mod checkpoint_tests {
-    use super::*;
-
-    #[test]
-    fn idle_checkpoint_replays_and_an_older_worker_cannot_restore_a_removed_root() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("files");
-        fs::create_dir_all(root.join("target")).unwrap();
-        fs::write(root.join("original.txt"), "original").unwrap();
-        let engine = Engine::new(temp.path().join("data")).unwrap();
-        let id = engine.scan(&json!({"absolutePath":root})).unwrap().id;
-        let copy = || {
-            crate::dispatch(&engine,"operation",json!({"action":"copy","entries":[{"rootId":id,"path":"original.txt"}],"destination":{"rootId":id,"path":"target"}})).unwrap()
-        };
-        copy();
-        let operation = engine.operations.lock().unwrap();
-        engine.journal.lock().unwrap().bytes = COMPACT_BYTES;
-        engine.schedule_checkpoint();
-        let timeout = std::time::Instant::now() + Duration::from_secs(8);
-        while engine.journal.lock().unwrap().pending.is_some() {
-            assert!(
-                std::time::Instant::now() < timeout,
-                "idle checkpoint did not finish"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let saved: DiskIndex =
-            serde_json::from_slice(&fs::read(engine.data.join("index.json")).unwrap()).unwrap();
-        assert!(saved.sequence > 0);
-        assert_eq!(
-            fs::metadata(engine.data.join("index-journal.jsonl"))
-                .unwrap()
-                .len(),
-            0
-        );
-        assert!(saved.snapshots[0]
-            .entries
-            .iter()
-            .any(|e| e.path == "target/original.txt"));
-        drop(operation);
-        copy();
-        engine.journal.lock().unwrap().bytes = COMPACT_BYTES;
-        engine.schedule_checkpoint();
-        engine.remove(&id).unwrap();
-        std::thread::sleep(Duration::from_millis(2200));
-        let reopened = Engine::new(temp.path().join("data")).unwrap();
-        assert!(reopened.roots().is_empty());
-    }
-}
-
-#[cfg(test)]
-mod startup_tests {
-    use super::*;
-
-    fn saved_index(data: &Path, root: &Path, count: usize) {
-        fs::create_dir_all(root).unwrap();
-        let entries = (0..count).map(|n| Entry {
-            id: format!("root:{n}"), root_id: "root".into(), name: format!("업무 보고서 {n:06}.txt"),
-            path: format!("Reports/{n:06}/업무 보고서 {n:06}.txt"), parent: format!("Reports/{n:06}"),
-            kind: "file".into(), extension: "txt".into(), size: Some(128), modified: 1, hidden:false,created:None,accessed:None,readonly:false,
-        }).collect();
-        write_json(&data.join("index.json"), &DiskIndex {format:1,generation:String::new(),sequence:0,snapshots:vec![Snapshot {
-            root:Root{id:"root".into(),name:"Fixture".into(),absolute_path:root.to_string_lossy().into_owned(),count,last_indexed:1,skipped:0,watch_error:None,excluded_paths:vec![],..Default::default()}, entries,
-        }]}).unwrap();
-    }
-
-    #[test]
-    fn pending_startup_exposes_status_but_init_waits_without_discarding_saved_roots() {
-        let temp = tempfile::tempdir().unwrap();
-        let data=temp.path().join("data");saved_index(&data,&temp.path().join("files"),100);
-        let engine=Engine::prepare(data).unwrap();
-        assert_eq!(engine.status()["ready"],false);
-        let (tx,rx)=mpsc::channel();let request=engine.clone();
-        std::thread::spawn(move||tx.send(crate::dispatch(&request,"init",json!({}))).unwrap());
-        assert!(rx.recv_timeout(Duration::from_millis(60)).is_err());
-        let result=engine.restore();engine.finish_startup(result);
-        let roots=rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
-        assert_eq!(roots[0]["id"],"root");assert_eq!(roots[0]["count"],100);
-        assert_eq!(engine.status()["ready"],true);
-        assert_eq!(engine.store.lock().unwrap().index.entries.len(),100);
-    }
-
-    #[test]
-    fn failed_background_restore_preserves_corrupt_data_and_rejects_operations() {
-        let temp=tempfile::tempdir().unwrap();let data=temp.path().join("data");fs::create_dir(&data).unwrap();
-        fs::write(data.join("index.json"),"{incomplete").unwrap();
-        let engine=Engine::start(data.clone(),false).unwrap();
-        assert!(engine.wait_ready().is_err());
-        assert!(engine.status()["startupError"].is_string());
-        assert!(crate::dispatch(&engine,"scan",json!({"absolutePath":temp.path()})).is_err());
-        assert_eq!(fs::read_to_string(data.join("index.json")).unwrap(),"{incomplete");
-    }
-
-    #[test]
-    #[ignore = "100k-entry startup benchmark; run explicitly"]
-    fn benchmark_saved_index_startup() {
-        let temp=tempfile::tempdir().unwrap();let data=temp.path().join("data");
-        saved_index(&data,&temp.path().join("files"),100_000);
-        let started=Instant::now();let sync=Engine::new(data.clone()).unwrap();
-        let synchronous_ms=started.elapsed().as_millis();drop(sync);
-        let started=Instant::now();let background=Engine::start(data,false).unwrap();
-        let return_ms=started.elapsed().as_millis();background.wait_ready().unwrap();
-        println!("STARTUP_BENCHMARK {{\"entries\":100000,\"blockingSetupMs\":{synchronous_ms},\"backgroundSetupMs\":{return_ms},\"backgroundReadyMs\":{}}}",started.elapsed().as_millis());
-        assert_eq!(background.store.lock().unwrap().index.entries.len(),100_000);
-    }
-}
-// 기존 로컬 서버 인덱스도 읽을 수 있는 저장 형식이다.
+// 0.13 이하와 로컬 웹 서버가 항목까지 통째로 저장한 index.json의 형식이다.
 #[derive(Serialize, Deserialize)]
 pub struct DiskIndex {
     pub format: u8,
@@ -144,15 +38,27 @@ pub struct DiskIndex {
     #[serde(default)]
     pub sequence: u64,
 }
-// 검색 스냅샷을 짧은 잠금 안에서 공유한다.
+// 연결 폴더 정보와 검색 색인을 짧은 잠금 안에서 공유한다.
 #[derive(Default)]
 pub struct Store {
-    pub snapshots: Vec<Snapshot>,
     pub index: Index,
     pub version: u64,
 }
-// 다시 읽은 결과. 연결 폴더 id, 다시 읽은 상대 경로, 그 아래 항목.
-type Gathered = Vec<(String, Vec<String>, Vec<Entry>)>;
+impl Store {
+    // 연결 폴더 정보를 고친다(감시 상태·다시 확인하는 간격).
+    fn root_mut(&mut self, id: &str) -> Option<&mut Root> {
+        self.index.table_mut(id).map(|table| &mut table.root)
+    }
+}
+// 다시 읽은 결과. 다시 읽은 상대 경로와 그 아래 항목만 든 표.
+type Gathered = Vec<(Vec<String>, Table)>;
+
+// 시작 단계. 연결 폴더 목록을 읽으면 탐색창을, 색인까지 읽으면 검색을 쓸 수 있다.
+#[derive(Default)]
+struct Startup {
+    roots: bool,
+    index: Option<Result<(), String>>,
+}
 
 // 파일 엔진과 진행 상태를 데스크톱 명령 사이에서 공유한다.
 pub struct Engine {
@@ -174,7 +80,9 @@ pub struct Engine {
     // 연결 폴더별 색인 변경 횟수. 잠금 밖에서 읽은 결과가 그사이 낡았는지 확인한다.
     changes: Mutex<HashMap<String, u64>>,
     pub instance: String,
-    startup: Mutex<Option<Result<(), String>>>,
+    // 색인을 읽는 동안 바뀐 경로. 다 읽으면 None이 되고, 그 뒤로는 바로 반영한다.
+    waiting: Mutex<Option<Vec<PathBuf>>>,
+    startup: Mutex<Startup>,
     startup_complete: Condvar,
     startup_started: Instant,
     startup_elapsed_ms: AtomicU64,
@@ -219,10 +127,15 @@ pub(crate) fn native_hidden(name:&str,metadata:&fs::Metadata)->bool{
     #[cfg(target_os="macos")]{use std::os::macos::fs::MetadataExt;name.starts_with('.')||metadata.st_flags()&0x8000!=0}
     #[cfg(not(any(windows,target_os="macos")))]{let _=metadata;name.starts_with('.')}
 }
+// 파일 시각을 유닉스 밀리초로 바꾼다.
+fn millis(time: std::io::Result<SystemTime>) -> Option<u64> {
+    time.ok()?.duration_since(UNIX_EPOCH).ok().map(|time| time.as_millis() as u64)
+}
+// 디스크에서 읽은 정보로 화면에 보낼 항목을 만든다.
 pub(crate) fn entry_metadata(root:&Root,path:&Path,metadata:&fs::Metadata)->Option<Entry>{
     let relative=path.strip_prefix(&root.absolute_path).ok()?.to_string_lossy().replace('\\',"/");
     let name=path.file_name()?.to_string_lossy().into_owned();let directory=metadata.is_dir();
-    let timestamp=|time:Result<SystemTime,std::io::Error>|time.ok().and_then(|time|time.duration_since(UNIX_EPOCH).ok()).map(|time|time.as_millis() as u64);
+    let timestamp=millis;
     let hidden=native_hidden(&name,metadata);
     Some(Entry{id:format!("{}:{relative}",root.id),root_id:root.id.clone(),name,parent:relative.rsplit_once('/').map_or("",|(parent,_)|parent).into(),path:relative,kind:if directory{"directory"}else{"file"}.into(),extension:if directory{String::new()}else{path.extension().map_or(String::new(),|ext|ext.to_string_lossy().to_lowercase())},size:if directory{None}else{Some(metadata.len())},modified:timestamp(metadata.modified()).unwrap_or(0),created:timestamp(metadata.created()),accessed:timestamp(metadata.accessed()),readonly:metadata.permissions().readonly(),hidden})
 }
@@ -242,24 +155,31 @@ pub fn write_json(path: &Path, value: &impl Serialize) -> Result<(), String> {
     Ok(())
 }
 
+// 네트워크 폴더인지 확인한다. 디스크에 접근하지 않으므로 끊긴 폴더에서도 멈추지 않는다.
+pub(crate) fn remote(root: &Root) -> bool {
+    crate::volumes::is_remote(&root.volume) || crate::volumes::looks_remote(&root.absolute_path)
+}
+
 impl Engine {
-    // 별도 앱 데이터 폴더에서 인덱스를 복원한다.
+    // 별도 앱 데이터 폴더에서 인덱스를 복원하고, 끝날 때까지 기다린다.
     pub fn new(data: PathBuf) -> Result<Arc<Self>, String> {
         let engine = Self::prepare(data)?;
-        let result = engine.restore();
-        engine.finish_startup(result.clone());
-        result?;
+        engine.load()?;
         Ok(engine)
     }
 
-    // Keep disk parsing, search-key generation and watcher setup off the window thread.
+    // 창을 띄우는 동안 뒤에서 색인을 읽고, 앱이 꺼져 있던 사이의 변경을 맞춘다.
     pub fn start(data: PathBuf, import_legacy: bool) -> Result<Arc<Self>, String> {
         let engine = Self::prepare(data)?;
         let worker = engine.clone();
         std::thread::Builder::new().name("index-startup".into()).spawn(move || {
             if import_legacy { crate::import_legacy(&worker.data); }
-            let result = worker.restore();
-            worker.finish_startup(result);
+            if worker.load().is_err() { return; }
+            // 첫 화면이 뜰 시간을 준 뒤에 시작한다.
+            std::thread::sleep(Duration::from_secs(3));
+            for root in worker.roots() {
+                if !remote(&root) { worker.reread(&root); }
+            }
         }).map_err(|error| error.to_string())?;
         Ok(engine)
     }
@@ -284,7 +204,8 @@ impl Engine {
             pollers: Mutex::new(HashSet::new()),
             changes: Mutex::new(HashMap::new()),
             instance: Uuid::new_v4().to_string(),
-            startup: Mutex::new(None),
+            waiting: Mutex::new(Some(vec![])),
+            startup: Mutex::default(),
             startup_complete: Condvar::new(),
             startup_started: Instant::now(),
             startup_elapsed_ms: AtomicU64::new(0),
@@ -292,116 +213,145 @@ impl Engine {
         }))
     }
 
-    fn restore(self: &Arc<Self>) -> Result<(), String> {
-        let mut store = Store::default();
-        let path = self.data.join("index.json");
-        let mut saved = if path.exists() {
-            serde_json::from_slice(&fs::read(&path).map_err(|e| e.to_string())?)
-                .map_err(|e| e.to_string())?
-        } else {
-            DiskIndex {
-                format: 1,
-                snapshots: vec![],
-                generation: String::new(),
-                sequence: 0,
+    // 저장된 색인을 읽고, 읽는 사이에 밀린 변경을 반영한다.
+    fn load(self: &Arc<Self>) -> Result<(), String> {
+        let restored = self.restore();
+        self.startup_elapsed_ms.store(self.startup_started.elapsed().as_millis() as u64, Ordering::Relaxed);
+        self.startup.lock().unwrap().index = Some(restored.as_ref().map(|_| ()).map_err(String::clone));
+        self.startup_complete.notify_all();
+        let damaged = restored?;
+        let waiting = self.waiting.lock().unwrap().take().unwrap_or_default();
+        if damaged {
+            // 색인 파일이 망가졌으면 연결 폴더 목록으로 처음부터 다시 색인한다.
+            for root in self.roots() {
+                let _ = self.scan(&json!({"id": root.id}));
             }
-        };
-        if saved.format != 1 {
-            return Err("지원하지 않는 인덱스 형식입니다.".into());
-        }
-        let journal = Journal::load(&self.data, &mut saved)?;
-        store.snapshots = saved.snapshots;
-        // 웹 버전/이전 버전의 일반 Windows 경로도 내부 canonical 경로와 맞춘다.
-        for snapshot in &mut store.snapshots {
-            // 끊긴 네트워크 경로를 확인하느라 시작이 멈추지 않도록 원격 경로는 저장된 값을 그대로 쓴다.
-            let remote = crate::volumes::is_remote(&snapshot.root.volume) || crate::volumes::looks_remote(&snapshot.root.absolute_path);
-            if !remote {
-                if let Ok(path) = Path::new(&snapshot.root.absolute_path).canonicalize() {
-                    snapshot.root.absolute_path = path.to_string_lossy().into_owned();
-                }
-            }
-            snapshot.root.name = crate::file_clipboard::path_text(Path::new(&snapshot.root.name));
-        }
-        Self::rebuild(&mut store);
-        *self.journal.lock().unwrap() = journal;
-        *self.store.lock().unwrap() = store;
-        for root in self.roots() {
-            self.watch(&root);
+        } else if !waiting.is_empty() {
+            let _operation = self.operations.lock().unwrap();
+            let _ = self.refresh(&waiting);
         }
         self.schedule_checkpoint();
         Ok(())
     }
 
-    fn finish_startup(&self, result: Result<(), String>) {
-        self.startup_elapsed_ms.store(self.startup_started.elapsed().as_millis() as u64, Ordering::Relaxed);
-        *self.startup.lock().unwrap() = Some(result);
-        self.startup_complete.notify_all();
+    // 저장 파일을 읽어 색인을 되살린다. 색인 파일이 망가져 다시 색인해야 하면 true를 돌려준다.
+    fn restore(self: &Arc<Self>) -> Result<bool, String> {
+        index_file::remove_leftovers(&self.data);
+        let listed = index_file::listed_roots(&self.data);
+        let current = listed.is_some();
+        if let Some(roots) = listed {
+            self.open_roots(roots);
+        }
+        // 이전 형식이나 망가진 연결 폴더 목록은 고치지 않고 오류로 알린다(사용자 설정을 잃지 않게).
+        let read = if current { index_file::read(&self.data) } else { index_file::read_legacy(&self.data) };
+        let joined = read.and_then(|saved| {
+            let (journal, changes) = Journal::load(&self.data, &saved.generation, saved.sequence)?;
+            Ok((saved.tables, journal, changes))
+        });
+        let (tables, journal, changes) = match joined {
+            Ok(joined) => joined,
+            Err(_) if current => return Ok(true),
+            Err(error) => return Err(error),
+        };
+        if !current {
+            self.open_roots(tables.iter().map(|table| table.root.clone()).collect());
+        }
+        let mut index = Index { tables, ..Default::default() };
+        index.update(&changes.removed, &changes.entries);
+        for root in changes.roots {
+            if let Some(table) = index.table_mut(&root.id) {
+                table.root.last_indexed = root.last_indexed;
+            }
+        }
+        *self.journal.lock().unwrap() = journal;
+        let mut store = self.store.lock().unwrap();
+        // 먼저 알린 폴더 정보(감시 상태 등)는 두고 색인에서 정해지는 값만 옮긴다.
+        for table in &mut index.tables {
+            if let Some(shown) = store.root_mut(&table.root.id) {
+                table.root = Root { count: table.records.len(), last_indexed: table.root.last_indexed, skipped: table.root.skipped, ..shown.clone() };
+            }
+        }
+        store.index.tables = index.tables;
+        store.version += 1;
+        drop(store);
+        if !current && self.data.join("index.json").exists() {
+            // 이전 형식은 한 번만 읽고 작은 새 형식으로 바꿔 둔다. 실패하면 다음 시작 때 다시 한다.
+            let _ = self.replace_table("", None);
+        }
+        Ok(false)
     }
 
+    // 연결 폴더 목록을 알리고 변경 감시를 시작한다. 이때부터 탐색창과 파일 작업을 쓸 수 있다.
+    fn open_roots(self: &Arc<Self>, mut roots: Vec<Root>) {
+        for root in &mut roots {
+            // 웹 버전/이전 버전의 일반 Windows 경로도 내부 canonical 경로와 맞춘다.
+            // 끊긴 네트워크 경로를 확인하느라 시작이 멈추지 않도록 원격 경로는 저장된 값을 그대로 쓴다.
+            if !remote(root) {
+                if let Ok(path) = Path::new(&root.absolute_path).canonicalize() {
+                    root.absolute_path = path.to_string_lossy().into_owned();
+                }
+            }
+            root.name = crate::file_clipboard::path_text(Path::new(&root.name));
+        }
+        self.store.lock().unwrap().index.set_roots(roots);
+        self.startup.lock().unwrap().roots = true;
+        self.startup_complete.notify_all();
+        for root in self.roots() {
+            self.watch(&root);
+        }
+    }
+
+    // 연결 폴더 목록을 읽을 때까지 기다린다. 탐색창과 파일 작업은 색인을 기다리지 않는다.
+    pub fn wait_roots(&self) -> Result<(), String> {
+        let state = self.startup_complete.wait_while(self.startup.lock().unwrap(), |state| !state.roots && state.index.is_none()).unwrap();
+        if state.roots { Ok(()) } else { state.index.clone().unwrap() }
+    }
+
+    // 색인까지 읽을 때까지 기다린다. 검색과 다시 색인하기에 쓴다.
     pub fn wait_ready(&self) -> Result<(), String> {
-        let result = self.startup_complete.wait_while(self.startup.lock().unwrap(), |state| state.is_none()).unwrap();
-        result.as_ref().unwrap().clone()
+        let state = self.startup_complete.wait_while(self.startup.lock().unwrap(), |state| state.index.is_none()).unwrap();
+        state.index.clone().unwrap()
     }
 
     // 등록된 연결 폴더만 반환한다.
     pub fn roots(&self) -> Vec<Root> {
-        self.store
-            .lock()
-            .unwrap()
-            .snapshots
-            .iter()
-            .map(|s| s.root.clone())
-            .collect()
+        self.store.lock().unwrap().index.tables.iter().map(|table| table.root.clone()).collect()
     }
     // 인덱싱 진행 상태와 버전을 전달한다.
     pub fn status(&self) -> Value {
         let startup = self.startup.lock().unwrap();
-        let ready = startup.as_ref().is_some_and(|result| result.is_ok());
-        let error = startup.as_ref().and_then(|result| result.as_ref().err());
+        let ready = startup.index.as_ref().is_some_and(|result| result.is_ok());
+        let error = startup.index.as_ref().and_then(|result| result.as_ref().err());
         json!({"ready":ready,"startupError":error,"startupElapsedMs":self.startup_elapsed_ms.load(Ordering::Relaxed),
         "instanceId":self.instance,"roots":self.roots(),"version":self.store.lock().unwrap().version,
         "scanning":self.busy.load(Ordering::SeqCst)>0,"progress":self.progress.lock().unwrap().clone(),"runtime":"tauri"})
     }
-    // 스냅샷에서 검색 키를 재구성한다.
-    fn rebuild(store: &mut Store) {
-        store.index.set_roots(store.snapshots.iter().map(|snapshot|snapshot.root.clone()));
-        store.index.replace(
-            store
-                .snapshots
-                .iter()
-                .flat_map(|s| s.entries.clone())
-                .collect(),
-        );
-        store.version += 1;
-    }
-    // 큰 검색 인덱스는 잠금 밖에서 만들고 완성된 버전만 교체한다.
-    fn install(&self, snapshots: Vec<Snapshot>) {
-        let mut updated = Store {
-            snapshots,
-            ..Store::default()
-        };
-        Self::rebuild(&mut updated);
-        let previous = {
-            let mut store = self.store.lock().unwrap();
-            updated.version = store.version + 1;
-            std::mem::replace(&mut *store, updated)
-        };
-        drop(previous);
-    }
-    // 완성된 스냅샷을 디스크에 원자적으로 저장한다.
-    pub fn persist(&self, snapshots: Vec<Snapshot>) -> Result<(), String> {
+    // 표 하나를 새 표로 바꾸거나(없으면 더하고) None이면 뺀다. 저장에 성공했을 때만 화면에 반영한다.
+    fn replace_table(&self, id: &str, table: Option<Table>) -> Result<(), String> {
         let _write = self.checkpoint_write.lock().unwrap();
         let generation = Uuid::new_v4().to_string();
-        write_json(
-            &self.data.join("index.json"),
-            &DiskIndex {
-                format: 1,
-                snapshots,
-                generation: generation.clone(),
-                sequence: 0,
-            },
-        )?;
+        let (bytes, roots) = {
+            let store = self.store.lock().unwrap();
+            let mut tables: Vec<&Table> = store.index.tables.iter().filter_map(|old| if old.root.id == id { table.as_ref() } else { Some(old) }).collect();
+            if store.index.table(id).is_none() {
+                tables.extend(table.as_ref());
+            }
+            (index_file::encode(&tables, &generation, 0), tables.iter().map(|table| table.root.clone()).collect())
+        };
+        index_file::write(&self.data, &bytes, roots)?;
+        let mut store = self.store.lock().unwrap();
         self.journal.lock().unwrap().reset(&self.data, generation);
+        let place = store.index.tables.iter().position(|old| old.root.id == id);
+        let old = match (place, table) {
+            (Some(at), Some(new)) => Some(std::mem::replace(&mut store.index.tables[at], new)),
+            (Some(at), None) => Some(store.index.tables.remove(at)),
+            (None, Some(new)) => { store.index.tables.push(new); None }
+            (None, None) => None,
+        };
+        store.version += 1;
+        drop(store);
+        // 큰 표를 지우는 동안 검색이 기다리지 않게 잠금을 놓은 뒤에 지운다.
+        drop(old);
         Ok(())
     }
 
@@ -423,7 +373,7 @@ impl Engine {
                 return;
             };
             let write = engine.checkpoint_write.lock().unwrap();
-            let checkpoint = {
+            let (bytes, roots, sequence) = {
                 let store = engine.store.lock().unwrap();
                 let journal = engine.journal.lock().unwrap();
                 if journal.generation != generation {
@@ -432,16 +382,12 @@ impl Engine {
                 if journal.changed.elapsed() < Duration::from_secs(2) {
                     continue;
                 }
-                DiskIndex {
-                    format: 1,
-                    snapshots: store.snapshots.clone(),
-                    generation: generation.clone(),
-                    sequence: journal.sequence,
-                }
+                let tables: Vec<&Table> = store.index.tables.iter().collect();
+                let roots = tables.iter().map(|table| table.root.clone()).collect();
+                (index_file::encode(&tables, &generation, journal.sequence), roots, journal.sequence)
             };
-            let sequence = checkpoint.sequence;
-            let result = write_json(&engine.data.join("index.json"), &checkpoint);
-            drop(checkpoint);
+            let result = index_file::write(&engine.data, &bytes, roots);
+            drop(bytes);
             {
                 let mut journal = engine.journal.lock().unwrap();
                 if journal.generation == generation {
@@ -460,84 +406,47 @@ impl Engine {
         });
     }
 
-    // 폴더를 순회하며 심볼릭 링크와 내부 작업 경로를 제외한다.
-    fn collect(&self, root: &Root, start: &Path) -> (Vec<Entry>, usize) {
+    // 폴더를 순회하며 표에 항목을 더하고, 읽지 못했거나 링크라서 건너뛴 수를 돌려준다.
+    fn collect(&self, table: &mut Table, start: &Path) -> usize {
+        let root = table.root.clone();
         let base = Path::new(&root.absolute_path);
-        let mut entries = vec![];
         let mut skipped = 0;
         for item in WalkDir::new(start)
             .follow_links(false)
             .into_iter()
-            .filter_entry(|e| !excluded(e.path(), &self.data)&&!user_excluded(root,e.path()))
+            .filter_entry(|e| !excluded(e.path(), &self.data)&&!user_excluded(&root,e.path()))
         {
-            let item = match item {
-                Ok(v) => v,
-                Err(_) => {
-                    skipped += 1;
-                    continue;
-                }
+            let Ok(item) = item else {
+                skipped += 1;
+                continue;
             };
             if item.path() == base {
                 continue;
             }
-            if item.file_type().is_symlink()
-                || !(item.file_type().is_file() || item.file_type().is_dir())
-            {
+            let kind = item.file_type();
+            let metadata = if kind.is_file() || kind.is_dir() { item.metadata().ok() } else { None };
+            let Some(metadata) = metadata else {
                 skipped += 1;
                 continue;
-            }
-            let metadata = match item.metadata() {
-                Ok(m) => m,
-                Err(_) => {
-                    skipped += 1;
-                    continue;
-                }
             };
-            let relative = match item.path().strip_prefix(base) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
+            let Ok(relative) = item.path().strip_prefix(base) else { continue };
             let relative = relative.to_string_lossy().replace('\\', "/");
-            let name = item.file_name().to_string_lossy().to_string();
-            let parent = relative.rsplit_once('/').map_or("", |(p, _)| p).to_string();
-            let directory = item.file_type().is_dir();
-            let hidden = native_hidden(&name, &metadata);
-            entries.push(Entry {
-                id: format!("{}:{}", root.id, relative),
-                root_id: root.id.clone(),
-                name,
-                hidden,
-                created: metadata.created().ok().and_then(|time|time.duration_since(UNIX_EPOCH).ok()).map(|time|time.as_millis() as u64),
-                accessed: metadata.accessed().ok().and_then(|time|time.duration_since(UNIX_EPOCH).ok()).map(|time|time.as_millis() as u64),
-                readonly: metadata.permissions().readonly(),
-                extension: if directory {
-                    String::new()
-                } else {
-                    item.path()
-                        .extension()
-                        .map_or(String::new(), |e| e.to_string_lossy().to_lowercase())
-                },
-                path: relative,
-                parent,
-                kind: if directory { "directory" } else { "file" }.into(),
-                size: if directory {
-                    None
-                } else {
-                    Some(metadata.len())
-                },
-                modified: metadata
-                    .modified()
-                    .ok()
-                    .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
-                    .map_or(0, |v| v.as_millis() as u64),
-            });
-            if entries.len() % 128 == 0 {
+            let (parent, name) = crate::table::split(&relative);
+            let folder = table.folder(parent);
+            let stored = if kind.is_dir() { DIRECTORY } else { 0 }
+                | if native_hidden(name, &metadata) { HIDDEN } else { 0 }
+                | if metadata.permissions().readonly() { READONLY } else { 0 };
+            let size = if kind.is_dir() { 0 } else { metadata.len() };
+            let time = |time: std::io::Result<SystemTime>| millis(time).unwrap_or(0);
+            table.push_record(Record::new(name, folder, stored, size, time(metadata.modified()), time(metadata.created()), time(metadata.accessed())));
+            if table.records.len() % 512 == 0 {
                 *self.progress.lock().unwrap() = Some(
-                    json!({"rootId":root.id,"count":entries.len(),"directory":item.path().to_string_lossy()}),
+                    json!({"rootId":root.id,"count":table.records.len(),"directory":item.path().to_string_lossy()}),
                 );
             }
         }
-        (entries, skipped)
+        table.settle();
+        skipped
     }
 
     // 새 폴더를 인덱싱하고 완료된 결과만 반영한다.
@@ -614,16 +523,18 @@ impl Engine {
         } else {
             None
         };
-        let (entries, skipped) = fast.unwrap_or_else(|| self.collect(&root, &absolute));
-        root.count = entries.len();
-        root.skipped = skipped;
-        let mut next = self.store.lock().unwrap().snapshots.clone();
-        next.retain(|s| s.root.id != root.id);
-        next.push(Snapshot {
-            root: root.clone(),
-            entries,
-        });
-        if let Err(error) = self.persist(next.clone()) {
+        let mut table = Table::new(root.clone());
+        root.skipped = match fast {
+            Some((entries, skipped)) => {
+                entries.iter().for_each(|entry| table.push(entry));
+                table.settle();
+                skipped
+            }
+            None => self.collect(&mut table, &absolute),
+        };
+        root.count = table.records.len();
+        table.root = root.clone();
+        if let Err(error) = self.replace_table(&root.id, Some(table)) {
             // 처음 연결하다 저장에 실패하면 미리 시작한 감시·주기 확인을 거둔다.
             if new_root {
                 self.watchers.lock().unwrap().remove(&root.id);
@@ -632,20 +543,16 @@ impl Engine {
             return Err(error);
         }
         self.mark_changed(&root.id);
-        self.install(next);
         Ok(root)
     }
 
     // 원본 파일은 남기고 연결 정보만 제거한다.
     pub fn remove(&self, id: &str) -> Result<(), String> {
         let _operation = self.operations.lock().unwrap();
-        let mut next = self.store.lock().unwrap().snapshots.clone();
-        next.retain(|s| s.root.id != id);
-        self.persist(next.clone())?;
+        self.replace_table(id, None)?;
         self.watchers.lock().unwrap().remove(id);
         self.pollers.lock().unwrap().remove(id);
         self.mark_changed(id);
-        self.install(next);
         Ok(())
     }
 
@@ -654,7 +561,7 @@ impl Engine {
         if id.starts_with(crate::volumes::PLACE_PREFIX) {
             return crate::volumes::place(id);
         }
-        self.roots().into_iter().find(|root| root.id == id)
+        self.store.lock().unwrap().index.table(id).map(|table| table.root.clone())
     }
 
     // 탐색 전용 위치(드라이브·볼륨·홈)의 경로는 색인 확인 없이 디스크에서 바로 확인한다.
@@ -675,45 +582,36 @@ impl Engine {
         Ok(absolute)
     }
 
-    // 연결 폴더 안의 등록된 항목만 실제 경로로 변환한다. 탐색 전용 위치는 resolve_place로 넘긴다.
+    // 연결 폴더 안의 실제 파일 경로로 바꾼다. 색인이 아니라 디스크에서 확인하므로 방금 만든 파일도 바로 쓸 수 있다.
+    // 탐색 전용 위치는 resolve_place로 넘긴다.
     pub fn resolve(&self, location: &Location) -> Result<PathBuf, String> {
         if location.root_id.starts_with(crate::volumes::PLACE_PREFIX) {
             return self.resolve_place(location);
         }
-        let store = self.store.lock().unwrap();
-        let snapshot = store
-            .snapshots
-            .iter()
-            .find(|s| s.root.id == location.root_id)
-            .ok_or("연결되지 않은 폴더입니다.")?;
+        let root = self.root_by_id(&location.root_id).ok_or("연결되지 않은 폴더입니다.")?;
         let relative = Path::new(&location.path);
+        let base = PathBuf::from(&root.absolute_path);
         if relative.is_absolute()
             || location.path.contains('\\')
             || relative
                 .components()
                 .any(|c| !matches!(c, Component::Normal(_)))
-            || location.path.split('/').any(|p| {
-                p == "." || p == ".." || p == ".every-directory-trash" || p.starts_with(".ed-work-")
-            })
+            || location.path.split('/').any(|p| p == "." || p == "..")
+            || excluded(&base.join(relative), &self.data)
         {
             return Err("연결 폴더 안의 올바른 경로가 필요합니다.".into());
         }
-        if !location.path.is_empty() && !snapshot.entries.iter().any(|e| e.path == location.path)&&!user_excluded(&snapshot.root,&Path::new(&snapshot.root.absolute_path).join(relative)) {
-            return Err(format!(
-                "인덱스에 없는 항목입니다: {}. 새로고침해 주세요.",
-                location.path
-            ));
-        }
-        let base = PathBuf::from(&snapshot.root.absolute_path);
-        drop(store);
         let mut current = base.clone();
         for part in relative.components() {
             current.push(part);
-            if fs::symlink_metadata(&current)
-                .map_err(|e| e.to_string())?
-                .file_type()
-                .is_symlink()
-            {
+            let metadata = fs::symlink_metadata(&current).map_err(|error| {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    format!("항목을 찾을 수 없습니다: {}. 이름이 바뀌었거나 옮겨졌는지 확인해 주세요.", location.path)
+                } else {
+                    error.to_string()
+                }
+            })?;
+            if metadata.file_type().is_symlink() {
                 return Err("심볼릭 링크는 제외합니다.".into());
             }
         }
@@ -728,7 +626,12 @@ impl Engine {
     }
 
     // 변경된 경로의 하위 항목만 다시 읽어 인덱스를 갱신한다.
+    // 색인을 아직 읽는 중이면 경로만 적어 두고, 다 읽은 뒤에 반영한다.
     pub fn refresh(self: &Arc<Self>, paths: &[PathBuf]) -> Result<(), String> {
+        if let Some(waiting) = self.waiting.lock().unwrap().as_mut() {
+            waiting.extend_from_slice(paths);
+            return Ok(());
+        }
         let gathered = self.gather(paths)?;
         self.apply(gathered)
     }
@@ -775,7 +678,7 @@ impl Engine {
                 changed.push(path.clone());
             }
             let mut relatives = vec![];
-            let mut entries = vec![];
+            let mut table = Table::new(root.clone());
             for path in changed {
                 let relative = path
                     .strip_prefix(base)
@@ -789,11 +692,10 @@ impl Engine {
                         .file_type()
                         .is_symlink()
                 {
-                    let (updated, _) = self.collect(&root, &path);
-                    entries.extend(updated);
+                    self.collect(&mut table, &path);
                 }
             }
-            gathered.push((root.id, relatives, entries));
+            gathered.push((relatives, table));
         }
         Ok(gathered)
     }
@@ -802,58 +704,58 @@ impl Engine {
     fn apply(self: &Arc<Self>, gathered: Gathered) -> Result<(), String> {
         let mut store = self.store.lock().unwrap();
         let mut mutation = Mutation::default();
-        for (root_id, relatives, entries) in gathered {
-            let Some(snapshot) = store.snapshots.iter().find(|s| s.root.id == root_id) else {
+        for (relatives, fresh) in gathered {
+            let Some(table) = store.index.table(&fresh.root.id) else { continue };
+            let (removed, entries) = table.diff(&relatives, &fresh);
+            if removed.is_empty() && entries.is_empty() {
                 continue;
-            };
-            let mut incoming: HashMap<_, _> = entries
-                .into_iter()
-                .map(|entry| (entry.id.clone(), entry))
-                .collect();
-            let prefixes: Vec<_> = relatives.iter().map(|p| format!("{p}/")).collect();
-            let previous_removed = mutation.removed.len();
-            let previous_entries = mutation.entries.len();
-            for entry in &snapshot.entries {
-                if !relatives.iter().any(|p| p.is_empty() || entry.path == *p)
-                    && !prefixes.iter().any(|p| entry.path.starts_with(p))
-                {
-                    continue;
-                }
-                match incoming.remove(&entry.id) {
-                    Some(next) if next.same_index_data(entry) => {}
-                    Some(next) => mutation.entries.push(next),
-                    None => mutation.removed.push(entry.id.clone()),
-                }
             }
-            let added = incoming.len();
-            mutation.entries.extend(incoming.into_values());
-            if mutation.removed.len() != previous_removed
-                || mutation.entries.len() != previous_entries
-            {
-                let mut root = snapshot.root.clone();
-                root.count =
-                    snapshot.entries.len() - (mutation.removed.len() - previous_removed) + added;
-                root.last_indexed = now();
-                mutation.roots.push(root);
-            }
+            mutation.roots.push(Root { last_indexed: now(), ..table.root.clone() });
+            mutation.removed.extend(removed.iter().map(|path| format!("{}:{path}", fresh.root.id)));
+            mutation.entries.extend(entries);
         }
         // Duplicate OS notifications do not clone, serialize, or rebuild the index.
         if mutation.roots.is_empty() {
             return Ok(());
         }
         self.journal.lock().unwrap().append(&self.data, &mutation)?;
-        store
-            .index
-            .update(&mutation.removed, mutation.entries.clone());
-        let changed: Vec<String> = mutation.roots.iter().map(|root| root.id.clone()).collect();
-        mutation.apply(&mut store.snapshots);
+        store.index.update(&mutation.removed, &mutation.entries);
+        for root in &mutation.roots {
+            if let Some(root_now) = store.root_mut(&root.id) {
+                root_now.last_indexed = root.last_indexed;
+            }
+        }
         store.version += 1;
         drop(store);
-        for id in &changed {
-            self.mark_changed(id);
+        for root in &mutation.roots {
+            self.mark_changed(&root.id);
         }
         self.schedule_checkpoint();
         Ok(())
+    }
+
+    // 연결 폴더 전체를 다시 읽어 색인과 맞춘다. 읽는 동안에는 파일 작업을 막지 않고, 반영할 때만 잠깐 막는다.
+    fn reread(self: &Arc<Self>, root: &Root) {
+        let path = PathBuf::from(&root.absolute_path);
+        // 읽는 사이 같은 폴더의 색인이 바뀌었으면(파일 작업·실시간 알림) 낡은 결과로 덮지 않고 다시 읽는다.
+        for _ in 0..3 {
+            let before = self.change_count(&root.id);
+            let gathered = self.gather(std::slice::from_ref(&path));
+            // 동시에 도는 새 폴더 색인이 없을 때만 진행 표시를 지운다.
+            if self.busy.load(Ordering::SeqCst) == 0 {
+                *self.progress.lock().unwrap() = None;
+            }
+            // 읽는 도중 연결이 끊겼으면 읽지 못한 항목을 지운 것으로 처리하지 않도록 버린다.
+            let Ok(gathered) = gathered else { return };
+            if !path.is_dir() {
+                return;
+            }
+            let _operation = self.operations.lock().unwrap();
+            if self.change_count(&root.id) == before {
+                let _ = self.apply(gathered);
+                return;
+            }
+        }
     }
 
     // 연결 폴더의 색인 변경 횟수를 늘린다.
@@ -868,7 +770,7 @@ impl Engine {
 
     // 운영체제 변경 이벤트를 묶어 증분 갱신한다.
     fn watch(self: &Arc<Self>, root: &Root) {
-        if crate::volumes::is_remote(&root.volume) || crate::volumes::looks_remote(&root.absolute_path) {
+        if remote(root) {
             // 네트워크 드라이브는 감시 등록이 오래 걸리거나 다른 PC의 변경을 놓칠 수 있어 별도 스레드에서 주기 확인과 함께 시작한다.
             self.set_refresh_minutes(&root.id, Some(crate::volumes::NETWORK_REFRESH_MINUTES));
             if !self.pollers.lock().unwrap().insert(root.id.clone()) {
@@ -892,11 +794,8 @@ impl Engine {
             std::thread::spawn(move || {
                 root.volume = crate::volumes::kind(Path::new(&root.absolute_path)).into();
                 let Some(strong) = engine.upgrade() else { return };
-                {
-                    let mut store = strong.store.lock().unwrap();
-                    if let Some(snapshot) = store.snapshots.iter_mut().find(|s| s.root.id == root.id) {
-                        snapshot.root.volume = root.volume.clone();
-                    }
+                if let Some(saved) = strong.store.lock().unwrap().root_mut(&root.id) {
+                    saved.volume = root.volume.clone();
                 }
                 if crate::volumes::is_remote(&root.volume) {
                     strong.set_refresh_minutes(&root.id, Some(crate::volumes::NETWORK_REFRESH_MINUTES));
@@ -925,9 +824,8 @@ impl Engine {
         };
         if let Err(error) = watcher.watch(Path::new(&root.absolute_path), RecursiveMode::Recursive)
         {
-            let mut store = self.store.lock().unwrap();
-            if let Some(s) = store.snapshots.iter_mut().find(|s| s.root.id == root.id) {
-                s.root.watch_error = Some(if crate::volumes::is_remote(&root.volume) {
+            if let Some(saved) = self.store.lock().unwrap().root_mut(&root.id) {
+                saved.watch_error = Some(if crate::volumes::is_remote(&root.volume) {
                     format!("실시간 감시를 지원하지 않는 드라이브라 {}분마다 변경을 확인합니다. ({error})", crate::volumes::NETWORK_REFRESH_MINUTES)
                 } else {
                     error.to_string()
@@ -938,8 +836,7 @@ impl Engine {
         {
             let mut watchers = self.watchers.lock().unwrap();
             // 등록하는 사이 같은 폴더의 감시가 먼저 시작됐거나, 네트워크 폴더의 연결이 해제됐으면 이번 감시는 버린다.
-            let remote = crate::volumes::is_remote(&root.volume) || crate::volumes::looks_remote(&root.absolute_path);
-            if watchers.contains_key(&root.id) || (remote && !self.pollers.lock().unwrap().contains(&root.id)) {
+            if watchers.contains_key(&root.id) || (remote(root) && !self.pollers.lock().unwrap().contains(&root.id)) {
                 return;
             }
             watchers.insert(root.id.clone(), watcher);
@@ -984,9 +881,8 @@ impl Engine {
 
     // 연결 폴더의 주기 확인 간격을 기록해 화면에 표시한다.
     fn set_refresh_minutes(&self, id: &str, minutes: Option<u32>) {
-        let mut store = self.store.lock().unwrap();
-        if let Some(snapshot) = store.snapshots.iter_mut().find(|s| s.root.id == id) {
-            snapshot.root.refresh_minutes = minutes;
+        if let Some(root) = self.store.lock().unwrap().root_mut(id) {
+            root.refresh_minutes = minutes;
         }
     }
 
@@ -1018,24 +914,10 @@ impl Engine {
                 continue;
             }
             let started = std::time::Instant::now();
-            let before = engine.change_count(&root.id);
-            let gathered = engine.gather(std::slice::from_ref(&path));
-            // 동시에 도는 새 폴더 색인이 없을 때만 진행 표시를 지운다.
-            if engine.busy.load(Ordering::SeqCst) == 0 {
-                *engine.progress.lock().unwrap() = None;
-            }
-            let Ok(gathered) = gathered else { continue };
-            // 읽는 도중 연결이 끊겼으면 읽지 못한 항목을 지운 것으로 처리하지 않도록 버린다.
+            engine.reread(&root);
             if !path.is_dir() {
                 engine.set_offline(&root.id, true);
                 continue;
-            }
-            {
-                let _operation = engine.operations.lock().unwrap();
-                // 읽는 사이 같은 폴더의 색인이 바뀌었으면(파일 작업·실시간 알림) 낡은 결과로 덮지 않고 다음 차례에 다시 읽는다.
-                if engine.change_count(&root.id) == before {
-                    let _ = engine.apply(gathered);
-                }
             }
             interval = (started.elapsed() * 10).clamp(minimum, Duration::from_secs(60 * 60));
             engine.set_refresh_minutes(&root.id, Some((interval.as_secs() / 60) as u32));
@@ -1045,58 +927,30 @@ impl Engine {
     // 네트워크 위치에 연결할 수 없는지 연결 폴더에 표시하거나 지운다.
     fn set_offline(&self, id: &str, offline: bool) {
         const MESSAGE: &str = "네트워크 위치에 연결할 수 없어 마지막 색인을 표시합니다. 다시 연결되면 자동으로 갱신합니다.";
-        let mut store = self.store.lock().unwrap();
-        if let Some(snapshot) = store.snapshots.iter_mut().find(|s| s.root.id == id) {
+        if let Some(root) = self.store.lock().unwrap().root_mut(id) {
             if offline {
-                snapshot.root.watch_error = Some(MESSAGE.into());
-            } else if snapshot.root.watch_error.as_deref() == Some(MESSAGE) {
-                snapshot.root.watch_error = None;
+                root.watch_error = Some(MESSAGE.into());
+            } else if root.watch_error.as_deref() == Some(MESSAGE) {
+                root.watch_error = None;
             }
         }
     }
 
-    // Windows 주소 입력은 대소문자가 달라도 인덱스에 저장된 실제 표기로 복원한다.
+    // 주소에 입력한 폴더를 디스크의 실제 표기로 맞춘다(Windows·macOS에서는 대소문자가 달라도 같은 폴더다).
     pub fn directory_location(&self, location: &Location) -> Result<Location, String> {
-        // 탐색 전용 위치는 색인이 없으므로 디스크에 폴더가 있는지만 확인한다.
-        if location.root_id.starts_with(crate::volumes::PLACE_PREFIX) {
-            if !self.resolve(location)?.is_dir() {
-                return Err("폴더가 아닙니다.".into());
-            }
-            return Ok(location.clone());
-        }
-        let path = if location.path.is_empty() {
-            String::new()
-        } else {
-            let store = self.store.lock().unwrap();
-            let folded_path = location.path.to_lowercase();
-            let matches =
-                |entry: &&Entry| entry.root_id == location.root_id && entry.kind == "directory";
-            let exact = store
-                .index
-                .entries
-                .iter()
-                .filter(matches)
-                .find(|entry| entry.path == location.path);
-            let folded = || {
-                store
-                    .index
-                    .entries
-                    .iter()
-                    .filter(matches)
-                    .find(|entry| cfg!(windows) && entry.path.to_lowercase() == folded_path)
-            };
-            if let Some(entry)=exact.or_else(folded){entry.path.clone()}
-            else if store.snapshots.iter().any(|snapshot|snapshot.root.id==location.root_id&&user_excluded(&snapshot.root,&Path::new(&snapshot.root.absolute_path).join(&location.path))){location.path.clone()}
-            else{return Err("인덱스에 없는 폴더입니다. 경로를 확인하거나 새로고침해 주세요.".into());}
-        };
-        let result = Location {
-            root_id: location.root_id.clone(),
-            path,
-        };
-        if !self.resolve(&result)?.is_dir() {
+        let absolute = self.resolve(location)?;
+        if !absolute.is_dir() {
             return Err("폴더 경로를 입력해 주세요.".into());
         }
-        Ok(result)
+        let root = self.root_by_id(&location.root_id).ok_or("연결되지 않은 폴더입니다.")?;
+        // 탐색 전용 위치는 링크를 따라가므로 입력한 표기를 그대로 둔다.
+        if root.browse {
+            return Ok(location.clone());
+        }
+        let base = PathBuf::from(&root.absolute_path);
+        let relative = absolute.strip_prefix(&base).ok().map(Path::to_path_buf).or_else(|| Some(absolute.strip_prefix(crate::volumes::real_path(&base).ok()?).ok()?.to_path_buf()));
+        let path = relative.map_or_else(|| location.path.clone(), |path| path.to_string_lossy().replace('\\', "/"));
+        Ok(Location { root_id: location.root_id.clone(), path })
     }
 
     // 폴더의 직접 자식만 정렬해 탐색창에 전달한다.
@@ -1138,5 +992,165 @@ mod macos_hidden_tests {
         assert!(hidden(&flagged));
         assert!(hidden(&dotted));
         fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    // 0.13 이하가 저장하던 형식의 색인 파일을 만든다.
+    fn saved_index(data: &Path, root: &Path, count: usize) {
+        fs::create_dir_all(root).unwrap();
+        let entries = (0..count).map(|n| Entry {
+            id: format!("root:Reports/{n:06}/업무 보고서 {n:06}.txt"), root_id: "root".into(), name: format!("업무 보고서 {n:06}.txt"),
+            path: format!("Reports/{n:06}/업무 보고서 {n:06}.txt"), parent: format!("Reports/{n:06}"),
+            kind: "file".into(), extension: "txt".into(), size: Some(128), modified: 1, hidden: false, created: None, accessed: None, readonly: false,
+        }).collect();
+        let root = Root { id: "root".into(), name: "Fixture".into(), absolute_path: root.to_string_lossy().into_owned(), count, last_indexed: 1, ..Default::default() };
+        write_json(&data.join("index.json"), &DiskIndex { format: 1, generation: String::new(), sequence: 0, snapshots: vec![Snapshot { root, entries }] }).unwrap();
+    }
+
+    // 요청을 다른 스레드에서 보내고 응답 통로를 돌려준다.
+    fn send(engine: &Arc<Engine>, kind: &'static str, payload: Value) -> mpsc::Receiver<Result<Value, String>> {
+        let (tx, rx) = mpsc::channel();
+        let engine = engine.clone();
+        std::thread::spawn(move || tx.send(crate::dispatch(&engine, kind, payload)));
+        rx
+    }
+
+    #[test]
+    fn old_index_file_is_converted_once_and_keeps_every_entry() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        saved_index(&data, &temp.path().join("files"), 100);
+        let engine = Engine::new(data.clone()).unwrap();
+        assert_eq!((engine.roots()[0].count, engine.store.lock().unwrap().index.len()), (100, 100));
+        // 새 형식의 폴더 목록과 색인 파일로 나뉘고, 다시 열어도 같은 항목이 나온다.
+        assert_eq!(index_file::listed_roots(&engine.data).unwrap()[0].count, 100);
+        let entries = |engine: &Engine| engine.store.lock().unwrap().index.entries().collect::<Vec<_>>();
+        let reopened = Engine::new(data).unwrap();
+        assert_eq!(entries(&reopened), entries(&engine));
+    }
+
+    #[test]
+    fn folders_and_file_work_are_available_before_the_index_is_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let files = temp.path().join("files");
+        fs::create_dir_all(files.join("보관")).unwrap();
+        fs::write(files.join("원본.txt"), "내용").unwrap();
+        let data = temp.path().join("data");
+        let id = Engine::new(data.clone()).unwrap().scan(&json!({"absolutePath": files})).unwrap().id;
+        // 연결 폴더 목록까지만 읽은 상태를 만든다.
+        let engine = Engine::prepare(data).unwrap();
+        engine.open_roots(index_file::listed_roots(&engine.data).unwrap());
+        assert_eq!(engine.status()["ready"], false);
+        let roots = send(&engine, "init", json!({})).recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        assert_eq!((roots[0]["id"].as_str().unwrap(), roots[0]["count"].as_u64().unwrap()), (id.as_str(), 2));
+        let listed = send(&engine, "list", json!({"rootId": id, "path": ""})).recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        assert_eq!(listed.as_array().unwrap().len(), 2);
+        send(&engine, "operation", json!({"action":"copy","entries":[{"rootId":id,"path":"원본.txt"}],"destination":{"rootId":id,"path":"보관"}})).recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        // 검색은 색인을 다 읽을 때까지 기다렸다가, 그사이 복사한 파일까지 찾는다.
+        let search = send(&engine, "search", json!({"query": "원본"}));
+        assert!(search.recv_timeout(Duration::from_millis(80)).is_err());
+        engine.load().unwrap();
+        assert!(search.recv_timeout(Duration::from_secs(5)).unwrap().unwrap()["total"].as_u64().unwrap() >= 1);
+        assert_eq!(crate::dispatch(&engine, "search", json!({"query": "원본"})).unwrap()["total"], 2);
+    }
+
+    #[test]
+    fn broken_folder_list_is_preserved_and_reported() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        fs::create_dir(&data).unwrap();
+        fs::write(data.join("index.json"), "{incomplete").unwrap();
+        let engine = Engine::start(data.clone(), false).unwrap();
+        assert!(engine.wait_ready().is_err());
+        assert!(engine.status()["startupError"].is_string());
+        assert!(crate::dispatch(&engine, "scan", json!({"absolutePath": temp.path()})).is_err());
+        assert_eq!(fs::read_to_string(data.join("index.json")).unwrap(), "{incomplete");
+    }
+
+    #[test]
+    fn broken_index_file_is_rebuilt_from_the_folder_list() {
+        let temp = tempfile::tempdir().unwrap();
+        let files = temp.path().join("files");
+        fs::create_dir_all(files.join("제외")).unwrap();
+        fs::write(files.join("보고서.txt"), "1").unwrap();
+        fs::write(files.join("제외/비공개.txt"), "2").unwrap();
+        let data = temp.path().join("data");
+        let first = Engine::new(data.clone()).unwrap();
+        first.scan(&json!({"absolutePath": files, "excludedPaths": ["제외"]})).unwrap();
+        for (name, bytes) in [(index_file::FILE, &b"broken"[..]), ("index-journal.jsonl", &b"{broken}\n"[..])] {
+            fs::write(data.join(name), bytes).unwrap();
+            let engine = Engine::new(data.clone()).unwrap();
+            assert_eq!(engine.roots()[0].excluded_paths, vec!["제외"], "{name}");
+            assert_eq!(engine.store.lock().unwrap().index.entries().map(|entry| entry.path).collect::<Vec<_>>(), vec!["보고서.txt"], "{name}");
+        }
+    }
+
+    #[test]
+    fn changes_made_while_the_app_was_closed_are_found_after_start() {
+        let temp = tempfile::tempdir().unwrap();
+        let files = temp.path().join("files");
+        fs::create_dir_all(files.join("업무")).unwrap();
+        for name in ["지울 파일.txt", "업무/그대로.txt"] {
+            fs::write(files.join(name), "1").unwrap();
+        }
+        let data = temp.path().join("data");
+        Engine::new(data.clone()).unwrap().scan(&json!({"absolutePath": files})).unwrap();
+        fs::remove_file(files.join("지울 파일.txt")).unwrap();
+        fs::write(files.join("업무/새 파일.txt"), "2").unwrap();
+        let engine = Engine::new(data).unwrap();
+        let names = |engine: &Engine| { let mut names: Vec<String> = engine.store.lock().unwrap().index.entries().map(|entry| entry.path).collect(); names.sort(); names };
+        engine.reread(&engine.roots()[0]);
+        assert_eq!(names(&engine), vec!["업무", "업무/그대로.txt", "업무/새 파일.txt"]);
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_tests {
+    use super::*;
+
+    #[test]
+    fn idle_checkpoint_replays_and_an_older_worker_cannot_restore_a_removed_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("files");
+        fs::create_dir_all(root.join("target")).unwrap();
+        fs::write(root.join("original.txt"), "original").unwrap();
+        let engine = Engine::new(temp.path().join("data")).unwrap();
+        let id = engine.scan(&json!({"absolutePath":root})).unwrap().id;
+        let copy = || {
+            crate::dispatch(&engine,"operation",json!({"action":"copy","entries":[{"rootId":id,"path":"original.txt"}],"destination":{"rootId":id,"path":"target"}})).unwrap()
+        };
+        copy();
+        let operation = engine.operations.lock().unwrap();
+        engine.journal.lock().unwrap().bytes = COMPACT_BYTES;
+        engine.schedule_checkpoint();
+        let timeout = std::time::Instant::now() + Duration::from_secs(8);
+        while engine.journal.lock().unwrap().pending.is_some() {
+            assert!(
+                std::time::Instant::now() < timeout,
+                "idle checkpoint did not finish"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let saved = index_file::read(&engine.data).unwrap();
+        assert!(saved.sequence > 0);
+        assert_eq!(
+            fs::metadata(engine.data.join("index-journal.jsonl"))
+                .unwrap()
+                .len(),
+            0
+        );
+        assert!(saved.tables[0].find("target/original.txt").is_some());
+        drop(operation);
+        copy();
+        engine.journal.lock().unwrap().bytes = COMPACT_BYTES;
+        engine.schedule_checkpoint();
+        engine.remove(&id).unwrap();
+        std::thread::sleep(Duration::from_millis(2200));
+        let reopened = Engine::new(temp.path().join("data")).unwrap();
+        assert!(reopened.roots().is_empty());
     }
 }

@@ -108,16 +108,19 @@ fn damaged_preferences_are_preserved() {
 // 검색 결과 앞부분 밖의 정확한 이름과 즐겨찾기도 상위에 포함한다.
 #[test]
 fn quick_ranking_checks_all_candidates_and_supports_cancellation() {
-    let entries: Vec<_> = (0..1500).map(|n| serde_json::from_value(json!({"id":format!("r:{n}"),"rootId":"r","path":format!("report-{n}.txt"),"parent":"","name":if n == 1499 { "report".to_owned() } else { format!("report-{n}.txt") },"kind":"file","extension":"txt","size":1,"modified":0})).unwrap()).collect();
+    let entries: Vec<_> = (0..1500).map(|n| {
+        let name = if n == 1499 { "report".to_owned() } else { format!("report-{n}.txt") };
+        serde_json::from_value(json!({"id":format!("r:{name}"),"rootId":"r","path":name,"parent":"","name":name,"kind":"file","extension":"txt","size":1,"modified":0})).unwrap()
+    }).collect();
     let mut index = Index::default();
     index.replace(entries);
     let options: SearchOptions =
         serde_json::from_value(json!({"query":"report","limit":3})).unwrap();
-    let boosts = [("r:1400".to_owned(), 0)].into_iter().collect();
+    let boosts = [("r:report-1400.txt".to_owned(), 0)].into_iter().collect();
     let result = index.quick_search(&options, &boosts, &|| false).unwrap();
     assert_eq!(result.total, 1500);
-    assert_eq!(result.entries[0].id, "r:1499");
-    assert_eq!(result.entries[1].id, "r:1400");
+    assert_eq!(result.entries[0].id, "r:report");
+    assert_eq!(result.entries[1].id, "r:report-1400.txt");
     assert_eq!(result.entries.len(), 3);
     assert!(index.quick_search(&options, &boosts, &|| true).is_err());
 }

@@ -267,7 +267,7 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         let handle = app.handle().clone();
         let engine = engine.inner().clone();
         std::thread::spawn(move || {
-            if engine.wait_ready().is_err() || engine.roots().is_empty() {
+            if engine.wait_roots().is_err() || engine.roots().is_empty() {
                 show(&handle, "search");
             }
         });

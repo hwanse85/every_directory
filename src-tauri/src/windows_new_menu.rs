@@ -364,7 +364,7 @@ pub fn show(
         }
     }
     let _open = OpenGuard;
-    engine.wait_ready()?;
+    engine.wait_roots()?;
     let path = engine.resolve(&location)?;
     if !path.is_dir() {
         return Err("새 파일을 만들 폴더를 선택해 주세요.".into());

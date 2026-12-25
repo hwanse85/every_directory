@@ -18,12 +18,8 @@ fn small_transfer_with_large_unrelated_index() {
         .unwrap_or(200_000usize);
     {
         let mut store = engine.store.lock().unwrap();
-        let snapshot = store
-            .snapshots
-            .iter_mut()
-            .find(|s| s.root.id == id)
-            .unwrap();
-        snapshot.entries.extend((0..count).map(|n| Entry {
+        let mut entries: Vec<Entry> = store.index.entries().collect();
+        entries.extend((0..count).map(|n| Entry {
             id: format!("{id}:unrelated/asset_{n:08}.dat"),
             root_id: id.clone(),
             name: format!("asset_{n:08}.dat"),
@@ -35,8 +31,6 @@ fn small_transfer_with_large_unrelated_index() {
             modified: 0,
             hidden:false,created:None,accessed:None,readonly:false,
         }));
-        snapshot.root.count = snapshot.entries.len();
-        let entries = snapshot.entries.clone();
         store.index.replace(entries);
     }
     for (action, source, destination) in [
@@ -58,8 +52,7 @@ fn small_transfer_with_large_unrelated_index() {
         "original bytes"
     );
     let store = engine.store.lock().unwrap();
-    assert_eq!(store.index.entries.len(), count + 2);
-    assert_eq!(store.snapshots[0].entries.len(), count + 2);
+    assert_eq!(store.index.len(), count + 2);
     drop(store);
     let started = Instant::now();
     let listing = dispatch(&engine, "list", json!({"rootId":id,"path":""})).unwrap();

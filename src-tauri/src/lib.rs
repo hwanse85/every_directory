@@ -1,5 +1,6 @@
 pub mod analysis;
 pub mod desktop;
+mod index_file;
 mod drag_out;
 pub mod file_clipboard;
 pub mod file_icons;
@@ -21,6 +22,7 @@ pub mod quick_access;
 pub mod quick_actions;
 pub mod search;
 pub mod store;
+pub mod table;
 pub mod tags;
 #[cfg(windows)]
 mod windows_file_ops;
@@ -45,11 +47,11 @@ use tauri::{
 
 // 화면 요청을 Rust 검색·파일 엔진의 동작으로 연결한다.
 pub fn dispatch(engine: &Arc<Engine>, kind: &str, payload: Value) -> Result<Value, String> {
-    let wait_for_index = !matches!(kind, "status" | "licenseNotices" | "openExternalLink");
-    #[cfg(feature = "smoke-test")]
-    let wait_for_index = wait_for_index && kind != "smokeReport";
-    if wait_for_index {
-        engine.wait_ready()?;
+    // 검색과 색인 관리만 색인을 다 읽을 때까지 기다린다. 탐색창과 파일 작업은 연결 폴더 목록만 있으면 된다.
+    match kind {
+        "search" | "scan" | "remove" => engine.wait_ready()?,
+        "status" | "smokeReport" | "licenseNotices" | "openExternalLink" => {}
+        _ => engine.wait_roots()?,
     }
     let mut result = match kind {
         "analysis" => analysis::run(
@@ -431,7 +433,7 @@ async fn copy_files(
     };
     let engine = engine.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        engine.wait_ready()?;
+        engine.wait_roots()?;
         file_clipboard::copy(&engine, &locations, owner, cut.unwrap_or(false))
     })
     .await
@@ -460,7 +462,7 @@ async fn zip_to_clipboard(window: tauri::WebviewWindow, engine: State<'_, Arc<En
     let owner = { let _ = &window; 0 };
     let engine = engine.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        engine.wait_ready()?;
+        engine.wait_roots()?;
         let output = quick_actions::zip_for_sending(&engine, &locations)?;
         file_clipboard::write_files(std::slice::from_ref(&output), owner, false)?;
         Ok(output.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
@@ -488,7 +490,7 @@ async fn drag_files(
 ) -> Result<(), String> {
     let engine = engine.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        engine.wait_ready()?;
+        engine.wait_roots()?;
         let paths = locations
             .iter()
             .map(|location| engine.resolve(location))
@@ -516,7 +518,7 @@ async fn paste_files(
     let owner = 0;
     let engine = engine.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        engine.wait_ready()?;
+        engine.wait_roots()?;
         let sequence = file_clipboard::sequence();
         let paths = file_clipboard::read_files(owner)?;
         if paths.is_empty() { return Err("복사된 파일이 없습니다. Finder 또는 탐색기에서 파일을 먼저 복사해 주세요.".into()); }
@@ -549,7 +551,7 @@ async fn import_files(
     let paths: Vec<std::path::PathBuf> = paths.iter().map(|path| file_clipboard::nfc_path(&path.to_string_lossy())).collect();
     let engine = engine.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        engine.wait_ready()?;
+        engine.wait_roots()?;
         operations::paste_external(&engine, &paths, &destination)
     })
     .await

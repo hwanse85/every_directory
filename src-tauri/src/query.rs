@@ -1,6 +1,6 @@
 use crate::{
-    model::Entry,
     search::{fuzzy, normalize},
+    table::letters,
 };
 use chrono::{Local, NaiveDate, TimeZone};
 use regex::{Regex, RegexBuilder};
@@ -12,6 +12,10 @@ pub enum Query {
     Not(Box<Query>),
     Text {
         text: String,
+        // 대소문자를 구분하는 검색에서도 쓰는 소문자 검색어(글자 표시·순위·본문)
+        folded: String,
+        // 문서 번호처럼 숫자가 든 영문 검색어에서 구분 기호를 뺀 값(ABC-123 → abc123)
+        compact: Option<String>,
         pattern: Option<Regex>,
         // 정규식을 돌리기 전에 값에 하나라도 들어 있어야 하는 글자(비어 있으면 검사 생략)
         hint: Vec<String>,
@@ -35,15 +39,36 @@ pub enum Query {
     },
 }
 
-// 조건식을 검사할 때 항목 이름·경로 외에 쓰는 부가 정보다.
-#[derive(Default)]
-pub struct Facts<'a> {
-    // 영문 이름의 약어(mbr 등)
-    pub acronym: &'a str,
-    // 연결 폴더의 실제 경로(Finder 태그를 읽을 때 쓴다)
-    pub root_path: Option<&'a str>,
+// 이름 일치보다 뒤에 두는 일치의 점수
+const BY_PATTERN: usize = 4;
+const BY_ACRONYM: usize = 6;
+const BY_PATH: usize = 16;
+const BY_CONTENT: usize = 32;
+
+// 조건식을 검사할 항목 하나의 값이다. 시각은 0이면 모르는 값이다.
+#[derive(Clone, Copy)]
+pub struct Item<'a> {
+    // 비교할 이름과 경로. 대소문자를 구분하지 않으면 소문자다. 경로는 필요할 때만 채운다.
+    pub name: &'a str,
+    pub path: &'a str,
+    // 이름뿐 아니라 경로에서도 찾는다.
+    pub full_path: bool,
+    // 영문 약어를 만들 원래 이름
+    pub original: &'a str,
+    pub directory: bool,
+    pub readonly: bool,
+    pub hidden: bool,
+    pub extension: &'a str,
+    pub size: u64,
+    pub modified: u64,
+    pub created: u64,
+    pub accessed: u64,
     // 본문 색인에 있는 이 항목의 본문(소문자)
     pub content: Option<&'a str>,
+    // 이름에 없는 검색어를 본문에서도 찾는다.
+    pub search_content: bool,
+    // Finder 태그를 읽을 실제 파일 경로
+    pub file: &'a dyn Fn() -> std::path::PathBuf,
 }
 
 // 따옴표와 연산자를 구별한 검색 토큰이다.
@@ -183,13 +208,21 @@ fn bytes(input: &str) -> Result<u64, String> {
 // 현지 날짜의 시작과 다음 날 시작을 밀리초로 계산한다.
 fn date(input: &str) -> Result<(u64, u64), String> {
     let today = Local::now().date_naive();
-    let day = match input.to_lowercase().as_str() {
-        "today" => today,
-        "yesterday" => today.pred_opt().ok_or("날짜 범위 오류")?,
+    let mut last = None;
+    let lower = input.to_lowercase();
+    let day = match lower.as_str() {
+        "today" | "오늘" => today,
+        "yesterday" | "어제" => today.pred_opt().ok_or("날짜 범위 오류")?,
+        // 7d·7일: 오늘까지 최근 7일
+        _ if lower.strip_suffix('d').or(lower.strip_suffix('일')).is_some_and(|days| !days.is_empty() && days.len() <= 4 && days.bytes().all(|b| b.is_ascii_digit())) => {
+            let days: u64 = lower.trim_end_matches(['d', '일']).parse().unwrap_or(1);
+            last = Some(today);
+            today.checked_sub_days(chrono::Days::new(days.max(1) - 1)).ok_or("날짜 범위 오류")?
+        }
         _ => NaiveDate::parse_from_str(input, "%Y-%m-%d")
-            .map_err(|_| "날짜는 dm:2026-10-23 또는 dm:today 형식으로 입력해 주세요(dc: 만든 날짜, da: 접근일도 같음).")?,
+            .map_err(|_| "날짜는 dm:2026-10-23, dm:today, dm:7d(최근 7일) 형식으로 입력해 주세요(dc: 만든 날짜, da: 접근일도 같음).")?,
     };
-    let next = day.succ_opt().ok_or("날짜 범위 오류")?;
+    let next = last.unwrap_or(day).succ_opt().ok_or("날짜 범위 오류")?;
     let start = Local
         .from_local_datetime(&day.and_hms_opt(0, 0, 0).unwrap())
         .earliest()
@@ -318,12 +351,8 @@ fn term(word: &str, mode: &str, sensitive: bool) -> Result<Query, String> {
     if word.is_empty() {
         return Err("path: 다음에 경로를 입력해 주세요.".into());
     }
-    let text = if sensitive {
-        word.to_owned()
-    } else {
-        normalize(word)
-    }
-    .replace('\\', "/");
+    let folded = normalize(word).replace('\\', "/");
+    let text = if sensitive { word.replace('\\', "/") } else { folded.clone() };
     let pattern = if mode == "initials" {
         crate::search::initial_pattern(&text)?
     } else if mode == "wildcard" || (mode == "normal" && text.contains(['*', '?'])) {
@@ -350,8 +379,14 @@ fn term(word: &str, mode: &str, sensitive: bool) -> Result<Query, String> {
     } else {
         vec![]
     };
+    // 문서 번호는 하이픈·밑줄·점을 빼거나 다르게 입력해도 찾는다.
+    let compact = (mode == "initials" && !path && text.is_ascii() && text.bytes().any(|b| b.is_ascii_digit()) && !text.contains(['*', '?']))
+        .then(|| squeeze(&text))
+        .filter(|compact| compact.len() >= 4);
     Ok(Query::Text {
         text,
+        folded,
+        compact,
         pattern,
         hint,
         path,
@@ -392,91 +427,119 @@ impl Query {
             _ => false,
         }
     }
-    // 모든 결과에 반드시 필요한 파일명 조건만 후보 축소에 사용한다.
-    pub fn literals(&self) -> Vec<&str> {
+    // path: 조건이나 슬래시가 든 검색어처럼 경로가 있어야 판단할 수 있는지 확인한다.
+    pub fn uses_path(&self) -> bool {
         match self {
-            Query::And(items) => items.iter().flat_map(Query::literals).collect(),
-            Query::Text {
-                text,
-                path: false,
-                mode,
-                ..
-            } if ["normal", "wildcard"].contains(&mode.as_str()) => {
-                text.split(['*', '?']).filter(|s| !s.is_empty()).collect()
-            }
+            Query::And(items) | Query::Or(items) => items.iter().any(Query::uses_path),
+            Query::Not(query) => query.uses_path(),
+            Query::Text { path, .. } => *path,
+            _ => false,
+        }
+    }
+    // 반드시 맞아야 하는 이름 검색어를 입력한 순서대로 모은다(OR·제외 조건은 뺀다).
+    pub fn words(&self) -> Vec<&str> {
+        match self {
+            Query::And(items) => items.iter().flat_map(Query::words).collect(),
+            Query::Text { folded, path: false, .. } => vec![folded.as_str()],
             _ => vec![],
         }
     }
-    // 현재 파일에 조건식을 적용하고 퍼지 일치 점수를 반환한다.
-    pub fn matches(&self, entry: &Entry, value: &str, path_value: &str, facts: &Facts) -> Option<usize> {
+    // 본문에서 찾을 수 있는 검색어를 모두 모은다(일치한 문장을 보여 줄 때 쓴다).
+    pub fn content_words(&self) -> Vec<&str> {
         match self {
-            Query::And(items) => items.iter().try_fold(0, |sum, q| {
-                q.matches(entry, value, path_value, facts).map(|s| sum + s)
+            Query::And(items) | Query::Or(items) => items.iter().flat_map(Query::content_words).collect(),
+            Query::Content(text) | Query::Text { folded: text, path: false, .. } => vec![text.as_str()],
+            _ => vec![],
+        }
+    }
+    // 일치하는 항목에 꼭 있어야 하는 글자를 (이름에 있어야 하는 글자, 경로까지 합쳐 있어야 하는 글자)로 구한다.
+    // OR 조건은 갈래마다 하나씩 돌려주고, 그 가운데 하나만 맞으면 된다.
+    pub fn letters(&self, full_path: bool) -> Vec<(u64, u64)> {
+        // 갈래가 너무 많으면 모든 갈래에 공통인 글자만 남긴다.
+        let limit = |choices: Vec<(u64, u64)>| {
+            if choices.len() <= 16 { choices } else { choices.into_iter().reduce(|a, b| (a.0 & b.0, a.1 & b.1)).into_iter().collect() }
+        };
+        match self {
+            Query::And(items) => items.iter().map(|q| q.letters(full_path)).fold(vec![(0, 0)], |all, next| {
+                limit(all.iter().flat_map(|a| next.iter().map(move |b| (a.0 | b.0, a.1 | b.1))).collect())
             }),
-            Query::Or(items) => items
+            Query::Or(items) => limit(items.iter().flat_map(|q| q.letters(full_path)).collect()),
+            Query::Text { folded, compact, path, mode, .. } if mode != "fuzzy" => {
+                let split = if mode == "initials" { crate::search::split_consonants(folded) } else { folded.clone() };
+                // 한글 검색어는 띄어쓰기를 무시하고, 와일드카드는 어떤 글자든 될 수 있다.
+                let needed: String = split.chars().filter(|c| !c.is_whitespace() && !matches!(c, '*' | '?')).collect();
+                let bits = letters(compact.as_deref().unwrap_or(&needed));
+                vec![if *path || full_path { (0, bits) } else { (bits, bits) }]
+            }
+            _ => vec![(0, 0)],
+        }
+    }
+    // 항목에 조건식을 적용한다. 맞으면 점수를 돌려준다(0: 이름과 같음, 클수록 덜 맞음).
+    pub fn matches(&self, item: &Item) -> Option<usize> {
+        match self {
+            Query::And(items) => items.iter().try_fold(0, |sum, q| q.matches(item).map(|score| sum + score)),
+            Query::Or(items) => items.iter().filter_map(|q| q.matches(item)).min(),
+            Query::Not(query) => query.matches(item).is_none().then_some(0),
+            Query::Extension(exts) => (!item.directory && exts.iter().any(|ext| ext == item.extension)).then_some(0),
+            Query::Kind(kind) => ((*kind == "directory") == item.directory).then_some(0),
+            Query::Category(group) => (crate::search::category(item.directory, item.extension) == *group).then_some(0),
+            Query::Attributes { readonly, hidden } => ((!readonly || item.readonly) && (!hidden || item.hidden)).then_some(0),
+            Query::Tag(tag) => crate::tags::finder_tags(&(item.file)())
                 .iter()
-                .filter_map(|q| q.matches(entry, value, path_value, facts))
-                .min(),
-            Query::Not(query) => query
-                .matches(entry, value, path_value, facts)
-                .is_none()
+                .any(|name| normalize(name).contains(tag.as_str()))
                 .then_some(0),
-            Query::Extension(exts) => {
-                (entry.kind == "file" && exts.contains(&entry.extension)).then_some(0)
-            }
-            Query::Kind(kind) => (entry.kind == *kind).then_some(0),
-            Query::Category(group) => (crate::search::category(entry) == *group).then_some(0),
-            Query::Attributes { readonly, hidden } => {
-                ((!readonly || entry.readonly) && (!hidden || entry.hidden)).then_some(0)
-            }
-            Query::Tag(tag) => {
-                let root = facts.root_path?;
-                let path = std::path::Path::new(root).join(&entry.path);
-                crate::tags::finder_tags(&path)
-                    .iter()
-                    .any(|name| normalize(name).contains(tag.as_str()))
-                    .then_some(0)
-            }
-            Query::Content(text) => facts.content?.contains(text.as_str()).then_some(0),
+            Query::Content(text) => item.content?.contains(text.as_str()).then_some(0),
             Query::Number { field, low, high } => {
                 let number = match *field {
-                    "size" => {
-                        if entry.kind != "file" {
-                            return None;
-                        }
-                        entry.size?
-                    }
-                    "created" => entry.created?,
-                    "accessed" => entry.accessed?,
-                    _ => entry.modified,
+                    "size" if item.directory => return None,
+                    "size" => item.size,
+                    "created" if item.created > 0 => item.created,
+                    "accessed" if item.accessed > 0 => item.accessed,
+                    "created" | "accessed" => return None,
+                    _ => item.modified,
                 };
                 (*low <= number && number <= *high).then_some(0)
             }
-            Query::Text {
-                text,
-                pattern,
-                hint,
-                path,
-                mode,
-            } => {
-                let value = if *path { path_value } else { value };
-                // 정규식보다 훨씬 싼 포함 검사로 대부분의 항목을 먼저 거른다.
-                if !hint.is_empty() && !hint.iter().any(|piece| value.contains(piece.as_str())) {
-                    return None;
-                }
-                if let Some(pattern) = pattern {
-                    return pattern.is_match(value).then_some(0);
-                }
-                match mode.as_str() {
-                    "fuzzy" => fuzzy(text, value),
-                    // 초성 + 일반 검색은 영문 약어(mbr → MyBigReport)도 찾되 이름 일치보다 뒤에 둔다.
-                    "initials" if !*path && crate::search::acronym_query(text) => value
-                        .contains(text.as_str())
-                        .then_some(0)
-                        .or_else(|| facts.acronym.starts_with(text.as_str()).then_some(1)),
-                    _ => value.contains(text).then_some(0),
-                }
+            Query::Text { folded, path, .. } => {
+                let name = if *path { None } else { self.score(item.name, Some(item.original)) };
+                name.or_else(|| (*path || item.full_path).then(|| self.score(item.path, None)).flatten().map(|score| score + BY_PATH))
+                    .or_else(|| (item.search_content && !*path && folded.chars().count() >= 2 && item.content?.contains(folded.as_str())).then_some(BY_CONTENT))
             }
         }
     }
+    // 검색어 하나가 값에 얼마나 잘 맞는지 구한다. original은 약어를 만들 원래 이름이고, 경로를 볼 때는 없다.
+    fn score(&self, value: &str, original: Option<&str>) -> Option<usize> {
+        let Query::Text { text, compact, pattern, hint, mode, .. } = self else { return None };
+        // 와일드카드는 값 전체와 맞아야 하므로 포함 여부로 판단하지 않는다.
+        let anchored = mode == "wildcard" || text.contains(['*', '?']);
+        if !anchored {
+            if let Some(at) = value.find(text.as_str()) {
+                return Some(if at > 0 { 2 } else { usize::from(value.len() != text.len()) });
+            }
+        }
+        if let Some(pattern) = pattern {
+            // 정규식보다 훨씬 싼 포함 검사로 대부분의 항목을 먼저 거른다.
+            if !hint.is_empty() && !hint.iter().any(|piece| value.contains(piece.as_str())) {
+                return None;
+            }
+            return pattern.is_match(value).then_some(BY_PATTERN);
+        }
+        match mode.as_str() {
+            "fuzzy" => fuzzy(text, value).map(|distance| BY_PATTERN + distance),
+            "initials" => {
+                let original = original?;
+                if compact.as_ref().is_some_and(|compact| squeeze(value).contains(compact.as_str())) {
+                    return Some(3);
+                }
+                // 영문 약어(mbr → MyBigReport)도 찾되 이름 일치보다 뒤에 둔다.
+                (crate::search::acronym_query(text) && crate::search::acronym(original).starts_with(text.as_str())).then_some(BY_ACRONYM)
+            }
+            _ => None,
+        }
+    }
+}
+
+// 이름에서 공백과 구분 기호를 뺀다.
+fn squeeze(value: &str) -> String {
+    value.chars().filter(|c| !crate::search::is_separator(*c)).collect()
 }

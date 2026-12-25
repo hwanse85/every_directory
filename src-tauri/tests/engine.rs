@@ -132,13 +132,9 @@ fn initials_ignore_spacing_in_names_queries_and_paths() {
         "데이터분석발굴",
     ] {
         let result = find(&format!("{query} ext:pdf"), "initials", false);
-        let mut ids = result
-            .entries
-            .iter()
-            .map(|entry| entry.id.as_str())
-            .collect::<Vec<_>>();
-        ids.sort_unstable();
-        assert_eq!(ids, ["joined", "spaced", "unicode"], "{query}");
+        let mut found = result.entries.iter().map(|entry| entry.name.nfc().collect::<String>()).collect::<Vec<_>>();
+        found.sort_unstable();
+        assert_eq!(found, ["데이터\t분석\u{3000}발굴.pdf", "데이터 분석발굴.pdf", "데이터분석 발굴.pdf"], "{query}");
     }
     for (query, full_path, count) in [
         ("\"ㅎㄱㅈㄹ/ㄷㅇㅌㅂㅅㅂㄱ\" ext:pdf", true, 3),
@@ -537,7 +533,7 @@ fn advanced_search_expressions() {
     // | 는 Windows 파일명에 쓸 수 없으므로 검색 파서의 가상 항목으로 검증한다.
     {
         let mut store = engine.store.lock().unwrap();
-        let mut entries = store.index.entries.clone();
+        let mut entries: Vec<_> = store.index.entries().collect();
         entries.push(serde_json::from_value(json!({"id":"pipe", "rootId":id, "name":"a|b.txt", "path":"a|b.txt", "parent":"", "kind":"file", "extension":"txt", "size":5, "modified":every_directory_lib::store::now()})).unwrap());
         store.index.replace(entries);
     }
@@ -606,7 +602,7 @@ fn open_validates_without_waiting_for_file_operations() {
     let _operation = engine.operations.lock().unwrap();
     assert!(op(&engine, &id, "open", &["missing.pdf"], json!({}))
         .unwrap_err()
-        .contains("인덱스"));
+        .contains("찾을 수 없습니다"));
     assert!(op(&engine, &id, "open", &["../outside.pdf"], json!({})).is_err());
     assert!(op(&engine, &id, "open", &["alpha.txt", "beta.txt"], json!({})).is_err());
 }

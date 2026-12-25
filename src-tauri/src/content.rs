@@ -295,22 +295,25 @@ fn save(engine: &Engine) -> Result<(), String> {
     Ok(())
 }
 
+// 새로 뽑을 문서 하나: 항목 id, 파일 경로, 확장자, 수정 시각, 크기
+type Document = (String, std::path::PathBuf, String, u64, u64);
+
 // 색인 항목과 본문 색인을 비교해 새로 뽑을 문서와 지울 문서를 고른다.
-fn plan(engine: &Engine) -> (Vec<(String, std::path::PathBuf, String, u64, u64)>, Vec<String>) {
+fn plan(engine: &Engine) -> (Vec<Document>, Vec<String>) {
     let store = engine.store.lock().unwrap();
-    let roots: HashMap<String, String> = store.snapshots.iter().map(|s| (s.root.id.clone(), s.root.absolute_path.clone())).collect();
     let known = engine.content.known.lock().unwrap();
     let mut todo = vec![];
     let mut seen = std::collections::HashSet::new();
-    for entry in &store.index.entries {
-        if entry.kind != "file" || !supported(&entry.extension) || entry.size.unwrap_or(0) > MAX_FILE {
-            continue;
-        }
-        let Some(root) = roots.get(&entry.root_id) else { continue };
-        seen.insert(entry.id.as_str());
-        let size = entry.size.unwrap_or(0);
-        if known.get(&entry.id) != Some(&(entry.modified, size)) {
-            todo.push((entry.id.clone(), Path::new(root).join(&entry.path), entry.extension.clone(), entry.modified, size));
+    for table in &store.index.tables {
+        for record in &table.records {
+            if record.directory() || !supported(record.extension()) || record.size > MAX_FILE {
+                continue;
+            }
+            let id = table.id(record);
+            if known.get(&id) != Some(&(record.modified, record.size)) {
+                todo.push((id.clone(), table.file(record), record.extension().to_owned(), record.modified, record.size));
+            }
+            seen.insert(id);
         }
     }
     let removed = known.keys().filter(|id| !seen.contains(id.as_str())).cloned().collect();

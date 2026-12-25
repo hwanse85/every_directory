@@ -284,6 +284,8 @@ export default function App() {
   const [panes, setPanes] = useState<ExplorerPane[]>(restorePanes);
   const [activePane, setActivePane] = useState(panes[0].id);
   const [ready, setReady] = useState(false);
+  // 저장된 색인을 다 읽으면 true. 그 전에도 탐색창과 파일 작업은 쓸 수 있고 검색만 기다린다.
+  const [indexReady, setIndexReady] = useState(!isDesktop);
   const [revision, setRevision] = useState(0);
   const [query, setQuery] = useState("");
   const [mode, setMode] = useState<SearchMode>(
@@ -561,6 +563,7 @@ export default function App() {
     client.onUpdate = (status) => {
       setScanning(status.scanning);
       setProgress(status.progress);
+      setIndexReady(status.ready !== false);
       const version = `${status.instanceId}:${status.version}`;
       if (version !== serverVersion.current) {
         serverVersion.current = version;
@@ -2178,7 +2181,7 @@ export default function App() {
               )}
               <div className="result-summary">
                 <span title={`검색 엔진 ${result.elapsed.toFixed(2)}ms · 전체 ${Math.round(latency)}ms`}>
-                  {!ready ? <span role="status"><LoaderCircle size={12} className="spin" /> 인덱스 불러오는 중…</span> : query || category !== "all" || scope ? (
+                  {!ready || !indexReady ? <span role="status"><LoaderCircle size={12} className="spin" /> 인덱스 불러오는 중…</span> : query || category !== "all" || scope ? (
                     <>
                       검색 결과 <strong>{result.total.toLocaleString()}</strong>
                     </>

@@ -205,7 +205,7 @@ fn metadata_conditions() {
     assert_eq!(names("attrib:r"), vec!["main.rs", "사진.png"]);
     assert_eq!(names("attrib:rh"), vec!["main.rs"]);
     assert_eq!(names("attrib:r !kind:코드"), vec!["사진.png"]);
-    for wrong in ["kind:모름", "attrib:x", "dc:어제", "tag:"] {
+    for wrong in ["kind:모름", "attrib:x", "dc:그제", "dm:0x7", "tag:"] {
         let options: SearchOptions = serde_json::from_value(json!({"query": wrong, "mode": "initials"})).unwrap();
         assert!(index.search(&options).is_err(), "{wrong}는 오류");
     }

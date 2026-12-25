@@ -770,10 +770,15 @@ fn properties(engine: &Engine, request: &Operation) -> Result<Value, String> {
     if request.action == "hash" && (sources.len() != 1 || !sources[0].is_file()) {
         return Err("해시를 계산할 파일 하나를 선택해 주세요.".into());
     }
-    let mut files = 0usize;
-    let mut directories = 0usize;
-    let mut bytes = 0u64;
-    let mut modified = 0;
+    // 다른 선택 항목 안에 든 항목은 두 번 세지 않는다.
+    let nested = |location: &Location| {
+        request.entries.iter().any(|parent| {
+            parent.root_id == location.root_id
+                && parent.path != location.path
+                && (parent.path.is_empty() || location.path.starts_with(&format!("{}/", parent.path)))
+        })
+    };
+    let (mut files, mut directories, mut bytes, mut modified) = (0usize, 0usize, 0u64, 0);
     let mut folders = vec![];
     for (location, source) in request.entries.iter().zip(&sources) {
         let metadata = fs::metadata(source).map_err(|e| e.to_string())?;
@@ -784,49 +789,54 @@ fn properties(engine: &Engine, request: &Operation) -> Result<Value, String> {
                 .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
                 .map_or(0, |time| time.as_millis() as u64),
         );
+        if nested(location) {
+            continue;
+        }
         if metadata.is_dir() {
-            folders.push(location);
-            if location.path.is_empty() {
-                directories += 1;
-            }
-        } else if !request.entries.iter().any(|parent| {
-            parent.root_id == location.root_id
-                && parent.path != location.path
-                && (parent.path.is_empty()
-                    || location.path.starts_with(&format!("{}/", parent.path)))
-        }) {
+            directories += 1;
+            folders.push((location, source));
+        } else {
             files += 1;
             bytes = bytes.saturating_add(metadata.len());
         }
     }
-    let store = engine.store.lock().unwrap();
-    for entry in &store.index.entries {
-        if folders.iter().any(|folder| {
-            folder.root_id == entry.root_id
-                && (folder.path.is_empty()
-                    || folder.path == entry.path
-                    || entry.path.starts_with(&format!("{}/", folder.path)))
-        }) {
-            if entry.kind == "directory" {
+    if !folders.is_empty() {
+        engine.wait_ready()?;
+    }
+    let mut indexed_at: Option<u64> = None;
+    let mut partial = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    for (location, source) in folders {
+        let store = engine.store.lock().unwrap();
+        // 색인한 폴더는 저장된 정보로 바로 센다.
+        if let Some(table) = store.index.table(&location.root_id).filter(|table| table.folder_id(&location.path).is_some()) {
+            let inside = table.inside(&[&location.path]);
+            for record in table.records.iter().filter(|record| inside[record.folder as usize]) {
+                if record.directory() {
+                    directories += 1;
+                } else {
+                    files += 1;
+                    bytes = bytes.saturating_add(record.size);
+                }
+            }
+            indexed_at = Some(indexed_at.map_or(table.root.last_indexed, |time| time.min(table.root.last_indexed)));
+            continue;
+        }
+        drop(store);
+        // 색인에 없는 폴더(드라이브·방금 만든 폴더·제외 폴더)는 디스크에서 센다. 너무 크면 10초까지만 센다.
+        for item in walkdir::WalkDir::new(source).min_depth(1).into_iter().flatten() {
+            if std::time::Instant::now() > deadline {
+                partial = true;
+                break;
+            }
+            if item.file_type().is_dir() {
                 directories += 1;
-            } else {
+            } else if item.file_type().is_file() {
                 files += 1;
-                bytes = bytes.saturating_add(entry.size.unwrap_or(0));
+                bytes = bytes.saturating_add(item.metadata().map_or(0, |metadata| metadata.len()));
             }
         }
     }
-    let indexed_at = store
-        .snapshots
-        .iter()
-        .filter(|snapshot| {
-            request
-                .entries
-                .iter()
-                .any(|location| location.root_id == snapshot.root.id)
-        })
-        .map(|snapshot| snapshot.root.last_indexed)
-        .min();
-    drop(store);
     let hash = if request.action == "hash" {
         let mut input = File::open(&sources[0]).map_err(|e| e.to_string())?;
         let mut digest = Sha256::new();
@@ -843,7 +853,7 @@ fn properties(engine: &Engine, request: &Operation) -> Result<Value, String> {
         None
     };
     Ok(
-        json!({"path":crate::file_clipboard::path_text(&sources[0]),"files":files,"directories":directories,"bytes":bytes,"modified":modified,"sha256":hash,"cached":!folders.is_empty(),"indexedAt":indexed_at}),
+        json!({"path":crate::file_clipboard::path_text(&sources[0]),"files":files,"directories":directories,"bytes":bytes,"modified":modified,"sha256":hash,"cached":indexed_at.is_some(),"indexedAt":indexed_at,"partial":partial}),
     )
 }
 

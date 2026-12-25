@@ -1,12 +1,14 @@
 use crate::{
     model::{Entry, Root, SearchOptions, SearchResult},
-    query::Query,
+    query::{Item, Query},
+    table::{Record, Table, DIRECTORY, DOTTED, HIDDEN, READONLY, RECYCLED, TEMPORARY},
 };
-use regex::RegexBuilder;
+use regex::{Regex, RegexBuilder};
 use std::{
-    borrow::Cow,
-    cmp::Ordering,
-    collections::{BinaryHeap, HashMap, HashSet},
+    cmp::{Ordering, Reverse},
+    collections::HashMap,
+    path::Path,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering as Atomic},
     time::{Duration, Instant},
 };
 use unicode_normalization::UnicodeNormalization;
@@ -137,11 +139,6 @@ pub fn acronym_query(text: &str) -> bool {
     (2..=16).contains(&text.len()) && text.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()) && text.chars().any(|c| c.is_ascii_lowercase())
 }
 
-// 약어 색인의 키(앞 두 글자)
-fn acronym_key(acronym: &str) -> Option<&str> {
-    acronym.get(..2)
-}
-
 // 받침이 다음 글자의 첫소리일 수 있는 음절을 (받침을 뗀 음절, 다음 첫소리 번호)로 나눈다.
 // 예: '곳' → ('고', ㅅ), '값' → ('갑', ㅅ), '읠' → ('의', ㄹ)
 fn composing_split(c: char) -> Option<(char, usize)> {
@@ -241,36 +238,11 @@ pub fn initial_pattern(value: &str) -> Result<Option<regex::Regex>, String> {
         .map_err(|error| error.to_string())
 }
 
-// 문자열에서 중복 없는 세 글자 검색 키를 만든다.
-fn grams(value: &str) -> HashSet<String> {
-    value
-        .chars()
-        .collect::<Vec<_>>()
-        .windows(3)
-        .map(|w| w.iter().collect())
-        .collect()
-}
-
-// 두 글자 검색도 후보를 좁히고, 긴 초성 검색은 더 선택적인 세 글자 키를 쓴다.
-fn initial_grams(value: &str) -> HashSet<String> {
-    let chars: Vec<char> = value.chars().collect();
-    [2, 3]
-        .into_iter()
-        .flat_map(|width| {
-            chars
-                .windows(width)
-                .filter(|part| part.iter().any(|c| ('ㄱ'..='ㅎ').contains(c)))
-                .map(|part| part.iter().collect::<String>())
-        })
-        .collect()
-}
-
 // 파일 확장자와 폴더 여부로 분류를 결정한다.
-pub(crate) fn category(entry: &Entry) -> &str {
-    if entry.kind == "directory" {
+pub(crate) fn category(directory: bool, extension: &str) -> &'static str {
+    if directory {
         return "folder";
     }
-    let ext = entry.extension.as_str();
     for (group, extensions) in [
         (
             "document",
@@ -284,7 +256,7 @@ pub(crate) fn category(entry: &Entry) -> &str {
         ("audio", "mp3 wav flac m4a ogg mp4 mov webm"),
         ("archive", "zip 7z rar tar gz"),
     ] {
-        if extensions.split_whitespace().any(|e| e == ext) {
+        if extensions.split_whitespace().any(|e| e == extension) {
             return group;
         }
     }
@@ -337,26 +309,6 @@ pub(crate) fn fuzzy(word: &str, value: &str) -> Option<usize> {
     (best <= maximum).then_some(best)
 }
 
-// 메모리 인덱스와 검색 키를 함께 유지한다.
-#[derive(Default)]
-pub struct Index {
-    pub entries: Vec<Entry>,
-    names: Vec<String>,
-    paths: Vec<String>,
-    grams: HashMap<String, Vec<u32>>,
-    initial_grams: HashMap<String, Vec<u32>>,
-    // 영문 이름 약어와, 약어 앞 두 글자로 찾는 후보 목록
-    acronyms: Vec<String>,
-    acronym_keys: HashMap<String, Vec<u32>>,
-    root_labels: HashMap<String, (String, String)>,
-    // 연결 폴더의 실제 경로(Finder 태그 조건에서 파일을 읽을 때 쓴다)
-    root_paths: HashMap<String, String>,
-    // 본문 색인: 항목 id → 소문자로 바꾼 본문
-    content: HashMap<String, String>,
-    hidden_dirs: HashSet<String>,
-    visibility:Vec<u8>,
-}
-
 // Numeric filename segments sort naturally without allocating UTF-16 on each comparison.
 fn logical_compare(first: &str, second: &str) -> Ordering {
     let (a,b)=(first.as_bytes(),second.as_bytes());let(mut i,mut j)=(0,0);
@@ -376,19 +328,227 @@ fn logical_compare(first: &str, second: &str) -> Ordering {
     a.len().cmp(&b.len())
 }
 
+// 연결 폴더별 색인 표와 본문 색인을 함께 검색한다.
+#[derive(Default)]
+pub struct Index {
+    pub tables: Vec<Table>,
+    // 본문 색인: 항목 id → 소문자로 바꾼 본문
+    pub(crate) content: HashMap<String, String>,
+}
+
+// 한 스레드가 한 번에 훑는 항목 수. 이만큼 볼 때마다 취소와 시간 제한을 확인한다.
+const CHUNK: usize = 4096;
+// 이보다 적으면 스레드를 나누지 않는다.
+const PARALLEL: usize = 16 * CHUNK;
+
+// 일치한 항목의 위치와 순위(작을수록 앞)
+#[derive(Clone, Copy)]
+struct Hit {
+    rank: u64,
+    modified: u64,
+    table: u32,
+    record: u32,
+}
+
+// 표 하나에서 검색할 범위와 먼저 보여 줄 항목이다.
+struct Part<'a> {
+    number: usize,
+    table: &'a Table,
+    // 지금 폴더에서 찾을 때 폴더별로 그 안쪽인지 표시한 값
+    scope: Option<Vec<bool>>,
+    // (폴더 번호, 이름) → 같은 검색어로 자주 고른 순위
+    boosts: HashMap<(u32, &'a str), usize>,
+}
+
+// 검색 한 번의 조건을 미리 계산해 여러 스레드가 함께 쓴다.
+struct Scan<'a> {
+    options: &'a SearchOptions,
+    expression: Option<Query>,
+    regex: Option<Regex>,
+    sensitive: bool,
+    // (이름에 있어야 하는 글자, 경로까지 합쳐 있어야 하는 글자). OR 조건의 갈래마다 하나씩이다.
+    letters: Vec<(u64, u64)>,
+    needs_path: bool,
+    needs_content: bool,
+    // 검색어를 그대로 이은 값. 이름에 통째로 있으면 앞에 둔다.
+    phrase: String,
+    content: &'a HashMap<String, String>,
+}
+
+impl<'a> Scan<'a> {
+    // 검색 조건을 확인하고 미리 계산한다.
+    fn new(options: &'a SearchOptions, content: &'a HashMap<String, String>) -> Result<Self, String> {
+        if options.query.chars().count() > 512 {
+            return Err("검색어는 512자까지 입력해 주세요.".into());
+        }
+        if !["normal", "wildcard", "regex", "fuzzy", "initials"].contains(&options.mode.as_str()) {
+            return Err("지원하지 않는 검색 방식입니다.".into());
+        }
+        if options.sort_by.as_deref().is_some_and(|key| !["name", "location", "type", "extension", "size", "modified", "created", "accessed", "attributes", "root", "fullPath"].contains(&key)) {
+            return Err("지원하지 않는 정렬 항목입니다.".into());
+        }
+        let sensitive = options.case_sensitive && options.mode != "initials";
+        let query: String = options.query.nfc().collect();
+        let mut scan = Self { options, expression: None, regex: None, sensitive, letters: vec![(0, 0)], needs_path: options.full_path, needs_content: options.search_content, phrase: String::new(), content };
+        if options.mode == "regex" {
+            let regex = RegexBuilder::new(&query).case_insensitive(!sensitive).size_limit(4_000_000).build();
+            scan.regex = Some(regex.map_err(|e| format!("정규식 오류: {e}. 전후방 탐색과 역참조는 지원하지 않습니다."))?);
+            return Ok(scan);
+        }
+        let expression = Query::parse(&query, &options.mode, sensitive)?;
+        // 본문에서도 찾을 때는 이름에 없는 글자로 항목을 거를 수 없다.
+        if !options.search_content {
+            scan.letters = expression.letters(options.full_path);
+        }
+        scan.needs_path |= expression.uses_path();
+        scan.needs_content |= expression.uses_content();
+        scan.phrase = expression.words().join(" ");
+        scan.expression = Some(expression);
+        Ok(scan)
+    }
+
+    // 숨김·임시·휴지통 항목을 설정에 따라 감춘다.
+    fn visible(&self, flags: u8) -> bool {
+        if flags & RECYCLED != 0 {
+            self.options.show_recycle_bin
+        } else if flags & TEMPORARY != 0 {
+            self.options.show_temporary
+        } else {
+            self.options.show_hidden || flags & (HIDDEN | DOTTED) == 0
+        }
+    }
+
+    // 검색어 전체가 이름에 그대로 있으면 앞에 둔다: 같음 > 앞부분 > 포함 > 그 밖(초성·경로·본문).
+    fn phrase_rank(&self, name: &str) -> u64 {
+        if self.phrase.is_empty() {
+            return 0;
+        }
+        match name.find(&self.phrase) {
+            Some(0) if [name.len(), name.rfind('.').unwrap_or(name.len())].contains(&self.phrase.len()) => 0,
+            Some(0) => 1,
+            Some(_) => 2,
+            None => 3,
+        }
+    }
+
+    // 검색어의 글자가 이름·경로에 모두 있는지 먼저 본다. 대부분의 항목은 여기서 걸러진다.
+    fn possible(&self, part: &Part, record: &Record) -> bool {
+        let path_letters = record.letters | part.table.folders[record.folder as usize].letters;
+        self.letters.iter().any(|(name, path)| record.letters & name == *name && path_letters & path == *path)
+    }
+
+    // 항목 하나를 검사해 맞으면 순위를 돌려준다. buffer는 경로를 이어 붙일 때 다시 쓰는 글자칸이다.
+    fn examine(&self, part: &Part, record: &Record, buffer: &mut String) -> Option<u64> {
+        let folder = &part.table.folders[record.folder as usize];
+        if part.scope.as_ref().is_some_and(|scope| !scope[record.folder as usize])
+            || self.options.modified_after.is_some_and(|start| record.modified < start)
+            || !self.visible(record.flags | folder.flags)
+            || (self.options.category != "all" && category(record.directory(), record.extension()) != self.options.category)
+        {
+            return None;
+        }
+        // 대소문자를 구분하거나 정규식이면 원래 글자로 비교한다.
+        let exact = self.sensitive || self.regex.is_some();
+        let original: String;
+        let name = if exact {
+            original = record.name.nfc().collect();
+            original.as_str()
+        } else {
+            record.lower()
+        };
+        if self.needs_path {
+            buffer.clear();
+            if exact {
+                buffer.extend(folder.path.nfc());
+            } else {
+                buffer.push_str(folder.lower());
+            }
+            if !buffer.is_empty() {
+                buffer.push('/');
+            }
+            buffer.push_str(name);
+        }
+        let score = if let Some(regex) = &self.regex {
+            (regex.is_match(name) || (self.options.full_path && regex.is_match(buffer))).then_some(0)?
+        } else {
+            let content = if self.needs_content && !self.content.is_empty() { self.content.get(&part.table.id(record)).map(String::as_str) } else { None };
+            self.expression.as_ref()?.matches(&Item {
+                name,
+                path: buffer,
+                full_path: self.options.full_path,
+                original: &record.name,
+                directory: record.directory(),
+                readonly: record.flags & READONLY != 0,
+                hidden: record.flags & HIDDEN != 0,
+                extension: record.extension(),
+                size: record.size,
+                modified: record.modified,
+                created: record.created,
+                accessed: record.accessed,
+                content,
+                search_content: self.options.search_content,
+                file: &|| part.table.file(record),
+            })?
+        };
+        let boost = part.boosts.get(&(record.folder, &*record.name)).copied().unwrap_or(0xffff);
+        Some(self.phrase_rank(record.lower()) << 48 | (boost.min(0xffff) as u64) << 32 | score as u64)
+    }
+}
+
 impl Index {
-    fn visibility(entry:&Entry)->u8 {
-        u8::from(entry.hidden||crate::visibility::hidden_name(&entry.path))
-            | (u8::from(crate::visibility::temporary(&entry.name))<<1)
-            | (u8::from(crate::visibility::recycle(&entry.path))<<2)
+    // 색인한 항목 수
+    pub fn len(&self) -> usize {
+        self.tables.iter().map(|table| table.records.len()).sum()
     }
-    fn root_label<'a>(&'a self, entry:&'a Entry, absolute:bool)->&'a str {
-        self.root_labels.get(&entry.root_id).map(|value|if absolute{value.1.as_str()}else{value.0.as_str()}).unwrap_or(&entry.root_id)
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
-    pub fn set_roots(&mut self, roots: impl IntoIterator<Item=Root>) {
-        let roots: Vec<Root> = roots.into_iter().collect();
-        self.root_paths=roots.iter().map(|root|(root.id.clone(),root.absolute_path.clone())).collect();
-        self.root_labels=roots.into_iter().map(|root|(root.id,(normalize(&root.name),normalize(&root.absolute_path).replace('\\',"/")))).collect();
+    // 모든 항목을 차례로 펼친다.
+    pub fn entries(&self) -> impl Iterator<Item = Entry> + '_ {
+        self.tables.iter().flat_map(|table| table.records.iter().map(|record| table.entry(record)))
+    }
+    // 연결 폴더의 색인 표
+    pub fn table(&self, root_id: &str) -> Option<&Table> {
+        self.tables.iter().find(|table| table.root.id == root_id)
+    }
+    pub fn table_mut(&mut self, root_id: &str) -> Option<&mut Table> {
+        self.tables.iter_mut().find(|table| table.root.id == root_id)
+    }
+    // 연결 폴더 정보를 넣는다. 없는 폴더는 빈 표로 더한다.
+    pub fn set_roots(&mut self, roots: impl IntoIterator<Item = Root>) {
+        for root in roots {
+            match self.table_mut(&root.id) {
+                Some(table) => table.root = root,
+                None => self.tables.push(Table::new(root)),
+            }
+        }
+    }
+    // 항목 전체를 바꾼다. 연결 폴더 정보는 유지한다.
+    pub fn replace(&mut self, entries: Vec<Entry>) {
+        for table in &mut self.tables {
+            *table = Table::new(std::mem::take(&mut table.root));
+        }
+        for entry in entries {
+            if self.table(&entry.root_id).is_none() {
+                self.tables.push(Table::new(Root { id: entry.root_id.clone(), name: entry.root_id.clone(), ..Default::default() }));
+            }
+            self.table_mut(&entry.root_id).unwrap().push(&entry);
+        }
+        for table in &mut self.tables {
+            table.settle();
+            table.root.count = table.records.len();
+        }
+    }
+    // 지운 항목(id)과 새로 생기거나 바뀐 항목만 반영한다.
+    pub fn update(&mut self, removed: &[String], entries: &[Entry]) {
+        for table in &mut self.tables {
+            let prefix = format!("{}:", table.root.id);
+            let gone: Vec<&str> = removed.iter().filter_map(|id| id.strip_prefix(&prefix)).collect();
+            let changed: Vec<Entry> = entries.iter().filter(|entry| entry.root_id == table.root.id).cloned().collect();
+            if !gone.is_empty() || !changed.is_empty() {
+                table.update(gone.into_iter(), &changed);
+            }
+        }
     }
     // 본문 색인을 바꾼다(항목 id → 소문자 본문).
     pub fn set_content(&mut self, content: HashMap<String, String>) {
@@ -410,518 +570,216 @@ impl Index {
         (self.content.len(), self.content.values().map(String::len).sum())
     }
 
-    fn compare(&self, first:usize, second:usize, key:&str, descending:bool) -> Ordering {
-        let(a,b)=(&self.entries[first],&self.entries[second]);
-        let folders=(b.kind=="directory").cmp(&(a.kind=="directory"));
-        if folders!=Ordering::Equal{return folders;}
-        let parent=|index:usize|self.paths[index].rsplit_once('/').map(|(parent,_)|parent).unwrap_or("");
-        let order=match key {
-            "name"=>logical_compare(&self.names[first],&self.names[second]),
-            "size"=>a.size.cmp(&b.size),
-            "modified"=>a.modified.cmp(&b.modified),
-            "created"=>a.created.cmp(&b.created),
-            "accessed"=>a.accessed.cmp(&b.accessed),
-            "attributes"=>(a.readonly,a.hidden).cmp(&(b.readonly,b.hidden)),
-            "extension"|"type"=>logical_compare(&a.extension,&b.extension),
-            "root"=>logical_compare(self.root_label(a,false),self.root_label(b,false)),
-            "location"=>logical_compare(self.root_label(a,false),self.root_label(b,false)).then_with(||logical_compare(parent(first),parent(second))),
-            "fullPath"=>logical_compare(self.root_label(a,true),self.root_label(b,true)).then_with(||logical_compare(&self.paths[first],&self.paths[second])),
-            _=>Ordering::Equal,
+    // 결과 위치를 색인 표와 항목으로 되돌린다.
+    fn at(&self, hit: &Hit) -> (&Table, &Record) {
+        let table = &self.tables[hit.table as usize];
+        (table, &table.records[hit.record as usize])
+    }
+
+    // 폴더 경로와 이름 순서. 같은 순위의 결과가 늘 같은 순서로 나오게 한다.
+    fn by_path(&self, first: &Hit, second: &Hit) -> Ordering {
+        let ((a, x), (b, y)) = (self.at(first), self.at(second));
+        a.root.id.cmp(&b.root.id).then_with(|| a.folders[x.folder as usize].path.cmp(&b.folders[y.folder as usize].path)).then_with(|| x.name.cmp(&y.name))
+    }
+
+    // 열 제목으로 고른 정렬. 폴더는 늘 파일보다 앞에 둔다.
+    fn compare(&self, first: &Hit, second: &Hit, key: &str, descending: bool) -> Ordering {
+        let ((a, x), (b, y)) = (self.at(first), self.at(second));
+        let folders = (y.flags & DIRECTORY).cmp(&(x.flags & DIRECTORY));
+        if folders != Ordering::Equal {
+            return folders;
+        }
+        let parents = || logical_compare(a.folders[x.folder as usize].lower(), b.folders[y.folder as usize].lower());
+        let names = || logical_compare(x.lower(), y.lower());
+        let label = |table: &Table| normalize(&table.root.name);
+        let absolute = |table: &Table| normalize(&table.root.absolute_path).replace('\\', "/");
+        // 같은 연결 폴더끼리는 폴더 이름을 비교하지 않는다.
+        let roots = |text: &dyn Fn(&Table) -> String| if first.table == second.table { Ordering::Equal } else { logical_compare(&text(a), &text(b)) };
+        let order = match key {
+            "name" => names(),
+            "size" => x.size.cmp(&y.size),
+            "modified" => x.modified.cmp(&y.modified),
+            "created" => x.created.cmp(&y.created),
+            "accessed" => x.accessed.cmp(&y.accessed),
+            "attributes" => (x.flags & READONLY, x.flags & HIDDEN).cmp(&(y.flags & READONLY, y.flags & HIDDEN)),
+            "extension" | "type" => logical_compare(x.extension(), y.extension()),
+            "root" => roots(&label),
+            "location" => roots(&label).then_with(parents),
+            "fullPath" => roots(&absolute).then_with(parents).then_with(names),
+            _ => Ordering::Equal,
         };
-        (if descending{order.reverse()}else{order}).then_with(||a.id.cmp(&b.id))
-    }
-    // 완료된 스냅샷으로 검색 자료를 한 번에 교체한다.
-    pub fn replace(&mut self, mut entries: Vec<Entry>) {
-        // 긴 경로를 비교할 때마다 다시 정규화하지 않고 항목당 한 번만 계산한다.
-        entries.sort_by_cached_key(|entry| (entry.root_id.clone(), normalize(&entry.path)));
-        self.names = entries.iter().map(|e| normalize(&e.name)).collect();
-        self.paths = entries.iter().map(|e| normalize(&e.path)).collect();
-        self.grams.clear();
-        self.initial_grams.clear();
-        self.acronyms = entries.iter().map(|e| acronym(&e.name)).collect();
-        self.acronym_keys.clear();
-        for (i, value) in self.acronyms.iter().enumerate() {
-            if let Some(key) = acronym_key(value) {
-                self.acronym_keys.entry(key.to_owned()).or_default().push(i as u32);
-            }
-        }
-        for (i, name) in self.names.iter().enumerate() {
-            for gram in grams(name) {
-                self.grams.entry(gram).or_default().push(i as u32);
-            }
-        }
-        for (i, path) in self.paths.iter().enumerate() {
-            for gram in initial_grams(&initials(path)) {
-                self.initial_grams.entry(gram).or_default().push(i as u32);
-            }
-        }
-        self.visibility=entries.iter().map(Self::visibility).collect();
-        self.hidden_dirs=entries.iter().filter(|e|e.hidden&&e.kind=="directory").map(|e|e.id.clone()).collect();
-        self.entries = entries;
-    }
-
-    // Keep unchanged normalized keys and postings; repair only removed/moved slots and new entries.
-    pub fn update(&mut self, removed: &[String], entries: Vec<Entry>) {
-        let ids: HashSet<&str> = removed
-            .iter()
-            .map(String::as_str)
-            .chain(entries.iter().map(|entry| entry.id.as_str()))
-            .collect();
-        let positions: Vec<usize> = if ids.is_empty() {
-            vec![]
-        } else {
-            self.entries
-                .iter()
-                .enumerate()
-                .filter_map(|(i, e)| ids.contains(e.id.as_str()).then_some(i))
-                .collect()
-        };
-        let mut moved_from = HashMap::new();
-        let mut remap: HashMap<u32, Option<u32>> = HashMap::new();
-        let mut changed_names = HashSet::new();
-        let mut changed_initials = HashSet::new();
-        let mut changed_acronyms = HashSet::new();
-        for position in positions.into_iter().rev() {
-            let last = self.entries.len() - 1;
-            for slot in [position, last] {
-                changed_names.extend(grams(&self.names[slot]));
-                changed_initials.extend(initial_grams(&initials(&self.paths[slot])));
-                changed_acronyms.extend(acronym_key(&self.acronyms[slot]).map(str::to_owned));
-            }
-            remap.insert(position as u32, None);
-            if position != last {
-                let original = moved_from.remove(&last).unwrap_or(last as u32);
-                moved_from.insert(position, original);
-                remap.insert(original, Some(position as u32));
-            }
-            self.entries.swap_remove(position);
-            self.visibility.swap_remove(position);
-            self.names.swap_remove(position);
-            self.paths.swap_remove(position);
-            self.acronyms.swap_remove(position);
-        }
-        fn repair(
-            index: &mut HashMap<String, Vec<u32>>,
-            keys: HashSet<String>,
-            remap: &HashMap<u32, Option<u32>>,
-        ) {
-            for key in keys {
-                if let Some(list) = index.get_mut(&key) {
-                    list.retain_mut(|position| match remap.get(position) {
-                        Some(Some(next)) => {
-                            *position = *next;
-                            true
-                        }
-                        Some(None) => false,
-                        None => true,
-                    });
-                    if list.is_empty() {
-                        index.remove(&key);
-                    }
-                }
-            }
-        }
-        repair(&mut self.grams, changed_names, &remap);
-        repair(&mut self.initial_grams, changed_initials, &remap);
-        repair(&mut self.acronym_keys, changed_acronyms, &remap);
-        for entry in entries {
-            let i = self.entries.len() as u32;
-            let name = normalize(&entry.name);
-            let path = normalize(&entry.path);
-            for gram in grams(&name) {
-                self.grams.entry(gram).or_default().push(i);
-            }
-            for gram in initial_grams(&initials(&path)) {
-                self.initial_grams.entry(gram).or_default().push(i);
-            }
-            let short = acronym(&entry.name);
-            if let Some(key) = acronym_key(&short) {
-                self.acronym_keys.entry(key.to_owned()).or_default().push(i);
-            }
-            self.acronyms.push(short);
-            self.names.push(name);
-            self.paths.push(path);
-            self.visibility.push(Self::visibility(&entry));
-            self.entries.push(entry);
-        }
-        self.hidden_dirs=self.entries.iter().filter(|e|e.hidden&&e.kind=="directory").map(|e|e.id.clone()).collect();
-    }
-
-    // 항목의 상위 폴더 중 숨김 폴더가 있는지 확인한다.
-    fn under_hidden_dir(&self, entry: &Entry) -> bool {
-        if self.hidden_dirs.is_empty() {
-            return false;
-        }
-        let mut key = format!("{}:", entry.root_id);
-        let base = key.len();
-        entry
-            .parent
-            .match_indices('/')
-            .map(|(i, _)| &entry.parent[..i])
-            .chain(std::iter::once(entry.parent.as_str()))
-            .any(|parent| {
-                key.truncate(base);
-                key.push_str(parent);
-                self.hidden_dirs.contains(&key)
-            })
-    }
-
-    // AND는 가장 작은 필수 후보, OR는 각 분기의 합집합을 사용한다.
-    // 제외 조건이나 인덱스로 제한할 수 없는 분기는 전체 검사로 되돌린다.
-    fn candidates<'a>(&'a self, query: &Query, full_path: bool) -> Option<Cow<'a, [u32]>> {
-        match query {
-            Query::And(items) => items
-                .iter()
-                .filter_map(|item| self.candidates(item, full_path))
-                .min_by_key(|items| items.len()),
-            Query::Or(items) => {
-                let lists: Option<Vec<_>> = items
-                    .iter()
-                    .map(|item| self.candidates(item, full_path))
-                    .collect();
-                let mut combined: Vec<_> = lists?
-                    .iter()
-                    .flat_map(|items| items.iter().copied())
-                    .collect();
-                combined.sort_unstable();
-                combined.dedup();
-                Some(Cow::Owned(combined))
-            }
-            Query::Text {
-                text, mode, path, ..
-            } => {
-                let mut best: Option<&[u32]> = None;
-                for literal in text.split(['*', '?']) {
-                    let initial_text = split_consonants(literal);
-                    let (keys, index) = if mode == "initials"
-                        && initial_text
-                            .chars()
-                            .any(|c| ('ㄱ'..='ㅎ').contains(&c) || ('가'..='힣').contains(&c))
-                    {
-                        (initial_grams(&initials(&initial_text)), &self.initial_grams)
-                    } else if !full_path
-                        && !path
-                        && ["normal", "wildcard", "initials"].contains(&mode.as_str())
-                    {
-                        (grams(&normalize(literal)), &self.grams)
-                    } else {
-                        continue;
-                    };
-                    for key in keys {
-                        let Some(list) = index.get(&key) else {
-                            best = Some(&[]);
-                            break;
-                        };
-                        if best.is_none_or(|previous| list.len() < previous.len()) {
-                            best = Some(list);
-                        }
-                    }
-                    if best.is_some_and(<[u32]>::is_empty) {
-                        break;
-                    }
-                }
-                // 초성 + 일반 검색의 영문 검색어는 약어가 같은 글자로 시작하는 항목도 후보에 더한다.
-                let acronyms = (mode == "initials" && !path && acronym_query(text))
-                    .then(|| self.acronym_keys.get(&text[..2]).map_or(&[][..], Vec::as_slice));
-                match (best, acronyms) {
-                    (Some(names), Some(extra)) if !extra.is_empty() => {
-                        let mut combined: Vec<u32> = names.iter().chain(extra).copied().collect();
-                        combined.sort_unstable();
-                        combined.dedup();
-                        Some(Cow::Owned(combined))
-                    }
-                    (best, _) => best.map(Cow::Borrowed),
-                }
-            }
-            _ => None,
-        }
+        (if descending { order.reverse() } else { order }).then_with(|| self.by_path(first, second))
     }
 
     // 다섯 검색 방식과 필터를 적용하고 시간 초과 여부를 명시한다.
     pub fn search(&self, options: &SearchOptions) -> Result<SearchResult, String> {
-        let result = self.search_inner(options, None, &|| false, Instant::now() + Duration::from_millis(650))?;
-        self.corrected(options, result, |next| {
-            self.search_inner(next, None, &|| false, Instant::now() + Duration::from_millis(650))
-        })
+        self.corrected(options, |options| self.search_once(options, None, &|| false, Duration::from_millis(650), &self.content))
+    }
+
+    // 빠른 검색은 자주 고른 항목을 앞에 두고, 다음 글자를 입력하면 이전 요청을 중단한다.
+    pub fn quick_search(&self, options: &SearchOptions, boosts: &HashMap<String, usize>, cancelled: &(dyn Fn() -> bool + Sync)) -> Result<SearchResult, String> {
+        self.corrected(options, |options| self.search_once(options, Some(boosts), cancelled, Duration::from_millis(250), &self.content))
+    }
+
+    // 본문 조건(content:)을 Spotlight 결과처럼 따로 받은 본문 표로 검사하는 일반 검색
+    pub fn search_with_content(&self, options: &SearchOptions, content: &HashMap<String, String>) -> Result<SearchResult, String> {
+        self.search_once(options, None, &|| false, Duration::from_millis(650), content)
     }
 
     // 결과가 없으면 한/영 자판을 바꾼 검색어로 한 번 더 찾고, 찾았을 때만 그 결과를 쓴다.
-    fn corrected(
-        &self,
-        options: &SearchOptions,
-        result: SearchResult,
-        retry: impl Fn(&SearchOptions) -> Result<SearchResult, String>,
-    ) -> Result<SearchResult, String> {
+    fn corrected(&self, options: &SearchOptions, find: impl Fn(&SearchOptions) -> Result<SearchResult, String>) -> Result<SearchResult, String> {
+        let result = find(options)?;
         if result.total > 0 || result.partial || options.no_correct || !["normal", "initials", "fuzzy"].contains(&options.mode.as_str()) {
             return Ok(result);
         }
         let Some(query) = crate::keyboard::corrected_query(&options.query) else {
             return Ok(result);
         };
-        let next = SearchOptions { query: query.clone(), ..options.clone() };
-        match retry(&next) {
-            Ok(mut found) if found.total > 0 => {
-                found.corrected = Some(query);
-                Ok(found)
-            }
+        match find(&SearchOptions { query: query.clone(), ..options.clone() }) {
+            Ok(found) if found.total > 0 => Ok(SearchResult { corrected: Some(query), ..found }),
             _ => Ok(result),
         }
     }
 
-    // 빠른 검색은 전체 후보에서 상위 항목을 고르고 이전 요청을 중단한다.
-    pub fn quick_search(
-        &self,
-        options: &SearchOptions,
-        boosts: &HashMap<String, usize>,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<SearchResult, String> {
-        let result = self.quick_search_once(options, boosts, cancelled)?;
-        self.corrected(options, result, |next| self.quick_search_once(next, boosts, cancelled))
-    }
-
-    // 빠른 검색 한 번을 실행한다.
-    fn quick_search_once(
-        &self,
-        options: &SearchOptions,
-        boosts: &HashMap<String, usize>,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<SearchResult, String> {
-        let start = Instant::now();
-        let deadline = start + Duration::from_millis(250);
-        // 경로 검색은 영문·숫자에 쓸 색인 키가 없어 전체를 훑는다. 큰 색인에서 시간 제한에 걸려
-        // 파일명 일치까지 놓치지 않도록 색인으로 파일명 일치를 먼저 찾고, 남은 시간에 경로 일치를 더한다.
-        // 파일명 색인으로 후보를 좁힐 수 없는 검색(정규식·퍼지·한두 글자)은 두 단계 모두 전체를 훑어
-        // 경로 단계가 시간을 받지 못하므로, 경로 검색 한 번으로 찾는다(경로에는 파일명도 들어 있다).
-        if !options.full_path || !self.names_indexed(options) {
-            return self.search_inner(options, Some(boosts), cancelled, deadline);
-        }
-        let names = self.search_inner(
-            &SearchOptions { full_path: false, ..options.clone() },
-            Some(boosts),
-            cancelled,
-            deadline,
-        )?;
-        let paths = self.search_inner(options, Some(boosts), cancelled, deadline)?;
-        let limit = options.limit.unwrap_or(500).clamp(1, 1000);
-        let mut entries = names.entries;
-        for entry in paths.entries {
-            if entries.len() >= limit {
-                break;
-            }
-            if !entries.iter().any(|item| item.id == entry.id) {
-                entries.push(entry);
-            }
-        }
-        Ok(SearchResult {
-            entries,
-            total: names.total.max(paths.total),
-            elapsed: start.elapsed().as_secs_f64() * 1000.0,
-            partial: names.partial || paths.partial,
-            scanned: names.scanned + paths.scanned,
-            corrected: None,
-            content_source: None,
-        })
-    }
-
-    // 파일명 검색을 세 글자 색인으로 좁힐 수 있는지 확인한다.
-    fn names_indexed(&self, options: &SearchOptions) -> bool {
-        if options.mode == "regex" {
-            return false;
-        }
-        let sensitive = options.case_sensitive && options.mode != "initials";
-        let query: String = options.query.nfc().collect();
-        Query::parse(&query, &options.mode, sensitive)
-            .ok()
-            .is_some_and(|query| self.candidates(&query, false).is_some())
-    }
-
-    // 공통 검색 조건을 적용하되 빠른 검색의 메모리와 응답 시간을 제한한다.
-    fn search_inner(
+    // 검색 본체. 항목을 나눠 여러 스레드로 훑고, 관련도(또는 고른 열) 순서로 한 쪽만 펼친다.
+    fn search_once(
         &self,
         options: &SearchOptions,
         boosts: Option<&HashMap<String, usize>>,
-        cancelled: &dyn Fn() -> bool,
-        deadline: Instant,
-    ) -> Result<SearchResult, String> {
-        self.search_with(options, boosts, cancelled, deadline, &self.content)
-    }
-
-    // 본문 조건(content:)을 Spotlight 결과처럼 따로 받은 본문 표로 검사하는 일반 검색
-    pub fn search_with_content(&self, options: &SearchOptions, content: &HashMap<String, String>) -> Result<SearchResult, String> {
-        self.search_with(options, None, &|| false, Instant::now() + Duration::from_millis(650), content)
-    }
-
-    // 공통 검색 본체. content는 본문 조건에 쓸 항목 id → 본문 표다.
-    fn search_with(
-        &self,
-        options: &SearchOptions,
-        boosts: Option<&HashMap<String, usize>>,
-        cancelled: &dyn Fn() -> bool,
-        deadline: Instant,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        limit_time: Duration,
         content: &HashMap<String, String>,
     ) -> Result<SearchResult, String> {
         let start = Instant::now();
-        if options.query.chars().count() > 512 {
-            return Err("검색어는 512자까지 입력해 주세요.".into());
-        }
-        if !["normal", "wildcard", "regex", "fuzzy", "initials"].contains(&options.mode.as_str()) {
-            return Err("지원하지 않는 검색 방식입니다.".into());
-        }
-        let sensitive = options.case_sensitive && options.mode != "initials";
-        let query: String = options.query.nfc().collect();
-        let expression = if options.mode == "regex" {
-            None
-        } else {
-            Some(Query::parse(&query, &options.mode, sensitive)?)
+        let deadline = start + limit_time;
+        let mut scan = Scan::new(options, content)?;
+        scan.phrase = normalize(&scan.phrase);
+        let parts = self.parts(options, boosts);
+        let chunks: Vec<(&Part, usize)> = parts.iter().flat_map(|part| (0..part.table.records.len()).step_by(CHUNK).map(move |first| (part, first))).collect();
+        let offset = if boosts.is_some() { 0 } else { options.offset.unwrap_or(0) };
+        let end = offset.saturating_add(options.limit.unwrap_or(500).clamp(1, 1000));
+        let sort = options.sort_by.as_deref().filter(|_| boosts.is_none());
+        let order = |a: &Hit, b: &Hit| match sort {
+            Some(key) => self.compare(a, b, key, options.descending),
+            None => (a.rank, Reverse(a.modified)).cmp(&(b.rank, Reverse(b.modified))).then_with(|| self.by_path(a, b)),
         };
-        let regex = if options.mode == "regex" {
-            Some(
-                RegexBuilder::new(&query)
-                    .case_insensitive(!sensitive)
-                    .size_limit(4_000_000)
-                    .build()
-                    .map_err(|e| {
-                        format!("정규식 오류: {e}. 전후방 탐색과 역참조는 지원하지 않습니다.")
-                    })?,
-            )
-        } else {
-            None
+        // 앞에서부터 필요한 만큼만 남긴다. 수십만 건이 맞아도 메모리를 많이 쓰지 않는다.
+        let keep = |hits: &mut Vec<Hit>| {
+            if hits.len() > end {
+                hits.select_nth_unstable_by(end, order);
+                hits.truncate(end);
+            }
         };
-        let needs_content = expression.as_ref().is_some_and(Query::uses_content);
-        let planned = expression
-            .as_ref()
-            .and_then(|query| self.candidates(query, options.full_path));
-        let candidates = planned.as_deref();
-        let count = candidates.map_or(self.entries.len(), <[u32]>::len);
-        let limit = options.limit.unwrap_or(500).clamp(1, 1000);
-        let offset=if boosts.is_some(){0}else{options.offset.unwrap_or(0).min(self.entries.len())};
-        let explicit_sort=boosts.is_none() && options.sort_by.is_some();
-        if options.sort_by.as_deref().is_some_and(|key| !["name","location","type","extension","size","modified","created","accessed","attributes","root","fullPath"].contains(&key)) {
-            return Err("지원하지 않는 정렬 항목입니다.".into());
-        }
-        let mut matches = vec![];
-        let mut ranked = BinaryHeap::new();
-        let name_query = normalize(options.query.trim());
-        let mut total = 0;
-        let mut partial = false;
-        let mut scanned = 0;
-        for n in 0..count {
-            if n % 128 == 0 {
+        let next = AtomicUsize::new(0);
+        let (scanned, total) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let (stopped, partial) = (AtomicBool::new(false), AtomicBool::new(false));
+        // 남은 묶음을 하나씩 가져가며 훑는다.
+        let work = || {
+            let mut hits = vec![];
+            let mut buffer = String::new();
+            let (mut examined, mut found) = (0, 0);
+            while let Some((part, first)) = chunks.get(next.fetch_add(1, Atomic::Relaxed)) {
                 if cancelled() {
-                    return Err("검색 요청이 취소되었습니다.".into());
-                }
-                if Instant::now() > deadline {
-                    partial = true;
+                    stopped.store(true, Atomic::Relaxed);
                     break;
                 }
-            }
-            let i = candidates.map_or(n, |v| v[n] as usize);
-            let entry = &self.entries[i];
-            scanned += 1;
-            if (!options.root_id.is_empty() && entry.root_id != options.root_id)
-                || (options.category != "all" && category(entry) != options.category)
-            {
-                continue;
-            }
-            let flags=self.visibility[i];
-            if flags&4!=0 {if !options.show_recycle_bin {continue;}}
-            else if flags&2!=0 {if !options.show_temporary {continue;}}
-            else if !options.show_hidden && flags&1!=0 {continue;}
-            let original: String;
-            let value = if sensitive || options.mode == "regex" {
-                original = if options.full_path {
-                    entry.path.nfc().collect()
-                } else {
-                    entry.name.nfc().collect()
-                };
-                &original
-            } else if options.full_path {
-                &self.paths[i]
-            } else {
-                &self.names[i]
-            };
-            let original_path: String;
-            let path_value = if sensitive {
-                original_path = entry.path.nfc().collect();
-                &original_path
-            } else {
-                &self.paths[i]
-            };
-            let score = if let Some(regex) = &regex {
-                regex.is_match(value).then_some(0)
-            } else {
-                let facts = crate::query::Facts {
-                    acronym: &self.acronyms[i],
-                    root_path: self.root_paths.get(&entry.root_id).map(String::as_str),
-                    content: if needs_content { content.get(&entry.id).map(String::as_str) } else { None },
-                };
-                expression
-                    .as_ref()
-                    .unwrap()
-                    .matches(entry, value, path_value, &facts)
-            };
-            // 숨김 폴더 아래인지는 상위 경로마다 키를 만들어야 해서 일치한 항목에만 확인한다.
-            let score = score.filter(|_| options.show_hidden || flags&6!=0 || !self.under_hidden_dir(entry));
-            if let Some(score) = score {
-                total += 1;
-                if let Some(boosts) = boosts {
-                    let name = &self.names[i];
-                    let quality = if name == &name_query {
-                        0
-                    } else if name.starts_with(&name_query) {
-                        1
-                    } else if name.contains(&name_query) {
-                        2
-                    } else {
-                        3
-                    };
-                    ranked.push((quality, *boosts.get(&entry.id).unwrap_or(&10000), score, i));
-                    if ranked.len() > limit {
-                        ranked.pop();
+                if Instant::now() > deadline {
+                    partial.store(true, Atomic::Relaxed);
+                    break;
+                }
+                let records = &part.table.records[*first..(first + CHUNK).min(part.table.records.len())];
+                for (i, record) in records.iter().enumerate().filter(|(_, record)| scan.possible(part, record)) {
+                    examined += 1;
+                    if let Some(rank) = scan.examine(part, record, &mut buffer) {
+                        found += 1;
+                        hits.push(Hit { rank, modified: record.modified, table: part.number as u32, record: (first + i) as u32 });
                     }
-                } else if explicit_sort || options.mode == "fuzzy" || matches.len() < offset.saturating_add(limit) {
-                    matches.push((score, i));
+                }
+                if hits.len() > end + 4 * CHUNK {
+                    keep(&mut hits);
                 }
             }
-        }
-        if boosts.is_some() {
-            matches = ranked
-                .into_sorted_vec()
-                .into_iter()
-                .map(|(_, _, score, i)| (score, i))
-                .collect();
-        } else if explicit_sort || options.mode == "fuzzy" {
-            let compare=|a:&(usize,usize),b:&(usize,usize)| {
-                if let Some(key)=options.sort_by.as_deref(){self.compare(a.1,b.1,key,options.descending)}else{a.cmp(b)}
-            };
-            let end=offset.saturating_add(limit).min(matches.len());
-            if end<matches.len(){matches.select_nth_unstable_by(end,compare);matches.truncate(end);}
-            if offset<matches.len(){
-                if offset>0{matches.select_nth_unstable_by(offset,compare);}
-                matches[offset..].sort_unstable_by(compare);
+            scanned.fetch_add(examined, Atomic::Relaxed);
+            total.fetch_add(found, Atomic::Relaxed);
+            keep(&mut hits);
+            hits
+        };
+        let threads = if chunks.len() * CHUNK <= PARALLEL { 1 } else { std::thread::available_parallelism().map_or(1, |n| n.get()).min(8) };
+        let mut hits = std::thread::scope(|scope| {
+            let others: Vec<_> = (1..threads).map(|_| scope.spawn(work)).collect();
+            let mut hits = work();
+            for other in others {
+                hits.extend(other.join().unwrap_or_default());
             }
+            hits
+        });
+        if stopped.into_inner() {
+            return Err("검색 요청이 취소되었습니다.".into());
         }
+        let total = total.into_inner();
+        keep(&mut hits);
+        hits.sort_unstable_by(order);
+        hits.drain(..offset.min(hits.len()));
+        let entries: Vec<Entry> = hits.iter().map(|hit| { let (table, record) = self.at(hit); table.entry(record) }).collect();
         Ok(SearchResult {
-            entries: matches
-                .into_iter()
-                .skip(offset)
-                .take(limit)
-                .map(|(_, i)| self.entries[i].clone())
-                .collect(),
+            snippets: snippets(&scan, &entries),
+            entries,
             total,
             elapsed: start.elapsed().as_secs_f64() * 1000.0,
-            partial,
-            scanned,
+            partial: partial.into_inner(),
+            scanned: scanned.into_inner(),
             corrected: None,
             content_source: None,
         })
     }
 
+    // 검색할 연결 폴더마다 폴더 범위와 자주 고른 항목을 미리 찾아 둔다.
+    fn parts<'a>(&'a self, options: &SearchOptions, boosts: Option<&'a HashMap<String, usize>>) -> Vec<Part<'a>> {
+        self.tables
+            .iter()
+            .enumerate()
+            .filter(|(_, table)| options.root_id.is_empty() || table.root.id == options.root_id)
+            .map(|(number, table)| {
+                let folder = options.folder.as_deref().filter(|folder| !folder.is_empty() && !options.root_id.is_empty());
+                let boosts = boosts
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|(id, rank)| {
+                        let (parent, name) = crate::table::split(id.strip_prefix(&table.root.id)?.strip_prefix(':')?);
+                        Some(((table.folder_id(parent)?, name), *rank))
+                    })
+                    .collect();
+                Part { number, table, scope: folder.map(|folder| table.inside(&[folder])), boosts }
+            })
+            .collect()
+    }
+
     // 연결 폴더 실제 경로로 항목 id를 찾는다(Spotlight 결과를 색인 항목에 맞출 때 쓴다).
-    pub fn id_for_path(&self, path: &std::path::Path) -> Option<String> {
-        self.root_paths.iter().find_map(|(id, root)| {
-            let relative = path.strip_prefix(root).ok()?.to_string_lossy().replace('\\', "/");
-            Some(format!("{id}:{relative}"))
+    pub fn id_for_path(&self, path: &Path) -> Option<String> {
+        self.tables.iter().find_map(|table| {
+            let relative = path.strip_prefix(&table.root.absolute_path).ok()?.to_string_lossy().replace('\\', "/");
+            Some(format!("{}:{relative}", table.root.id))
         })
     }
+}
+
+// 결과 가운데 본문이 일치한 항목마다 검색어가 나온 문장을 잘라 보여 준다.
+fn snippets(scan: &Scan, entries: &[Entry]) -> HashMap<String, String> {
+    let Some(expression) = scan.expression.as_ref().filter(|_| scan.needs_content) else {
+        return HashMap::new();
+    };
+    let words = expression.content_words();
+    entries
+        .iter()
+        .filter_map(|entry| Some((entry.id.clone(), snippet(scan.content.get(&entry.id)?, &words)?)))
+        .collect()
+}
+
+// 본문에서 처음 나온 검색어의 앞뒤를 잘라 낸다. 띄어쓰기 자리에서 자르고 잘린 쪽에 …를 붙인다.
+fn snippet(text: &str, words: &[&str]) -> Option<String> {
+    let at = words.iter().filter(|word| word.chars().count() >= 2).filter_map(|word| text.find(word)).min()?;
+    let from = text[..at].char_indices().rev().take(24).last().map_or(at, |(i, _)| i);
+    let from = if from == 0 { 0 } else { text[from..at].find(' ').map_or(from, |space| from + space + 1) };
+    let to = text[at..].char_indices().nth(90).map_or(text.len(), |(i, _)| at + i);
+    Some(format!("{}{}{}", if from > 0 { "…" } else { "" }, &text[from..to], if to < text.len() { "…" } else { "" }))
 }

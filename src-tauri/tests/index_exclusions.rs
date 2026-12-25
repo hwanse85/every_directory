@@ -10,7 +10,7 @@ fn exclusions_apply_to_index_but_preserve_browsing_and_file_operations(){
     let root=engine.scan(&json!({"absolutePath":files,"excludedPaths":["Private"]})).unwrap();
     assert_eq!(root.excluded_paths,vec!["Private"]);
     let location=|path:&str|Location{root_id:root.id.clone(),path:path.into()};
-    let entries=engine.store.lock().unwrap().index.entries.clone();
+    let entries:Vec<_>=engine.store.lock().unwrap().index.entries().collect();
     assert!(!entries.iter().any(|entry|entry.path=="Private"||entry.path.starts_with("Private/")));
     assert!(entries.iter().any(|entry|entry.path=="PrivateArchive/공개.txt"));
     assert!(engine.list(&location("")).unwrap().iter().any(|entry|entry.name=="Private"));
@@ -20,9 +20,9 @@ fn exclusions_apply_to_index_but_preserve_browsing_and_file_operations(){
     assert_eq!(fs::read(files.join("대상/비공개.txt")).unwrap(),b"private");
     dispatch(&engine,"quickAccess",json!({"action":"favorite","location":{"rootId":root.id,"path":"Private/하위"}})).unwrap();
     let saved=engine.scan(&json!({"id":root.id})).unwrap();assert_eq!(saved.excluded_paths,root.excluded_paths);
-    fs::write(files.join("Private/new.txt"),"new").unwrap();engine.refresh(&[files.join("Private/new.txt")]).unwrap();assert!(!engine.store.lock().unwrap().index.entries.iter().any(|entry|entry.path.starts_with("Private/")));
+    fs::write(files.join("Private/new.txt"),"new").unwrap();engine.refresh(&[files.join("Private/new.txt")]).unwrap();assert!(!engine.store.lock().unwrap().index.entries().any(|entry|entry.path.starts_with("Private/")));
     let reopened=Engine::new(data).unwrap();assert_eq!(reopened.roots()[0].excluded_paths,root.excluded_paths);
-    let included=engine.scan(&json!({"id":root.id,"excludedPaths":[]})).unwrap();assert!(included.excluded_paths.is_empty());assert!(engine.store.lock().unwrap().index.entries.iter().any(|entry|entry.path=="Private/new.txt"));
+    let included=engine.scan(&json!({"id":root.id,"excludedPaths":[]})).unwrap();assert!(included.excluded_paths.is_empty());assert!(engine.store.lock().unwrap().index.entries().any(|entry|entry.path=="Private/new.txt"));
 }
 #[test]
 fn invalid_exclusion_rules_never_replace_the_current_snapshot(){
@@ -35,7 +35,7 @@ fn invalid_exclusion_rules_never_replace_the_current_snapshot(){
 fn access_time_only_refresh_does_not_invalidate_search_pages(){
     let temp=tempfile::tempdir().unwrap();let files=temp.path().join("files");fs::create_dir(&files).unwrap();fs::write(files.join("file.txt"),"content").unwrap();let engine=Engine::new(temp.path().join("data")).unwrap();engine.scan(&json!({"absolutePath":files})).unwrap();
     let version;{
-        let mut store=engine.store.lock().unwrap();store.snapshots[0].entries[0].accessed=Some(1);store.index.entries[0].accessed=Some(1);version=store.version;
+        let mut store=engine.store.lock().unwrap();store.index.tables[0].records[0].accessed=1;version=store.version;
     }
     engine.refresh(&[files.join("file.txt")]).unwrap();assert_eq!(engine.store.lock().unwrap().version,version);
 }

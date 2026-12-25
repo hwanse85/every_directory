@@ -1,7 +1,5 @@
-use crate::{
-    model::{Entry, Root},
-    store::{DiskIndex, Snapshot},
-};
+// 색인 변경 기록(index-journal.jsonl). 큰 색인 파일을 다시 쓰지 않고 바뀐 항목만 한 줄씩 덧붙인다.
+use crate::model::{Entry, Root};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
@@ -13,6 +11,7 @@ use std::{
 
 pub(crate) const COMPACT_BYTES: u64 = 4 * 1024 * 1024;
 
+// 한 번에 반영한 변경: 바뀐 연결 폴더 정보, 지운 항목 id, 새로 생기거나 바뀐 항목
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct Mutation {
     pub roots: Vec<Root>,
@@ -35,50 +34,12 @@ pub(crate) struct Journal {
     pub changed: Instant,
 }
 
-impl Mutation {
-    pub fn apply(self, snapshots: &mut [Snapshot]) {
-        let roots: HashMap<_, _> = self
-            .roots
-            .into_iter()
-            .map(|root| (root.id.clone(), root))
-            .collect();
-        let removed: HashSet<_> = self.removed.into_iter().collect();
-        let mut incoming: HashMap<_, _> = self
-            .entries
-            .into_iter()
-            .map(|entry| (entry.id.clone(), entry))
-            .collect();
-        for snapshot in snapshots {
-            let Some(root) = roots.get(&snapshot.root.id) else {
-                continue;
-            };
-            snapshot.entries.retain_mut(|entry| {
-                if let Some(next) = incoming.remove(&entry.id) {
-                    *entry = next;
-                    true
-                } else {
-                    !removed.contains(&entry.id)
-                }
-            });
-            let ids: Vec<_> = incoming
-                .iter()
-                .filter(|(_, entry)| entry.root_id == root.id)
-                .map(|(id, _)| id.clone())
-                .collect();
-            for id in ids {
-                snapshot.entries.push(incoming.remove(&id).unwrap());
-            }
-            snapshot.root = root.clone();
-            snapshot.root.count = snapshot.entries.len();
-        }
-    }
-}
-
 impl Journal {
     pub fn empty() -> Self {
         Self { generation: String::new(), sequence: 0, bytes: 0, pending: None, changed: Instant::now() }
     }
-    pub fn load(data: &Path, disk: &mut DiskIndex) -> Result<Self, String> {
+    // 저장된 색인(세대·순번) 뒤에 이어진 변경을 모두 합쳐 돌려준다.
+    pub fn load(data: &Path, generation: &str, from: u64) -> Result<(Self, Mutation), String> {
         let path = data.join("index-journal.jsonl");
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
@@ -87,7 +48,7 @@ impl Journal {
         };
         // A crash during append may leave only the last line incomplete.
         let complete = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |p| p + 1);
-        let mut sequence = disk.sequence;
+        let mut sequence = from;
         let mut roots = HashMap::new();
         let mut removed = HashSet::new();
         let mut entries = HashMap::new();
@@ -97,7 +58,7 @@ impl Journal {
         {
             let record: Record = serde_json::from_slice(line)
                 .map_err(|error| format!("인덱스 변경 기록을 읽을 수 없습니다: {error}"))?;
-            if record.generation != disk.generation || record.sequence <= disk.sequence {
+            if record.generation != generation || record.sequence <= from {
                 continue;
             }
             sequence = sequence.max(record.sequence);
@@ -113,12 +74,6 @@ impl Journal {
                 entries.insert(entry.id.clone(), entry);
             }
         }
-        Mutation {
-            roots: roots.into_values().collect(),
-            removed: removed.into_iter().collect(),
-            entries: entries.into_values().collect(),
-        }
-        .apply(&mut disk.snapshots);
         if complete != bytes.len() {
             let file = OpenOptions::new()
                 .write(true)
@@ -128,16 +83,23 @@ impl Journal {
                 .and_then(|_| file.sync_all())
                 .map_err(|error| error.to_string())?;
         }
-        Ok(Self {
-            generation: disk.generation.clone(),
+        let journal = Self {
+            generation: generation.to_owned(),
             sequence,
             bytes: complete as u64,
             pending: None,
             changed: Instant::now(),
-        })
+        };
+        let mutation = Mutation {
+            roots: roots.into_values().collect(),
+            removed: removed.into_iter().collect(),
+            entries: entries.into_values().collect(),
+        };
+        Ok((journal, mutation))
     }
 
-    // Commit a small durable record before reporting a successful in-memory update.
+    // 바뀐 항목을 한 줄 덧붙인다. 색인은 원본 파일에서 다시 만들 수 있고 다음 시작 때 폴더를 다시 읽어 맞추므로,
+    // 파일 작업이 느려지지 않게 디스크에 완전히 기록될 때까지 기다리지는 않는다.
     pub fn append(&mut self, data: &Path, mutation: &Mutation) -> Result<(), String> {
         #[derive(Serialize)]
         struct BorrowedRecord<'a> {
@@ -159,7 +121,7 @@ impl Journal {
             .open(data.join("index-journal.jsonl"))
             .map_err(|e| e.to_string())?;
         let length = file.metadata().map_err(|e| e.to_string())?.len();
-        if let Err(error) = file.write_all(&bytes).and_then(|_| file.sync_all()) {
+        if let Err(error) = file.write_all(&bytes) {
             file.set_len(length)
                 .map_err(|rollback| format!("{error}; 변경 기록 복구 실패: {rollback}"))?;
             return Err(error.to_string());
@@ -214,12 +176,10 @@ impl Journal {
 mod tests {
     use super::*;
 
-    fn root() -> Root {
-        serde_json::from_value(serde_json::json!({"id":"root","name":"files","absolutePath":"/fixture","count":0,"lastIndexed":0,"skipped":0})).unwrap()
-    }
+    // 파일 하나를 더하는 변경
     fn mutation(name: &str) -> Mutation {
         Mutation {
-            roots: vec![root()],
+            roots: vec![Root { id: "root".into(), ..Default::default() }],
             removed: vec![],
             entries: vec![Entry {
                 id: format!("root:{name}"),
@@ -231,39 +191,33 @@ mod tests {
                 extension: "txt".into(),
                 size: Some(1),
                 modified: 1,
-                hidden:false,created:None,accessed:None,readonly:false,
+                hidden: false,
+                created: None,
+                accessed: None,
+                readonly: false,
             }],
         }
+    }
+    // 이어 붙일 변경에 든 파일 이름
+    fn names(mutation: &Mutation) -> HashSet<&str> {
+        mutation.entries.iter().map(|entry| entry.name.as_str()).collect()
     }
 
     #[test]
     fn checkpoint_trimming_keeps_records_committed_while_checkpoint_was_written() {
         let temp = tempfile::tempdir().unwrap();
-        let mut disk = DiskIndex {
-            format: 1,
-            generation: "generation".into(),
-            sequence: 0,
-            snapshots: vec![Snapshot {
-                root: root(),
-                entries: vec![],
-            }],
-        };
-        let mut journal = Journal::load(temp.path(), &mut disk).unwrap();
+        let (mut journal, empty) = Journal::load(temp.path(), "generation", 0).unwrap();
+        assert!(empty.entries.is_empty());
         journal.append(temp.path(), &mutation("first.txt")).unwrap();
-        mutation("first.txt").apply(&mut disk.snapshots);
-        disk.sequence = journal.sequence;
+        let checkpoint = journal.sequence;
         // A later mutation lands while the earlier snapshot is being serialized.
         journal.append(temp.path(), &mutation("later.txt")).unwrap();
-        crate::store::write_json(&temp.path().join("index.json"), &disk).unwrap();
-        journal.compact(temp.path(), disk.sequence).unwrap();
-        let reloaded = Journal::load(temp.path(), &mut disk).unwrap();
+        let (_, both) = Journal::load(temp.path(), "generation", 0).unwrap();
+        assert_eq!(names(&both), HashSet::from(["first.txt", "later.txt"]));
+        journal.compact(temp.path(), checkpoint).unwrap();
+        let (reloaded, pending) = Journal::load(temp.path(), "generation", checkpoint).unwrap();
         assert_eq!(reloaded.sequence, 2);
-        let names: HashSet<_> = disk.snapshots[0]
-            .entries
-            .iter()
-            .map(|e| e.name.as_str())
-            .collect();
-        assert_eq!(names, HashSet::from(["first.txt", "later.txt"]));
+        assert_eq!(names(&pending), HashSet::from(["later.txt"]));
         assert_eq!(
             fs::read_to_string(temp.path().join("index-journal.jsonl"))
                 .unwrap()
@@ -271,18 +225,14 @@ mod tests {
                 .count(),
             1
         );
+        // 다른 세대의 기록은 이어 붙이지 않는다.
+        assert!(Journal::load(temp.path(), "other", 0).unwrap().1.entries.is_empty());
     }
 
     #[test]
     fn complete_corrupt_record_is_reported_instead_of_silently_losing_updates() {
         let temp = tempfile::tempdir().unwrap();
-        let mut disk = DiskIndex {
-            format: 1,
-            generation: "generation".into(),
-            sequence: 0,
-            snapshots: vec![],
-        };
         fs::write(temp.path().join("index-journal.jsonl"), b"{corrupt}\n").unwrap();
-        assert!(Journal::load(temp.path(), &mut disk).is_err());
+        assert!(Journal::load(temp.path(), "generation", 0).is_err());
     }
 }

@@ -27,16 +27,8 @@ fn entry(n: usize) -> Entry {
 
 fn verify(index: &Index) {
     let mut fresh = Index::default();
-    fresh.replace(index.entries.clone());
-    assert_eq!(
-        index
-            .entries
-            .iter()
-            .map(|e| &e.id)
-            .collect::<HashSet<_>>()
-            .len(),
-        index.entries.len()
-    );
+    fresh.replace(index.entries().collect());
+    assert_eq!(index.entries().map(|e| e.id).collect::<HashSet<_>>().len(), index.len());
     for mode in ["normal", "initials", "wildcard", "regex", "fuzzy"] {
         for full_path in [false, true] {
             for query in [
@@ -94,30 +86,19 @@ fn incremental_postings_match_rebuilt_index_after_repeated_dense_slot_changes() 
     let mut index = Index::default();
     index.replace((0..100).map(entry).collect());
     for round in 0..6 {
-        let removed: Vec<_> = index
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(n, _)| (n + round) % 3 == 0)
-            .map(|(_, e)| e.id.clone())
-            .collect();
+        let removed: Vec<_> = index.entries().enumerate().filter(|(n, _)| (n + round) % 3 == 0).map(|(_, e)| e.id).collect();
         let mut additions: Vec<_> = (100 + round * 10..110 + round * 10).map(entry).collect();
-        if let Some(old) = index.entries.iter().find(|e| !removed.contains(&e.id)) {
-            let mut modified = old.clone();
+        if let Some(mut modified) = index.entries().find(|e| !removed.contains(&e.id)) {
             modified.size = Some(999);
             modified.hidden = true;
             additions.push(modified);
         }
-        index.update(&removed, additions);
+        index.update(&removed, &additions);
         verify(&index);
     }
-    let ids = index
-        .entries
-        .iter()
-        .map(|e| e.id.clone())
-        .collect::<Vec<_>>();
-    index.update(&ids, vec![]);
+    let ids = index.entries().map(|e| e.id).collect::<Vec<_>>();
+    index.update(&ids, &[]);
     verify(&index);
-    index.update(&[], vec![entry(999)]);
+    index.update(&[], &[entry(999)]);
     verify(&index);
 }

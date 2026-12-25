@@ -23,14 +23,6 @@ pub struct Entry {
     #[serde(default)]
     pub readonly: bool,
 }
-impl Entry {
-    // Access-time-only changes must not invalidate result pages while browsing.
-    // Explorer reads live metadata; indexed access times are refreshed by a full scan.
-    pub fn same_index_data(&self,other:&Self)->bool {
-        self.id==other.id&&self.root_id==other.root_id&&self.name==other.name&&self.path==other.path&&self.parent==other.parent&&self.kind==other.kind&&self.extension==other.extension&&self.size==other.size&&self.modified==other.modified&&self.hidden==other.hidden&&self.created==other.created&&self.readonly==other.readonly
-    }
-}
-
 // 사용자가 연결한 폴더와 마지막 인덱싱 상태다.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -90,6 +82,15 @@ pub struct SearchOptions {
     // 결과가 없을 때 한/영 자판을 바꿔 다시 찾지 않는다(원래 검색어로 찾기).
     #[serde(default)]
     pub no_correct: bool,
+    // 연결 폴더(root_id) 안에서 이 폴더와 그 아래만 찾는다.
+    #[serde(default)]
+    pub folder: Option<String>,
+    // 이 시각(밀리초) 뒤에 수정한 항목만 찾는다.
+    #[serde(default)]
+    pub modified_after: Option<u64>,
+    // 이름에 없으면 본문에서도 찾는다.
+    #[serde(default)]
+    pub search_content: bool,
 }
 
 // 지정하지 않은 검색 방식의 기본값을 반환한다.
@@ -116,6 +117,9 @@ pub struct SearchResult {
     // 본문 조건을 무엇으로 찾았는지("spotlight": macOS Spotlight)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content_source: Option<&'static str>,
+    // 본문이 일치한 항목 id → 검색어가 나온 문장
+    #[serde(skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub snippets: std::collections::HashMap<String, String>,
 }
 
 // 일괄 이름 변경에서 적용할 치환과 번호 규칙이다.

@@ -96,54 +96,25 @@ pub fn learned(access: &QuickAccess, query: &str) -> Vec<(String, usize)> {
     boosts
 }
 
-// 인덱스 메타데이터에서 현재 위치를 확인한다.
+// 위치의 현재 파일 정보를 디스크에서 읽는다.
 pub fn entry(engine: &Engine, location: &Location) -> Result<Entry, String> {
-    // 탐색 전용 위치(드라이브·홈)는 색인이 없으므로 디스크에서 바로 읽는다.
-    if location.root_id.starts_with(crate::volumes::PLACE_PREFIX) {
-        let root = engine.root_by_id(&location.root_id).ok_or("열 수 없는 위치입니다.")?;
-        if location.path.is_empty() {
-            return Ok(Entry { id: format!("{}:", root.id), root_id: root.id, path: String::new(), parent: String::new(), name: root.name, kind: "directory".into(), extension: String::new(), size: None, modified: 0, hidden: false, created: None, accessed: None, readonly: false });
-        }
-        let path = engine.resolve(location)?;
-        let metadata = std::fs::metadata(&path).map_err(|error| error.to_string())?;
-        return crate::store::entry_metadata(&root, &path, &metadata).ok_or_else(|| "파일 위치가 바뀌었습니다.".into());
-    }
-    let store = engine.store.lock().unwrap();
-    let snapshot = store
-        .snapshots
-        .iter()
-        .find(|s| s.root.id == location.root_id)
-        .ok_or("연결되지 않은 폴더입니다.")?;
+    let root = engine.root_by_id(&location.root_id).ok_or("연결되지 않은 폴더입니다.")?;
     if location.path.is_empty() {
-        return Ok(Entry {
-            id: format!("{}:", location.root_id),
-            root_id: location.root_id.clone(),
-            path: String::new(),
-            parent: String::new(),
-            name: snapshot.root.name.clone(),
-            kind: "directory".into(),
-            extension: String::new(),
-            size: None,
-            modified: 0,
-            hidden:false,created:None,accessed:None,readonly:false,
-        });
+        return Ok(Entry { id: format!("{}:", root.id), root_id: root.id, path: String::new(), parent: String::new(), name: root.name, kind: "directory".into(), extension: String::new(), size: None, modified: 0, hidden: false, created: None, accessed: None, readonly: false });
     }
-    let root=snapshot.root.clone();
-    // Windows는 대소문자가 달라도 같은 경로이므로 색인에 저장된 실제 표기를 찾는다.
-    let folded=location.path.to_lowercase();
-    let found=snapshot
-        .entries
-        .iter()
-        .find(|e| e.path == location.path)
-        .or_else(|| snapshot.entries.iter().find(|e| cfg!(windows) && e.path.to_lowercase() == folded))
-        .cloned();
-    drop(store);
-    if let Some(entry)=found{return Ok(entry);}
-    let path=engine.resolve(location)?;let metadata=std::fs::metadata(&path).map_err(|error|error.to_string())?;
-    crate::store::entry_metadata(&root,&path,&metadata).ok_or_else(|| "파일 위치가 바뀌었습니다. 연결 폴더를 새로고침해 주세요.".into())
+    // 네트워크 폴더는 끊겼을 때 오래 멈출 수 있어 색인에 있는 정보를 먼저 쓴다.
+    if crate::store::remote(&root) {
+        let store = engine.store.lock().unwrap();
+        if let Some((table, record)) = store.index.table(&root.id).and_then(|table| Some((table, table.find(&location.path)?))) {
+            return Ok(table.entry(record));
+        }
+    }
+    let path = engine.resolve(location)?;
+    let metadata = std::fs::metadata(&path).map_err(|error| error.to_string())?;
+    crate::store::entry_metadata(&root, &path, &metadata).ok_or_else(|| "파일 위치가 바뀌었습니다.".into())
 }
 
-// 현재 인덱스에서 검증한 항목만 바로가기 데이터로 변환한다.
+// 실제로 있는 항목만 바로가기 데이터로 변환한다.
 fn item(engine: &Engine, value: Value) -> Result<QuickItem, String> {
     let location: Location = serde_json::from_value(value).map_err(|e| e.to_string())?;
     let e = entry(engine, &location)?;

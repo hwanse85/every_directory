@@ -172,6 +172,8 @@ export async function saveFileCopy(
 }
 
 export interface ServerStatus {
+  // 저장된 색인을 다 읽었는지. 웹 서버는 보내지 않는다.
+  ready?: boolean;
   instanceId: string;
   roots: ConnectedRoot[];
   version: number;
