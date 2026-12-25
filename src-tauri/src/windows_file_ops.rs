@@ -1,7 +1,7 @@
 //! Windows owns recursive transfers, progress, cancellation, metadata and cross-volume moves.
 use std::{
     fs, io,
-    os::windows::ffi::OsStrExt,
+    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt},
     path::{Path, PathBuf},
 };
 use windows::{
@@ -63,6 +63,18 @@ fn validate_source(source: &Path) -> Result<(), String> {
     Ok(())
 }
 
+// 멈춘 항목(source)에서 지금 열 수 없는 첫 파일과 그 까닭을 찾는다. 옮길 때는 원본을 지울 수 있는지도 본다. 큰 폴더에서는 2초까지만 찾는다.
+fn blocked(source: &Path, moving: bool) -> Option<(PathBuf, io::Error)> {
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const DELETE: u32 = 0x0001_0000;
+    let access = if moving { GENERIC_READ | DELETE } else { GENERIC_READ };
+    let started = std::time::Instant::now();
+    walkdir::WalkDir::new(source).into_iter().take_while(|_| started.elapsed().as_secs() < 2).flatten().filter(|item| item.file_type().is_file()).find_map(|item| {
+        let error = fs::OpenOptions::new().access_mode(access).open(item.path()).err()?;
+        Some((item.into_path(), error))
+    })
+}
+
 pub(crate) fn transfer(plans: &[(PathBuf, PathBuf)], moving: bool) -> Result<(), String> {
     for (source, target) in plans {
         validate_source(source)?;
@@ -79,9 +91,12 @@ pub(crate) fn transfer(plans: &[(PathBuf, PathBuf)], moving: bool) -> Result<(),
         .map_err(|error| error.to_string())?
         .join()
         .map_err(|_| "Windows 파일 작업 스레드가 종료되었습니다.".to_string())?;
-    // Windows does not say which item stopped the batch. Name the first one that is not finished.
+    // Windows는 어느 파일에서 왜 멈췄는지 알려 주지 않는다. 끝나지 않은 첫 항목에서 열리지 않는 파일을 찾아 까닭과 할 일을 알린다.
     result.map_err(|error| match plans.iter().find(|(source, target)| fs::symlink_metadata(target).is_err() || (moving && source.exists())) {
-        Some((source, _)) => format!("{}: {error}", source.file_name().unwrap_or_default().to_string_lossy()),
+        Some((source, target)) => match blocked(source, moving) {
+            Some((file, reason)) => crate::operations::explain(reason, &file, target),
+            None => format!("{}: {error}", source.file_name().unwrap_or_default().to_string_lossy()),
+        },
         None => error,
     })
 }
@@ -241,7 +256,6 @@ mod tests {
 
     #[test]
     fn shell_reports_locked_sources_without_deleting_them() {
-        use std::os::windows::fs::OpenOptionsExt;
         let temp = tempfile::tempdir().unwrap();
         let source = temp.path().join("locked.txt");
         let target = temp.path().join("target.txt");
@@ -252,11 +266,28 @@ mod tests {
             .open(&source)
             .unwrap();
         for moving in [false, true] {
-            assert!(transfer(&[(source.clone(), target.clone())], moving).is_err());
+            let error = transfer(&[(source.clone(), target.clone())], moving).unwrap_err();
+            assert!(error.contains("다른 프로그램에서 열려 있습니다: locked.txt"), "{error}");
             assert!(source.exists());
         }
         drop(locked);
         assert_eq!(fs::read(source).unwrap(), b"original bytes");
+    }
+
+    #[test]
+    fn a_new_file_is_placed_after_a_scanner_releases_it() {
+        // 백신처럼 막 만든 파일을 잠깐 잡고 있다가 놓는다.
+        let temp = tempfile::tempdir().unwrap();
+        let (ready, target) = (temp.path().join("ready.txt"), temp.path().join("보고서.txt"));
+        fs::write(&ready, "bytes").unwrap();
+        let held = fs::OpenOptions::new().read(true).share_mode(1).open(&ready).unwrap();
+        let scanner = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(held);
+        });
+        crate::operations::move_unused(&ready, &target).unwrap();
+        scanner.join().unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"bytes");
     }
 
     #[test]

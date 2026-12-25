@@ -2,6 +2,8 @@
 // 글자가 놓인 자리를 따라가 이어진 글자는 붙이고, 떨어진 글은 띄우고, 다른 줄은 나눈다. 그림·OCR·암호는 다루지 않는다.
 use flate2::read::ZlibDecoder;
 use std::{
+    borrow::Cow,
+    cell::Cell,
     collections::{HashMap, HashSet},
     io::Read,
     ops::Range,
@@ -13,10 +15,14 @@ const MAX_STREAM: usize = 32 * 1024 * 1024;
 // 겹친 목록·사전과 겹친 양식(XObject)의 최대 깊이
 const MAX_DEPTH: usize = 24;
 const MAX_FORMS: usize = 8;
-// 목록 하나의 최대 길이, 글꼴 표 하나에서 펼칠 글자 수, 문서 하나에서 읽을 값의 수. 일부러 망가뜨린 파일에서 멈추지 않게 한다.
+// 아래는 망가지거나 일부러 꾸민 파일에서 멈추거나 메모리를 다 쓰지 않게 하는 한도다.
+// 값 하나에 든 값의 수, 글꼴 표 하나에서 펼칠 글자 수, 객체의 수
 const MAX_ITEMS: usize = 200_000;
 const MAX_CODES: usize = 200_000;
+const MAX_OBJECTS: usize = 2_000_000;
+// 문서 하나의 쪽 내용에서 읽을 값의 수, 객체를 읽고 압축을 풀 바이트의 합
 const MAX_STEPS: usize = 20_000_000;
+const MAX_WORK: usize = 256 * 1024 * 1024;
 
 // PDF 값 하나. 이름과 낱말은 원본 바이트를 그대로 가리킨다.
 #[derive(Clone)]
@@ -70,11 +76,13 @@ fn space(byte: u8) -> bool {
 struct Reader<'a> {
     data: &'a [u8],
     at: usize,
+    // 지금 읽는 값 안에서 더 읽을 수 있는 값의 수
+    left: usize,
 }
 
 impl<'a> Reader<'a> {
     fn new(data: &'a [u8], at: usize) -> Self {
-        Reader { data, at }
+        Reader { data, at, left: MAX_ITEMS }
     }
 
     fn rest(&self) -> &'a [u8] {
@@ -102,6 +110,7 @@ impl<'a> Reader<'a> {
 
     // 다음 값 하나. 끝이면 None이고, 부를 때마다 적어도 한 글자는 나아간다.
     fn next(&mut self, depth: usize) -> Option<Value<'a>> {
+        self.left = if depth == 0 { MAX_ITEMS } else { self.left.saturating_sub(1) };
         self.skip();
         let rest = self.rest();
         let first = *rest.first()?;
@@ -146,7 +155,7 @@ impl<'a> Reader<'a> {
     // 닫는 표시까지의 값들. "번호 세대 R"은 참조 하나로 묶는다.
     fn items(&mut self, close: &[u8], depth: usize) -> Vec<Value<'a>> {
         let mut items: Vec<Value> = vec![];
-        while depth < MAX_DEPTH && items.len() < MAX_ITEMS {
+        while depth < MAX_DEPTH && self.left > 0 {
             self.skip();
             if self.rest().starts_with(close) {
                 self.at += close.len();
@@ -256,19 +265,32 @@ fn description(bytes: &[u8]) -> String {
     }
 }
 
+// 객체 하나가 적힌 자리
+struct Place {
+    // 0이면 파일, 아니면 packed의 순번
+    source: usize,
+    // 그 안의 처음과 끝. 끝은 다음 객체가 시작하는 자리라서 닫히지 않은 목록도 거기서 멈춘다.
+    start: usize,
+    end: usize,
+    // 파일에 적힌 순서. 고쳐서 덧붙여 저장한 파일은 뒤에 있는 것이 새것이다.
+    order: usize,
+}
+
 // 파일 안의 객체들. 값은 필요할 때 자리로 가서 읽는다.
 struct Document<'a> {
     data: &'a [u8],
     // 객체 스트림(ObjStm)의 압축을 푼 내용
     packed: Vec<Vec<u8>>,
-    // 객체 번호 → (0이면 파일, 아니면 packed의 순번, 그 안의 자리)
-    places: HashMap<u32, (usize, usize)>,
+    places: HashMap<u32, Place>,
+    // 앞으로 더 읽거나 압축을 풀 수 있는 바이트
+    left: Cell<usize>,
 }
 
 impl<'a> Document<'a> {
     // "번호 세대 obj"를 모두 찾는다. 파일 끝의 목차가 망가졌어도 읽을 수 있다.
-    fn open(data: &'a [u8]) -> Self {
-        let mut document = Document { data, packed: vec![], places: HashMap::new() };
+    fn open(data: &'a [u8], work: usize) -> Self {
+        let mut document = Document { data, packed: vec![], places: HashMap::new(), left: Cell::new(work) };
+        let mut objects: Vec<(u32, usize)> = vec![];
         let mut at = 0;
         while let Some(found) = find(data, b"obj", at) {
             at = found + 3;
@@ -279,8 +301,12 @@ impl<'a> Document<'a> {
             let digits = &number[number.iter().rposition(|byte| !byte.is_ascii_digit()).map_or(0, |last| last + 1)..];
             let number = std::str::from_utf8(digits).ok().and_then(|digits| digits.parse().ok());
             if let (Some(number), true) = (number, generation.iter().all(u8::is_ascii_digit)) {
-                document.places.insert(number, (0, at));
+                objects.push((number, at));
             }
+        }
+        for (at, (number, start)) in objects.iter().enumerate() {
+            let end = objects.get(at + 1).map_or(data.len(), |next| next.1);
+            document.places.insert(*number, Place { source: 0, start: *start, end, order: *start });
         }
         document.unpack();
         document
@@ -288,54 +314,84 @@ impl<'a> Document<'a> {
 
     // 객체 스트림에 묶여 있는 작은 객체의 자리를 더한다.
     fn unpack(&mut self) {
-        let mut groups: Vec<u32> = self.places.keys().copied().filter(|number| self.object(*number).entry("Type").is_some_and(|kind| kind.is("ObjStm"))).collect();
+        let mut groups: Vec<(usize, u32)> = self.of_type("ObjStm").iter().map(|number| (self.places[number].order, *number)).collect();
         groups.sort_unstable();
-        for group in groups {
+        for (order, group) in groups {
             let first = self.get(&self.object(group), "First").and_then(|first| first.number()).unwrap_or(0.0) as usize;
             let Some(bytes) = self.stream(&Value::Reference(group)) else { continue };
             let mut header = Reader::new(&bytes[..first.min(bytes.len())], 0);
-            let mut places = vec![];
+            let mut objects = vec![];
             while let (Some(number), Some(offset)) = (header.next(0).and_then(|v| v.number()), header.next(0).and_then(|v| v.number())) {
-                places.push((number as u32, first.saturating_add(offset as usize)));
+                objects.push((number as u32, first.saturating_add(offset as usize)));
+                if self.places.len() + objects.len() > MAX_OBJECTS {
+                    break;
+                }
             }
+            let mut starts: Vec<usize> = objects.iter().map(|object| object.1).collect();
+            starts.sort_unstable();
             self.packed.push(bytes);
-            for (number, at) in places {
-                self.places.entry(number).or_insert((self.packed.len(), at));
+            for (number, start) in objects {
+                if self.places.get(&number).is_none_or(|place| place.order < order) {
+                    let next = starts.partition_point(|other| *other < start) + 1;
+                    self.places.insert(number, Place { source: self.packed.len(), start, end: starts.get(next).copied().unwrap_or(usize::MAX), order });
+                }
             }
         }
+    }
+
+    // 읽을 양을 남은 한도에서 뺀다. 한도를 다 썼으면 false다.
+    fn spend(&self, bytes: usize) -> bool {
+        let left = self.left.get();
+        self.left.set(left.saturating_sub(bytes));
+        left > bytes
+    }
+
+    // 객체가 적힌 바이트
+    fn bytes(&self, place: &Place) -> &[u8] {
+        let data = if place.source == 0 { self.data } else { &self.packed[place.source - 1] };
+        data.get(place.start..place.end.min(data.len())).unwrap_or(&[])
     }
 
     // 객체의 값. 없는 번호는 null과 같다.
     fn object(&self, number: u32) -> Value<'_> {
-        let Some(&(source, at)) = self.places.get(&number) else { return Value::Word(b"null") };
-        let data = if source == 0 { self.data } else { &self.packed[source - 1] };
-        Reader::new(data, at).next(0).unwrap_or(Value::Word(b"null"))
+        let mut reader = Reader::new(self.places.get(&number).map_or(&[], |place| self.bytes(place)), 0);
+        let value = reader.next(0);
+        value.filter(|_| self.spend(reader.at)).unwrap_or(Value::Word(b"null"))
     }
 
-    // 참조면 가리키는 값으로 바꾼다.
-    fn resolve<'b>(&'b self, value: &Value<'b>) -> Value<'b> {
-        let mut value = value.clone();
+    // Type이 kind인 객체의 번호들. 값을 모두 풀어 보면 느리므로 그 이름이 적힌 객체만 본다.
+    fn of_type(&self, kind: &str) -> Vec<u32> {
+        let named = self.places.iter().filter(|(_, place)| find(self.bytes(place), kind.as_bytes(), 0).is_some());
+        let mut numbers: Vec<u32> = named.map(|(number, _)| *number).filter(|number| self.object(*number).entry("Type").is_some_and(|value| value.is(kind))).collect();
+        numbers.sort_unstable();
+        numbers
+    }
+
+    // 참조면 가리키는 값을 읽는다. 바로 적힌 값은 베끼지 않는다.
+    fn resolve<'v, 'b>(&'b self, value: &'v Value<'b>) -> Cow<'v, Value<'b>> {
+        let mut found = Cow::Borrowed(value);
         for _ in 0..8 {
-            let Value::Reference(number) = value else { break };
-            value = self.object(number);
+            let Value::Reference(number) = *found else { break };
+            found = Cow::Owned(self.object(number));
         }
-        value
+        found
     }
 
     // 사전에서 키의 값을 찾고, 참조면 따라간다.
-    fn get<'b>(&'b self, dict: &Value<'b>, key: &str) -> Option<Value<'b>> {
+    fn get<'v, 'b>(&'b self, dict: &'v Value<'b>, key: &str) -> Option<Cow<'v, Value<'b>>> {
         dict.entry(key).map(|value| self.resolve(value))
     }
 
     // 목록이면 그 값들을, 아니면 빈 목록을 돌려준다.
     fn list<'b>(&'b self, dict: &Value<'b>, key: &str) -> Vec<Value<'b>> {
-        if let Some(Value::List(items)) = self.get(dict, key) { items } else { vec![] }
+        if let Some(Value::List(items)) = self.get(dict, key).map(Cow::into_owned) { items } else { vec![] }
     }
 
     // 스트림이 파일에서 차지하는 범위. 적힌 길이가 맞지 않으면 endstream을 찾는다.
     fn range(&self, number: u32) -> Option<Range<usize>> {
-        let &(0, at) = self.places.get(&number)? else { return None };
-        let mut reader = Reader::new(self.data, at);
+        let place = self.places.get(&number).filter(|place| place.source == 0)?;
+        let object = &self.data[..place.end];
+        let mut reader = Reader::new(object, place.start);
         let dict = reader.next(0)?;
         reader.skip();
         if !reader.rest().starts_with(b"stream") {
@@ -344,15 +400,15 @@ impl<'a> Document<'a> {
         let mut start = reader.at + 6;
         start += usize::from(self.data.get(start) == Some(&b'\r'));
         start += usize::from(self.data.get(start) == Some(&b'\n'));
-        let start = start.min(self.data.len());
         if let Some(length) = self.get(&dict, "Length").and_then(|length| length.number()) {
-            let mut end = Reader::new(self.data, start.saturating_add(length as usize));
-            end.take(space);
-            if end.rest().starts_with(b"endstream") {
-                return Some(start..start + length as usize);
+            let end = start.saturating_add(length as usize);
+            // 내용과 endstream 사이에는 줄바꿈 정도만 있다.
+            if self.data.get(end..).is_some_and(|rest| rest[..rest.len().min(16)].trim_ascii_start().starts_with(b"endstream")) {
+                return Some(start..end);
             }
         }
-        Some(start..find(self.data, b"endstream", start).unwrap_or(self.data.len()))
+        let start = start.min(object.len());
+        Some(start..find(object, b"endstream", start).unwrap_or(object.len()))
     }
 
     // 스트림의 압축을 푼 내용. 그림에만 쓰는 압축이면 None이다.
@@ -360,13 +416,16 @@ impl<'a> Document<'a> {
         let Value::Reference(number) = value else { return None };
         let mut bytes = self.data[self.range(*number)?].to_vec();
         let dict = self.object(*number);
-        let filters = match self.get(&dict, "Filter") {
+        let filters = match self.get(&dict, "Filter").map(Cow::into_owned) {
             Some(Value::List(filters)) => filters,
             Some(filter @ Value::Name(_)) => vec![filter],
             _ => vec![],
         };
         for filter in filters {
-            bytes = match self.resolve(&filter) {
+            if !self.spend(bytes.len()) {
+                return None;
+            }
+            bytes = match self.resolve(&filter).as_ref() {
                 Value::Name(b"FlateDecode" | b"Fl") => {
                     let mut out = vec![];
                     // 끝부분이 손상돼도 읽은 데까지는 쓴다.
@@ -378,25 +437,21 @@ impl<'a> Document<'a> {
                 _ => return None,
             };
         }
-        Some(bytes)
+        self.spend(bytes.len()).then_some(bytes)
     }
 
     // 쪽과 그 쪽이 쓰는 자원을 문서 순서대로 모은다. 쪽 나무가 끊어졌으면 쪽 객체를 번호 순서로 읽는다.
-    fn pages(&self) -> Vec<(Value<'_>, Option<Value<'_>>)> {
-        let of_type = |kind: &str| {
-            let mut numbers: Vec<u32> = self.places.keys().copied().filter(|number| self.object(*number).entry("Type").is_some_and(|value| value.is(kind))).collect();
-            numbers.sort_unstable();
-            numbers
-        };
+    // 자원은 여러 쪽이 함께 쓰고 클 수 있어, 참조면 쪽을 읽을 때 따라간다.
+    fn pages(&self) -> Vec<(Value<'_>, Option<Rc<Value<'_>>>)> {
         let mut pages = vec![];
         let mut seen = HashSet::new();
-        let mut waiting: Vec<(Value, Option<Value>)> = of_type("Catalog").iter().filter_map(|number| self.object(*number).entry("Pages").cloned()).map(|root| (root, None)).collect();
+        let mut waiting: Vec<_> = self.of_type("Catalog").iter().filter_map(|number| self.object(*number).entry("Pages").cloned()).map(|root| (root, None)).collect();
         while let Some((node, inherited)) = waiting.pop() {
             if matches!(node, Value::Reference(number) if !seen.insert(number)) {
                 continue;
             }
-            let node = self.resolve(&node);
-            let resources = self.get(&node, "Resources").or(inherited);
+            let node = self.resolve(&node).into_owned();
+            let resources = node.entry("Resources").cloned().map(Rc::new).or(inherited);
             if node.entry("Kids").is_some() {
                 waiting.extend(self.list(&node, "Kids").into_iter().rev().map(|kid| (kid, resources.clone())));
             } else {
@@ -404,7 +459,7 @@ impl<'a> Document<'a> {
             }
         }
         if pages.is_empty() {
-            pages = of_type("Page").iter().map(|number| self.object(*number)).map(|page| (page.clone(), self.get(&page, "Resources"))).collect();
+            pages = self.of_type("Page").iter().map(|number| self.object(*number)).map(|page| (page.clone(), page.entry("Resources").cloned().map(Rc::new))).collect();
         }
         pages
     }
@@ -412,7 +467,7 @@ impl<'a> Document<'a> {
     // 쪽 내용. 여러 스트림으로 나뉘어 있으면 이어 붙인다.
     fn contents(&self, page: &Value) -> Vec<u8> {
         let Some(contents) = page.entry("Contents") else { return vec![] };
-        let parts = if let Value::List(parts) = self.resolve(contents) { parts } else { vec![contents.clone()] };
+        let parts = if let Value::List(parts) = self.resolve(contents).into_owned() { parts } else { vec![contents.clone()] };
         let mut bytes = vec![];
         for part in parts {
             bytes.extend(self.stream(&part).unwrap_or_default());
@@ -485,10 +540,14 @@ impl Font {
     // 글꼴 사전에서 유니코드 표와 글자 폭을 읽는다.
     fn load(document: &Document, dict: &Value) -> Font {
         let wide = document.get(dict, "Subtype").is_some_and(|kind| kind.is("Type0"));
-        let name = if let Some(Value::Name(name)) = document.get(dict, "Encoding") { String::from_utf8_lossy(name).into_owned() } else { String::new() };
+        let name = if let Some(Value::Name(name)) = document.get(dict, "Encoding").as_deref() { String::from_utf8_lossy(name).into_owned() } else { String::new() };
         let table = dict.entry("ToUnicode").and_then(|table| document.stream(table)).map(|bytes| unicode_table(&bytes)).unwrap_or_default();
-        let child = document.list(dict, "DescendantFonts").first().map(|child| document.resolve(child));
-        let korean = || matches!(child.as_ref().and_then(|child| document.get(child, "CIDSystemInfo")).and_then(|info| document.get(&info, "Ordering")), Some(Value::Text(order)) if order == b"Korea1");
+        let children = document.list(dict, "DescendantFonts");
+        let child = children.first().map(|child| document.resolve(child));
+        let korean = || {
+            let info = child.as_deref().and_then(|child| document.get(child, "CIDSystemInfo"));
+            matches!(info.as_deref().and_then(|info| document.get(info, "Ordering")).as_deref(), Some(Value::Text(order)) if order == b"Korea1")
+        };
         let encoding = if wide && name.starts_with("KSC") {
             Encoding::Korean
         } else if !table.is_empty() {
@@ -529,7 +588,7 @@ impl Font {
         let mut at = 0;
         while let (Some(first), Some(next)) = (list.get(at).and_then(Value::number), list.get(at + 1)) {
             let first = first as u32;
-            match document.resolve(next) {
+            match document.resolve(next).as_ref() {
                 Value::List(widths) => {
                     for (code, width) in widths.iter().enumerate() {
                         self.widths.insert(first.saturating_add(code as u32), width.number().unwrap_or(0.0) / 1000.0);
@@ -554,8 +613,8 @@ impl Font {
         }
     }
 
-    // 글자열을 유니코드로 바꾸고 폭을 더한다.
-    fn read(&self, bytes: &[u8]) -> Shown {
+    // 글자열을 유니코드로 바꾸고 폭을 더한다. 글이 limit 바이트를 넘으면 멈춘다.
+    fn read(&self, bytes: &[u8], limit: usize) -> Shown {
         let mut shown = Shown::default();
         if let Encoding::Korean = self.encoding {
             shown.text = crate::content::cp949(bytes).unwrap_or_default();
@@ -566,6 +625,9 @@ impl Font {
         let latin = |number: u32| if matches!(number, 0x20..=0x7e | 0xa1..=0xff) { number as u8 as char } else { ' ' };
         let mut korean = vec![];
         for code in bytes.chunks(if self.wide { 2 } else { 1 }) {
+            if shown.text.len() > limit {
+                break;
+            }
             let number = code.iter().fold(0u32, |sum, byte| sum << 8 | u32::from(*byte));
             shown.count += 1;
             shown.spaces += usize::from(!self.wide && number == 32);
@@ -603,11 +665,14 @@ fn unicode_table(bytes: &[u8]) -> HashMap<u32, String> {
     let mut left = MAX_CODES;
     while let Some(value) = reader.next(0) {
         let Value::Word(word) = value else {
-            items.push(value);
+            if items.len() < MAX_ITEMS {
+                items.push(value);
+            }
             continue;
         };
         if word == b"endbfchar" {
-            for pair in items.chunks_exact(2) {
+            for pair in items.chunks_exact(2).take(left) {
+                left -= 1;
                 if let [Value::Text(code), Value::Text(text)] = pair {
                     table.insert(number(code), utf16(text));
                 }
@@ -710,6 +775,13 @@ fn join_lines(lines: &[Line], out: &mut String) {
     }
 }
 
+// 자원 사전에서 이름으로 찾은 값과, 찾느라 살펴본 항목 수
+fn named<'v, 'a>(dict: Option<&'v Value<'a>>, name: &Value) -> Option<(&'v Value<'a>, usize)> {
+    let (Some(Value::Dict(items)), Value::Name(name)) = (dict, name) else { return None };
+    let at = items.iter().position(|(own, _)| own == name)?;
+    Some((&items[at].1, at))
+}
+
 // 쪽을 차례로 읽으며 모은 글
 struct Extractor<'a> {
     document: &'a Document<'a>,
@@ -724,11 +796,10 @@ struct Extractor<'a> {
 }
 
 impl<'a> Extractor<'a> {
-    // 자원 사전에서 글꼴을 찾는다. 같은 글꼴은 한 번만 읽는다.
-    fn font(&mut self, resources: &Value<'a>, name: &Value) -> Option<Rc<Font>> {
-        let Value::Name(name) = name else { return None };
-        let fonts = self.document.get(resources, "Font")?;
-        let font = fonts.entry(std::str::from_utf8(name).ok()?)?;
+    // 글꼴 사전에서 이름으로 글꼴을 찾는다. 같은 글꼴은 한 번만 읽는다.
+    fn font(&mut self, fonts: Option<&Value<'a>>, name: &Value) -> Option<Rc<Font>> {
+        let (font, looked) = named(fonts, name)?;
+        self.steps += looked / 8;
         if let Value::Reference(number) = font {
             if let Some(known) = self.fonts.get(number) {
                 return Some(known.clone());
@@ -745,7 +816,7 @@ impl<'a> Extractor<'a> {
     // 글자열 하나를 적고 글자 자리를 옮긴다. 앞 글과의 거리로 줄 나눔과 띄어쓰기를 정한다.
     fn show(&mut self, bytes: &[u8], state: &State, text: &mut Matrix, marks: &mut [Option<String>]) {
         let Some(font) = &state.font else { return };
-        let mut shown = font.read(bytes);
+        let mut shown = font.read(bytes, self.limit);
         let start = combine(*text, state.page);
         let advance = (shown.width * state.size + shown.count as f64 * state.letter_gap + shown.spaces as f64 * state.word_gap) * state.stretch;
         *text = combine(shift(advance, 0.0), *text);
@@ -770,7 +841,11 @@ impl<'a> Extractor<'a> {
                 line.text.push_str(&shown.text);
                 line.to = end[4];
             }
-            _ => self.lines.push(Line { text: shown.text, from: start[4], to: end[4], y: start[5], size }),
+            _ => {
+                // 글이 없는 줄은 쌓지 않는다.
+                self.lines.pop_if(|line| line.text.is_empty());
+                self.lines.push(Line { text: shown.text, from: start[4], to: end[4], y: start[5], size });
+            }
         }
     }
 
@@ -782,6 +857,8 @@ impl<'a> Extractor<'a> {
         let (mut line, mut text) = (IDENTITY, IDENTITY);
         // 열려 있는 구간(BDC…EMC)에 적힌 원래 글(ActualText)
         let mut marks: Vec<Option<String>> = vec![];
+        let document = self.document;
+        let (fonts, forms) = (document.get(resources, "Font"), document.get(resources, "XObject"));
         let mut reader = Reader::new(bytes, 0);
         while let Some(value) = reader.next(0) {
             self.steps += 1;
@@ -789,7 +866,10 @@ impl<'a> Extractor<'a> {
                 return;
             }
             let Value::Word(operator) = value else {
-                operands.push(value);
+                // 연산자 하나에 붙는 값은 많아야 수십 개다.
+                if operands.len() < 100 {
+                    operands.push(value);
+                }
                 continue;
             };
             let number = |at: usize| operands.get(at).and_then(Value::number).unwrap_or(0.0);
@@ -801,7 +881,7 @@ impl<'a> Extractor<'a> {
                 b"BT" => (line, text) = (IDENTITY, IDENTITY),
                 b"Tf" => {
                     state.size = number(1);
-                    state.font = operands.first().and_then(|name| self.font(resources, name));
+                    state.font = operands.first().and_then(|name| self.font(fonts.as_deref(), name));
                 }
                 b"Tc" => state.letter_gap = number(0),
                 b"Tw" => state.word_gap = number(0),
@@ -841,7 +921,7 @@ impl<'a> Extractor<'a> {
                         }
                     }
                 }
-                b"BMC" | b"BDC" => marks.push(match operands.last().and_then(|mark| mark.entry("ActualText")) {
+                b"BMC" | b"BDC" if marks.len() < 1000 => marks.push(match operands.last().and_then(|mark| mark.entry("ActualText")) {
                     Some(Value::Text(actual)) => Some(description(actual)),
                     _ => None,
                 }),
@@ -849,19 +929,19 @@ impl<'a> Extractor<'a> {
                     marks.pop();
                 }
                 b"Do" if depth < MAX_FORMS => {
-                    if let Some(Value::Name(name)) = operands.last() {
-                        self.form(name, resources, &state, depth);
+                    if let Some((form, looked)) = operands.last().and_then(|name| named(forms.as_deref(), name)) {
+                        self.steps += looked / 8;
+                        self.form(form, resources, &state, depth);
                     }
                 }
                 // 내용에 바로 넣은 그림은 끝(EI)까지 건너뛴다.
-                b"ID" => {
-                    while let Some(end) = find(bytes, b"EI", reader.at) {
-                        reader.at = end + 2;
-                        if space(bytes[end - 1]) && bytes.get(end + 2).is_none_or(|byte| space(*byte)) {
-                            break;
-                        }
+                b"ID" => loop {
+                    let end = find(bytes, b"EI", reader.at).unwrap_or(bytes.len());
+                    reader.at = end + 2;
+                    if end == bytes.len() || space(bytes[end - 1]) && bytes.get(end + 2).is_none_or(|byte| space(*byte)) {
+                        break;
                     }
-                }
+                },
                 _ => {}
             }
             operands.clear();
@@ -869,9 +949,7 @@ impl<'a> Extractor<'a> {
     }
 
     // 다른 곳에 따로 적어 둔 내용(양식)을 지금 자리에서 읽는다. 그림이면 지나간다.
-    fn form(&mut self, name: &[u8], resources: &Value<'a>, state: &State, depth: usize) {
-        let Some(forms) = self.document.get(resources, "XObject") else { return };
-        let Some(form) = std::str::from_utf8(name).ok().and_then(|name| forms.entry(name)) else { return };
+    fn form(&mut self, form: &Value<'a>, resources: &Value<'a>, state: &State, depth: usize) {
         let dict = self.document.resolve(form);
         if !dict.entry("Subtype").is_some_and(|kind| kind.is("Form")) {
             return;
@@ -882,22 +960,28 @@ impl<'a> Extractor<'a> {
         if let [a, b, c, d, e, f] = matrix[..].iter().map(|value| value.number().unwrap_or(0.0)).collect::<Vec<_>>()[..] {
             state.page = combine([a, b, c, d, e, f], state.page);
         }
-        let own = self.document.get(&dict, "Resources").unwrap_or_else(|| resources.clone());
-        self.run(&bytes, &own, state, depth + 1);
+        let own = self.document.get(&dict, "Resources");
+        self.run(&bytes, own.as_deref().unwrap_or(resources), state, depth + 1);
     }
 }
 
 // PDF 파일 바이트에서 본문 글자를 limit 바이트까지 뽑는다. 암호가 걸렸으면 오류를 돌려준다.
 pub fn extract(data: &[u8], limit: usize) -> Result<String, String> {
+    extract_within(data, limit, MAX_WORK)
+}
+
+// 객체를 읽고 압축을 푸는 양이 work 바이트에 이르면 그때까지 읽은 글을 돌려준다.
+fn extract_within(data: &[u8], limit: usize, work: usize) -> Result<String, String> {
     if find(&data[..data.len().min(1024)], b"%PDF", 0).is_none() {
         return Err("PDF 형식이 아닙니다.".into());
     }
-    let document = Document::open(data);
+    let document = Document::open(data, work);
     let mut extractor = Extractor { document: &document, fonts: HashMap::new(), lines: vec![], size: 0, limit, steps: 0, end: None };
     let state = State { page: IDENTITY, font: None, size: 1.0, letter_gap: 0.0, word_gap: 0.0, stretch: 1.0, leading: 0.0 };
     let mut out = String::new();
     for (page, resources) in document.pages() {
-        extractor.run(&document.contents(&page), &resources.unwrap_or(Value::Dict(vec![])), state.clone(), 0);
+        let resources = resources.as_deref().map(|resources| document.resolve(resources));
+        extractor.run(&document.contents(&page), resources.as_deref().unwrap_or(&Value::Dict(vec![])), state.clone(), 0);
         join_lines(&extractor.lines, &mut out);
         extractor.lines.clear();
         extractor.end = None;
@@ -961,6 +1045,24 @@ mod tests {
     // 스트림 객체 하나
     fn stream(head: &str, body: &str) -> String {
         format!("<<{head}/Length {}>>\nstream\n{body}\nendstream", body.len())
+    }
+
+    // zlib으로 압축한다.
+    fn squeeze(text: &str) -> Vec<u8> {
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(text.as_bytes()).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    // 압축한 스트림 객체 하나
+    fn squeezed(head: &str, body: &str) -> Vec<u8> {
+        let body = squeeze(body);
+        [format!("<<{head}/Filter/FlateDecode/Length {}>>stream\n", body.len()).as_bytes(), &body, b"\nendstream"].concat()
+    }
+
+    // 번호가 있는 객체들을 파일에 적는 모양으로 잇는다.
+    fn numbered(objects: &[(u32, Vec<u8>)]) -> Vec<u8> {
+        objects.iter().flat_map(|(number, body)| [format!("{number} 0 obj\n").as_bytes(), body, b"\nendobj\n"].concat()).collect()
     }
 
     // 객체들에 차례로 번호를 붙여 파일로 만든다.
@@ -1058,11 +1160,6 @@ mod tests {
 
     #[test]
     fn reads_every_way_apps_store_the_content() {
-        let squeeze = |text: &str| {
-            let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
-            encoder.write_all(text.as_bytes()).unwrap();
-            encoder.finish().unwrap()
-        };
         let text = "BT /F1 10 Tf 72 700 Td (Contract 2026) Tj ET";
         let hex: String = squeeze(text).iter().map(|byte| format!("{byte:02x}")).collect();
         let head = ["<</Type/Catalog/Pages 2 0 R>>".to_owned(), "<</Type/Pages/Kids[3 0 R]/Resources<</Font<</F1 5 0 R>>>>>>".into(), "<</Type/Page/Contents 4 0 R>>".into()];
@@ -1085,15 +1182,75 @@ mod tests {
         }
         // 작은 객체를 한데 묶어 압축한 파일(객체 스트림)
         let (pages, page) = (&head[1], &head[2]);
-        let places = format!("2 0 3 {} 5 {} ", pages.len() + 1, pages.len() + page.len() + 2);
-        let mut file = format!("%PDF-1.7\n1 0 obj{}endobj 4 0 obj{}endobj 6 0 obj<</Type/ObjStm/N 3/First {}/Filter/FlateDecode>>stream\n", head[0], stream("", text), places.len()).into_bytes();
-        file.extend(squeeze(&format!("{places}{pages}\n{page}\n{font}")));
-        file.extend(b"\nendstream endobj");
-        assert_eq!(extract(&file, 1000).unwrap().trim(), "Contract 2026");
+        let file = numbered(&[(1, head[0].clone().into()), (4, stream("", text).into()), (6, packed(&[(2, pages), (3, page), (5, &font)]))]);
+        assert_eq!(extract(&[b"%PDF-1.7\n", &file[..]].concat(), 1000).unwrap().trim(), "Contract 2026");
         // 쪽 나무가 끊어진 파일은 쪽을 번호 순서로 읽는다.
         let lost = pdf(&["null".into(), "null".into(), "<</Type/Page/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>".into(), stream("", text), font]);
         assert_eq!(extract(&lost, 1000).unwrap().trim(), "Contract 2026");
         assert!(extract(b"PK\x03\x04", 1000).is_err());
+    }
+
+    // 작은 객체들을 한데 묶어 압축한 객체 스트림
+    fn packed(objects: &[(u32, &str)]) -> Vec<u8> {
+        let (mut places, mut body) = (String::new(), String::new());
+        for (number, object) in objects {
+            places += &format!("{number} {} ", body.len());
+            body += &format!("{object}\n");
+        }
+        squeezed(&format!("/Type/ObjStm/N {}/First {}", objects.len(), places.len()), &(places + &body))
+    }
+
+    #[test]
+    fn saved_again_files_show_the_newest_content() {
+        // 고쳐서 덧붙여 저장하면 옛 내용이 앞에, 새 내용이 뒤에 남는다. 앞뒤가 묶음이든 아니든 새것을 읽는다.
+        let content = |text: &str| stream("", &format!("BT /F1 10 Tf 72 700 Td ({text}) Tj ET")).into_bytes();
+        let page = |contents: u32| format!("<</Type/Page/Resources<</Font<</F1 90 0 R>>>>/Contents {contents} 0 R>>");
+        let (old, new) = ("<</Type/Pages/Kids[3 0 R]>>", "<</Type/Pages/Kids[3 0 R 8 0 R]>>");
+        for (first, second) in [(false, false), (false, true), (true, false), (true, true)] {
+            let part = |pack: bool, group: u32, objects: &[(u32, &str)]| {
+                if pack { numbered(&[(group, packed(objects))]) } else { numbered(&objects.iter().map(|(number, object)| (*number, object.as_bytes().to_vec())).collect::<Vec<_>>()) }
+            };
+            let file = [
+                b"%PDF-1.7\n".to_vec(),
+                numbered(&[(1, "<</Type/Catalog/Pages 2 0 R>>".into()), (4, content("draft")), (90, "<</Type/Font/Subtype/Type1>>".into())]),
+                part(first, 20, &[(2, old), (3, &page(4))]),
+                numbered(&[(9, content("added page")), (14, content("final"))]),
+                part(second, 30, &[(2, new), (3, &page(14)), (8, &page(9))]),
+            ];
+            assert_eq!(extract(&file.concat(), 1000).unwrap().trim(), "final\nadded page", "묶음 {first} → {second}");
+        }
+    }
+
+    #[test]
+    fn crafted_files_stop_at_a_limit() {
+        // 닫히지 않은 목록·글자열이 수만 개면 객체마다 파일 끝까지 다시 읽게 된다.
+        for open in ["[", "(", "<<", "[[<<["] {
+            let objects: String = (0..20_000).map(|number| format!("{number} 0 obj{open}")).collect();
+            assert_eq!(extract(format!("%PDF-1.7\n{objects}").as_bytes(), 1000).unwrap(), "");
+        }
+        // 압축하면 작은 큰 내용을 수백 쪽이 함께 쓴다. 한도까지 읽은 글은 남기고 멈춘다.
+        let mut objects = vec![
+            (1, b"<</Type/Catalog/Pages 2 0 R>>".to_vec()),
+            (2, format!("<</Type/Pages/Resources<</Font<</F1 5 0 R>>/XObject<</X 4 0 R>>>>/Kids[{}]>>", (0..300).map(|n| format!("{} 0 R ", 100 + n)).collect::<String>()).into_bytes()),
+            (3, squeezed("", "BT /F1 10 Tf 72 700 Td (kept) Tj ET /X Do /X Do /X Do")),
+            (4, squeezed("/Subtype/Form", &" ".repeat(1 << 20))),
+            (5, b"<</Type/Font/Subtype/Type1>>".to_vec()),
+        ];
+        objects.extend((0..300).map(|n| (100 + n, b"<</Type/Page/Contents 3 0 R>>".to_vec())));
+        let file = [b"%PDF-1.7\n".to_vec(), numbered(&objects)].concat();
+        let count = |work: usize| extract_within(&file, 100_000, work).unwrap().matches("kept").count();
+        assert_eq!((count(4 << 20), count(16 << 20)), (2, 6));
+        // 글자 하나를 긴 글로 바꾸는 글꼴 표나 글 없는 줄로도 메모리를 다 쓰지 못한다.
+        let table = format!("begincmap 1 beginbfchar <41> <{}> endbfchar endcmap", "0041".repeat(20_000));
+        let long = numbered(&[
+            (1, b"<</Type/Catalog/Pages 2 0 R>>".to_vec()),
+            (2, b"<</Type/Pages/Kids[3 0 R]>>".to_vec()),
+            (3, b"<</Type/Page/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>".to_vec()),
+            (4, stream("", &format!("BT /F1 10 Tf ({}) Tj ET", "A".repeat(100_000))).into_bytes()),
+            (5, b"<</Type/Font/Subtype/Type1/ToUnicode 6 0 R>>".to_vec()),
+            (6, squeezed("", &table)),
+        ]);
+        assert!(extract(&[b"%PDF-1.7\n", &long[..]].concat(), 1000).unwrap().len() < 100_000);
     }
 
     #[test]

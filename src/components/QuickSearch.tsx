@@ -62,10 +62,12 @@ import { categoryOf } from "../search";
 import { readPreference } from "../storage";
 import { locationLabel } from "../paths";
 import type {
+  ConflictChoice,
   ConnectedRoot,
   FileCategory,
   FileEntry,
   Location,
+  OperationResult,
   QuickAccess,
   QuickSuggestions,
   SearchMode,
@@ -124,7 +126,9 @@ export default function QuickSearch() {
   const [actionIndex, setActionIndex] = useState(0);
   const [searching, setSearching] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState("");
+  // 아래쪽 알림. undo는 그 자리에서 되돌릴 수 있는 작업의 이름이다.
+  const [notice, setNotice] = useState<{ text: string; undo?: string }>({ text: "" });
+  const setMessage = (text: string, undo?: string) => setNotice({ text, undo });
   const [error, setError] = useState("");
   const [partial, setPartial] = useState(false);
   // 한/영 자판을 바꿔 찾았을 때의 검색어와, 보정 없이 그대로 찾기로 한 검색어
@@ -143,6 +147,7 @@ export default function QuickSearch() {
     selectedId.current=undefined;
     setQuery(text);
     setSelected(TOP);
+    setNotice({ text: "" });
   });
   const composing = searchEditing.composing;
   const busyRef = useRef(false);
@@ -224,7 +229,7 @@ export default function QuickSearch() {
     setDefaultMode(settings.defaultSearchMode);
     setView("results");
     setError("");
-    setMessage("");
+    setNotice({ text: "" });
     setRevision((n) => n + 1);
     requestAnimationFrame(() => {
       input.current?.focus();
@@ -609,9 +614,9 @@ export default function QuickSearch() {
     setBusy(true);
     setError("");
     try {
-      await client.request("operation", { action: "rename", entries: [{ rootId: entry.rootId, path: entry.path }], name });
+      const result = await client.request<OperationResult>("operation", { action: "rename", entries: [{ rootId: entry.rootId, path: entry.path }], name });
       setView("results");
-      setMessage(`‘${name}’(으)로 이름을 바꿨습니다.`);
+      setMessage(`‘${name}’(으)로 이름을 바꿨습니다.`, result.undo);
       setRevision((n) => n + 1);
     } catch (cause) {
       setError(String(cause));
@@ -661,21 +666,68 @@ export default function QuickSearch() {
     }
   }
 
-  // 선택한 폴더에 사본을 만들고 충돌은 기존 엔진의 검증 결과로 알린다.
+  // 항목을 폴더에 복사한다. 같은 이름이 있으면 아무것도 바꾸지 않고 어떻게 할지 먼저 묻는다.
+  async function copyInto(target: FileEntry, folder: Location, all: ConflictChoice = "ask") {
+    const result = await client.request<OperationResult>("operation", {
+      action: "copy",
+      entries: [{ rootId: target.rootId, path: target.path }],
+      destination: folder,
+      conflict: { all },
+    });
+    const place = folder.path.split("/").pop() || roots.find((root) => root.id === folder.rootId)?.name || "고른";
+    if (result.conflicts) {
+      const [{ source, target: old }] = result.conflicts;
+      const newer = (old?.modified ?? 0) > (source?.modified ?? 0) ? "더 최근에 고친 파일이 있습니다. " : "";
+      openChoices({
+        title: `‘${place}’ 폴더에 같은 이름이 있습니다`,
+        items: [
+          { label: "둘 다 보관", detail: "새 사본의 이름에 번호를 붙입니다.", value: "both" },
+          target.kind === "directory"
+            ? { label: "합치기", detail: "폴더 내용을 합칩니다. 겹치는 파일은 새 파일로 바꾸고 있던 것은 휴지통에 보관합니다.", value: "replace" }
+            : { label: "바꾸기", detail: `${newer}있던 파일은 휴지통에 보관합니다.`, value: "replace" },
+          { label: "취소", detail: "아무것도 복사하지 않습니다.", value: "" },
+        ],
+        choose: async (choice) => {
+          if (choice) await copyInto(target, folder, choice as ConflictChoice);
+          else setView("results");
+        },
+      });
+      return;
+    }
+    const name = result.names?.[0] ?? target.name;
+    setView("results");
+    setMessage(name === target.name ? `‘${place}’ 폴더에 복사했습니다.` : `‘${place}’ 폴더에 ‘${name}’(으)로 복사했습니다.`, result.undo);
+    await record(target);
+  }
+
+  // 알림에 보이는 작업을 되돌린다. 그사이 다른 창에서 한 작업은 되돌리지 않고 알려 준다.
+  async function undoNotice() {
+    if (!notice.undo || busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
+    setError("");
+    try {
+      const result = await client.request<OperationResult>("operation", { action: "undo", name: notice.undo });
+      setMessage(`되돌렸습니다: ${result.label}`);
+      setRevision((n) => n + 1);
+    } catch (cause) {
+      setMessage("");
+      setError(String(cause).replace("이 작업은 건너뛸", "메인 창에서 다시 시도하거나 건너뛸"));
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+      input.current?.focus();
+    }
+  }
+
+  // 고른 폴더에 사본을 만든다.
   async function copyToDestination() {
     if (!entry || !destination || busyRef.current) return;
     busyRef.current = true;
     setBusy(true);
     setError("");
     try {
-      await client.request("operation", {
-        action: "copy",
-        entries: [{ rootId: entry.rootId, path: entry.path }],
-        destination,
-      });
-      setView("results");
-      setMessage("선택한 폴더에 복사했습니다.");
-      await record(entry);
+      await copyInto(entry, destination);
     } catch (cause) {
       setError(String(cause));
     } finally {
@@ -716,6 +768,12 @@ export default function QuickSearch() {
         event.preventDefault();
         void choose(choiceIndex);
       }
+      return;
+    }
+    // 방금 한 작업의 알림이 보이면 Ctrl/⌘+Z로 되돌린다. 검색어를 고치면 알림이 사라지고 원래대로 글자 편집을 되돌린다.
+    if ((event.metaKey || event.ctrlKey) && !event.shiftKey && event.key.toLowerCase() === "z" && notice.undo && !error) {
+      event.preventDefault();
+      void undoNotice();
       return;
     }
     // Ctrl/⌘+Y로 미리보기를 켜고 끈다.
@@ -1254,13 +1312,14 @@ export default function QuickSearch() {
       </section>
       {error && (
         <div className="quick-message error" role="alert">
-          {error}
+          {error.replace(/^Error: /, "")}
         </div>
       )}
-      {message && !error && (
+      {notice.text && !error && (
         <div className="quick-message" role="status">
           <Check size={14} />
-          {message}
+          <span>{notice.text}</span>
+          {notice.undo && <button disabled={busy} title={`${notice.undo} 되돌리기 (${modifier}+Z)`} onClick={() => void undoNotice()}>실행 취소</button>}
         </div>
       )}
       <footer className="quick-footer">

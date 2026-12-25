@@ -15,6 +15,11 @@ pub fn path_text(path: &Path) -> String {
     value
 }
 
+// 화면에 보여 줄 오류 문구 속 경로에서도 확장 경로 접두사를 뗀다.
+pub fn plain_error(error: String) -> String {
+    error.replace(r"\\?\UNC\", r"\\").replace(r"\\?\", "")
+}
+
 // 내부의 긴 Windows 경로는 보존하고 화면으로 전달하는 경로만 정리한다.
 pub fn public_paths(value: &mut serde_json::Value) {
     match value {

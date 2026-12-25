@@ -24,6 +24,8 @@ pub(crate) const TEXT_TYPES: &[&str] = &[
 // 파일 하나의 최대 크기와 뽑아 둘 최대 글자 바이트
 const MAX_FILE: u64 = 20 * 1024 * 1024;
 const MAX_TEXT: usize = 64 * 1024;
+// 표 하나에서 읽을 최대 줄 수
+const MAX_ROWS: usize = 50_000;
 // 전체 본문 색인 한도(메모리). 넘으면 오래된 문서부터 뺀다.
 const MAX_TOTAL: usize = 256 * 1024 * 1024;
 // 새 문서를 넣는 동안 잠시 한도를 넘어도 되는 크기
@@ -93,9 +95,9 @@ pub(crate) fn cp949(_bytes: &[u8]) -> Option<String> {
 pub fn extract(path: &Path, extension: &str) -> Result<String, String> {
     let text = if extension == "pdf" {
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-        crate::pdf_text::extract(&bytes, MAX_TEXT)?
+        document::guarded(|| crate::pdf_text::extract(&bytes, MAX_TEXT))??
     } else {
-        let document = document::read(path, extension, MAX_TEXT * 2, usize::MAX).map_err(|e| e.to_string())?;
+        let document = document::guarded(|| document::read(path, extension, MAX_TEXT * 2, MAX_ROWS))?.map_err(|e| e.to_string())?;
         match document.notice {
             Some(reason) if document.blocks.is_empty() => return Err(reason),
             _ => document::plain(&document.blocks),
@@ -212,6 +214,14 @@ pub fn set_enabled(engine: &Arc<Engine>, enabled: bool) {
 pub fn wake(engine: &Engine) {
     *engine.content.wake.lock().unwrap() = true;
     engine.content.signal.notify_all();
+}
+
+// 다른 프로그램이 잠가 열지 못한 문서를 기다리지 않고 지금 다시 읽는다. 폴더를 다시 색인할 때 부른다.
+pub fn retry_now(engine: &Engine) {
+    for known in engine.content.known.lock().unwrap().values_mut() {
+        known.retry = known.retry.map(|_| Instant::now());
+    }
+    wake(engine);
 }
 
 // 저장해 둔 본문 색인을 문서 하나씩 읽어 메모리 색인에 넣는다.
@@ -549,6 +559,10 @@ mod tests {
         }
         #[cfg(unix)]
         std::fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
+        // 폴더를 다시 색인하면 정해 둔 때를 기다리지 않고 바로 다시 읽는다.
+        assert_eq!(plan(&engine, MAX_TOTAL).again.len(), 0);
+        engine.scan(&json!({ "id": engine.roots()[0].id })).unwrap();
+        assert_eq!(plan(&engine, MAX_TOTAL).again.len(), 1);
         // 앱을 다시 켜면 열지 못한 문서만 바로 다시 읽는다. 깨진 문서는 다시 읽지 않지만 수는 그대로 알린다.
         save(&engine).unwrap();
         load(&engine);

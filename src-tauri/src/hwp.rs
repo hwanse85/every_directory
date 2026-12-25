@@ -1,6 +1,6 @@
 // 한글 문서(hwp 5.0) 읽기: 복합 파일 안의 구역 기록에서 글과 표를 뽑는다.
 use crate::{
-    document::{Table, Writer, PART},
+    document::{Table, Writer, PART, UNPACKED},
     ole::{u16_at, u32_at, utf16, Ole},
 };
 use std::io::Read;
@@ -114,17 +114,20 @@ pub fn read(ole: &Ole, out: &mut Writer) -> Option<Option<String>> {
         out.text(&utf16(&ole.stream("PrvText", 64 * 1024).unwrap_or_default()));
         return Some(Some("배포용으로 잠근 한글 문서라 첫 장의 글만 보여 줍니다. 전체는 한글에서 열어 확인해 주세요.".into()));
     }
+    let mut left = UNPACKED;
     for index in 0.. {
         let Some(stored) = ole.stream(&format!("BodyText/Section{index}"), PART as usize) else { break };
+        left = left.saturating_sub(stored.len() as u64);
         let mut data = vec![];
         if flags & 1 != 0 {
             // 중간에 깨진 구역도 그 앞까지는 보여 준다.
-            let _ = flate2::read::DeflateDecoder::new(&stored[..]).take(PART).read_to_end(&mut data);
+            let _ = flate2::read::DeflateDecoder::new(&stored[..]).take(PART.min(left)).read_to_end(&mut data);
+            left = left.saturating_sub(data.len() as u64);
         } else {
             data = stored;
         }
         section(&data, out);
-        if out.full {
+        if out.full || left == 0 {
             break;
         }
     }

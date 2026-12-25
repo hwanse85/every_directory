@@ -160,6 +160,15 @@ fn finds_document_numbers_typed_without_separators() {
 }
 
 #[test]
+fn finds_joined_consonants_written_in_the_name() {
+    // ‘ㄳ’은 두 초성 ㄱㅅ으로도 찾는다. 이름에 ‘ㄳ’이 그대로 적힌 파일이 먼저 나온다.
+    let index = index(&[("감사 인사.txt", 9), ("ㄳ 메모.txt", 1), ("회의록.txt", 5)]);
+    for content in [false, true] {
+        assert_eq!(names(&search(&index, json!({"query": "ㄳ", "searchContent": content}))), ["ㄳ 메모.txt", "감사 인사.txt"], "본문 찾기 {content}");
+    }
+}
+
+#[test]
 fn finds_words_inside_documents_and_shows_the_sentence() {
     let mut index = index(&[("위약금 규정.hwp", 1), ("용역 계약.docx", 5), ("회의록.docx", 9)]);
     let long = format!("{} 제12조(손해배상) 위약금은 계약 금액의 10%로 한다. {}", "앞 문장 ".repeat(40), "뒤 문장 ".repeat(40));

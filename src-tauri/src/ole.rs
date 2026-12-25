@@ -25,6 +25,8 @@ struct Stream {
 pub struct Ole {
     file: RefCell<File>,
     sector: usize,
+    // 파일에 든 섹터 수. 사슬은 이보다 길 수 없다.
+    sectors: usize,
     fat: Vec<u32>,
     small_fat: Vec<u32>,
     small: Vec<u8>,
@@ -60,12 +62,16 @@ impl Ole {
             _ => return None,
         };
         let sectors = file.metadata().ok()?.len() as usize / sector + 1;
-        let mut ole = Self { file: RefCell::new(file), sector, fat: vec![], small_fat: vec![], small: vec![], streams: HashMap::new() };
+        let mut ole = Self { file: RefCell::new(file), sector, sectors, fat: vec![], small_fat: vec![], small: vec![], streams: HashMap::new() };
 
         // 섹터 사슬 표(FAT)가 놓인 섹터 목록: 머리말에 109개, 넘치면 따로 이어진다.
         let mut tables: Vec<u32> = (0..109).map(|n| u32_at(&header, 0x4c + n * 4)).take_while(|n| *n < END).collect();
         let mut next = u32_at(&header, 0x44);
-        while next < END && tables.len() <= sectors {
+        // 망가진 파일에서는 같은 섹터로 되돌아올 수 있어 섹터 수만큼만 따라간다.
+        for _ in 0..sectors {
+            if next >= END {
+                break;
+            }
             let block = ole.read(next, 1)?;
             tables.extend((0..sector / 4 - 1).map(|n| u32_at(&block, n * 4)).take_while(|n| *n < END));
             next = u32_at(&block, sector - 4);
@@ -97,7 +103,7 @@ impl Ole {
         let mut out = vec![];
         let mut at = start;
         let mut seen = 0;
-        while at < END && out.len() < limit && seen <= self.fat.len() {
+        while at < END && out.len() < limit && seen <= self.sectors {
             let first = at;
             let mut count = 1;
             while self.fat.get(at as usize) == Some(&(at + 1)) && out.len() + count * self.sector < limit {
@@ -152,7 +158,8 @@ fn streams(directory: &[u8]) -> HashMap<String, Stream> {
         waiting.push((u32_at(entry, 0x44), folder.clone()));
         waiting.push((u32_at(entry, 0x48), folder));
         match entry[0x42] {
-            1 => waiting.push((u32_at(entry, 0x4c), format!("{name}/"))),
+            // 이름을 이어 붙이므로 끝없이 겹친 폴더는 따라가지 않는다.
+            1 if name.len() < 1000 => waiting.push((u32_at(entry, 0x4c), format!("{name}/"))),
             2 => {
                 found.insert(name, Stream { start: u32_at(entry, 0x74), size: u32_at(entry, 0x78) as u64 });
             }
@@ -160,4 +167,31 @@ fn streams(directory: &[u8]) -> HashMap<String, Stream> {
         }
     }
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // 섹터 번호가 서로를 가리키게 망가진 파일도 끝까지 읽고 멈춘다.
+    #[test]
+    fn looped_sectors_never_stop_reading() {
+        let mut header = [0u8; 512];
+        header[..8].copy_from_slice(&SIGNATURE);
+        header[0x1e] = 9;
+        let set = |bytes: &mut [u8], at: usize, value: u32| bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        // 머리말에 적힌 표 목록은 첫 섹터 하나이고, 이어지는 표 목록·폴더 목록·작은 저장소는 모두 둘째 섹터에서 시작한다.
+        (0..109).for_each(|n| set(&mut header, 0x4c + n * 4, if n == 0 { 0 } else { u32::MAX }));
+        [0x30, 0x3c, 0x44].iter().for_each(|at| set(&mut header, *at, 1));
+        // 첫 섹터(표)는 둘째와 셋째 섹터가 서로를 가리키고, 둘째 섹터는 더할 표 없이 자기 자신을 다음으로 가리킨다.
+        let (mut table, mut list) = ([0xffu8; 512], [0xffu8; 512]);
+        set(&mut table, 4, 2);
+        set(&mut table, 8, 1);
+        set(&mut list, 508, 1);
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("고리.xls");
+        std::fs::write(&path, [&header[..], &table, &list, &list].concat()).unwrap();
+        let ole = Ole::open(&path).unwrap();
+        assert!(!ole.has("Workbook") && ole.chain(1, usize::MAX).len() <= 6 * 512);
+    }
 }

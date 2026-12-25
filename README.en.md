@@ -38,7 +38,7 @@ The current version is 0.13.0, and this repository also contains features added 
 | `Ctrl/⌘+Shift+D` | Duplicate as the next version |
 | `F2` | Rename in the list |
 | `F6` | Switch the active explorer pane |
-| `F10` | Move to the search options or the pane's sort and view buttons. Press again for the top toolbar and the sidebar |
+| `F10` | Move to the search options or the pane's sort and view buttons. Press again for the top toolbar and the sidebar. On a Mac, hold `fn` if the F keys control brightness and sound |
 | `Shift`+right-click | Windows Explorer context menu |
 | `Ctrl/⌘+Shift+P` | Command palette |
 

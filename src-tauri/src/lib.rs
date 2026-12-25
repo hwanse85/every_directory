@@ -269,7 +269,8 @@ pub fn dispatch(engine: &Arc<Engine>, kind: &str, payload: Value) -> Result<Valu
             )
         }
         _ => Err("지원하지 않는 요청입니다.".into()),
-    }?;
+    }
+    .map_err(file_clipboard::plain_error)?;
     file_clipboard::public_paths(&mut result);
     Ok(result)
 }
@@ -374,7 +375,7 @@ async fn ed_request(
     }
     if window.label() == "quick-search"
         && kind == "operation"
-        && !matches!(payload["action"].as_str(), Some("open" | "reveal" | "copy" | "rename"))
+        && !matches!(payload["action"].as_str(), Some("open" | "reveal" | "copy" | "rename" | "undo"))
     {
         return Err("빠른 검색창에서 허용되지 않는 파일 작업입니다.".into());
     }
@@ -747,6 +748,7 @@ pub fn run() {
         eprintln!("검증용 앱입니다. EVERY_DIRECTORY_DATA에 시험 폴더를 지정해 실행해 주세요.");
         return;
     }
+    document::stop_on_other_panics();
     let context = {
         let mut context=tauri::generate_context!();
         if let Some(data)=preferences::portable_directory(){

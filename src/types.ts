@@ -319,6 +319,8 @@ export interface OperationResult {
   undo?: string;
   // 휴지통이 없는 위치라 되살릴 수 없게 지워진 항목 수
   lost?: number;
+  // 되돌리려 했지만 그 뒤에 옮겨지거나 지워져 빠진 항목 수
+  missing?: number;
   // 막힌 실행 취소를 건너뛴 뒤 다음에 되돌릴 작업 이름
   next?: string | null;
   conflicts?: ConflictItem[];

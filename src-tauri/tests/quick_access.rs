@@ -92,17 +92,19 @@ fn concurrent_window_updates_are_not_lost() {
     .is_err());
 }
 
-// 손상된 저장 파일은 자동 덮어쓰기 없이 오류로 보고한다.
+// 손상된 저장 파일은 덮어쓰지 않고 따로 남긴 뒤 한 번 알리고, 다음부터는 빈 목록으로 다시 쓴다.
 #[test]
-fn damaged_preferences_are_preserved() {
+fn damaged_favorites_are_kept_aside_and_reported_once() {
     let (_temp, engine, _root) = fixture();
-    let path = engine.data.join("quick-access.json");
+    let (path, aside) = (engine.data.join("quick-access.json"), engine.data.join("quick-access-damaged.json"));
     fs::write(&path, "damaged").unwrap();
-    assert!(dispatch(&engine, "quickAccess", json!({"action":"clearRecent"})).is_err());
-    assert_eq!(fs::read_to_string(path).unwrap(), "damaged");
+    // 빠른 검색은 이유와 함께 연결 폴더를 그대로 보여 준다.
     let suggestions = dispatch(&engine, "quickSuggestions", json!({})).unwrap();
     assert_eq!(suggestions["roots"].as_array().unwrap().len(), 1);
-    assert!(suggestions["warning"].is_string());
+    assert!(suggestions["warning"].as_str().unwrap().contains("quick-access-damaged.json"));
+    assert_eq!(fs::read_to_string(aside).unwrap(), "damaged");
+    let access = dispatch(&engine, "quickAccess", json!({"action":"clearRecent"})).unwrap();
+    assert!(access["favorites"].as_array().unwrap().is_empty() && path.exists());
 }
 
 // 검색 결과 앞부분 밖의 정확한 이름과 즐겨찾기도 상위에 포함한다.

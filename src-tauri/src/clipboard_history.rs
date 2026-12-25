@@ -579,19 +579,19 @@ pub fn start(app: &tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-// 이력 하나를 저장 창에서 고른 자리에 파일로 남긴다. 파일 이력은 고른 폴더에 복사한다.
-fn save_content(engine: &Arc<Engine>, content: &Content, destination: &Path) -> Result<(), String> {
+// 이력 하나를 저장 창에서 고른 자리에 파일로 남긴다. 파일 이력은 고른 폴더에 복사하며, 되돌릴 수 있게 작업 이름을 돌려준다.
+fn save_content(engine: &Arc<Engine>, content: &Content, destination: &Path) -> Result<serde_json::Value, String> {
     if content.kind == "files" {
         let folder = fs::canonicalize(destination).ok().filter(|folder| folder.is_dir()).ok_or("저장할 폴더를 선택해 주세요.")?;
         let sources = content.paths.iter().map(fs::canonicalize).collect::<Result<Vec<_>, _>>().map_err(|_| "원본 파일이 이동되거나 삭제되었습니다.")?;
-        crate::operations::perform(engine, |log| {
+        return crate::operations::perform(engine, |log| {
             log.label = crate::undo::label(&sources, "복사");
             crate::transfer::run(engine, &sources, &folder, false, &Default::default(), log)
-        })?;
-        return Ok(());
+        });
     }
     let bytes = if content.kind == "image" { content.png.as_slice() } else { content.text.as_bytes() };
-    crate::transfer::save(engine, destination, |output| fs::write(output, bytes).map_err(|error| crate::operations::explain(error, destination, destination)))
+    crate::transfer::save(engine, destination, |output| fs::write(output, bytes).map_err(|error| crate::operations::explain(error, destination, destination)))?;
+    Ok(serde_json::json!({"count":1}))
 }
 
 #[tauri::command]
@@ -762,8 +762,7 @@ pub async fn clipboard_control(
         }
         "save" => {
             let c = history.read(id.as_deref().ok_or("항목을 선택해 주세요.")?, &p)?;
-            save_content(app.state::<Arc<Engine>>().inner(), &c, Path::new(&destination.ok_or("저장 위치를 선택해 주세요.")?))?;
-            Ok(serde_json::json!({"saved":true}))
+            save_content(app.state::<Arc<Engine>>().inner(), &c, Path::new(&destination.ok_or("저장 위치를 선택해 주세요.")?))
         }
         _ => Err("지원하지 않는 클립보드 작업입니다.".into()),
     })
@@ -846,7 +845,7 @@ mod tests {
         // 파일 이력은 폴더에 복사하고, 같은 이름은 번호를 붙인다.
         let files = Content { kind: "files".into(), paths: vec![root.join("메모.txt").to_string_lossy().into()], ..Default::default() };
         for name in ["메모.txt", "메모 (1).txt"] {
-            save_content(&engine, &files, &root.join("받을 곳")).unwrap();
+            assert!(save_content(&engine, &files, &root.join("받을 곳")).unwrap()["undo"].as_str().unwrap().ends_with("복사"));
             assert_eq!(fs::read_to_string(root.join("받을 곳").join(name)).unwrap(), "새 메모");
         }
         fs::remove_file(root.join("메모.txt")).unwrap();

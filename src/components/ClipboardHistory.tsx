@@ -4,6 +4,7 @@ import {listen} from "@tauri-apps/api/event";
 import {ClipboardCopy,Copy,Files,Image as ImageIcon,Layers,Pause,Play,RefreshCw,Save,Search,Star,Trash2,Type} from "lucide-react";
 import {writeClipboard,quickControl,isMac} from "../client";
 import {usePreferences,updatePreferences} from "../preferences";
+import type {OperationResult} from "../types";
 import {formatSize} from "./FileIcon";
 import {clipTime} from "../clipTime";
 interface Clip {id:string;kind:string;preview:string;createdAt:number;bytes:number;favorite:boolean}
@@ -16,7 +17,7 @@ const kindLabel=(kind:string)=>kind==="image"?"이미지":kind==="files"?"파일
 export function clipboardAction<T=Snapshot>(action:string,id?:string,destination?:string,query?:string):Promise<T>{return invoke<T>("clipboard_control",{action,id:id??null,destination:destination??null,query:query??null});}
 // 저장된 클립보드 이력을 종류별 탭·검색·미리보기로 다시 사용한다.
 export function ClipboardHistory({compact=false,onClose}:{compact?:boolean;onClose?:()=>void}){
- const {preferences}=usePreferences();const [snapshot,setSnapshot]=useState<Snapshot>();const [query,setQuery]=useState("");const [type,setType]=useState<ClipFilter>("all");const [clearConfirm,setClearConfirm]=useState(false);const [selected,setSelected]=useState("");const [content,setContent]=useState<Content>();const [image,setImage]=useState("");const [error,setError]=useState("");const [message,setMessage]=useState("");const [busy,setBusy]=useState(false);const [limit,setLimit]=useState(100);const input=useRef<HTMLInputElement>(null);const queryRef=useRef(query);queryRef.current=query;const request=useRef(0);
+ const {preferences}=usePreferences();const [snapshot,setSnapshot]=useState<Snapshot>();const [query,setQuery]=useState("");const [type,setType]=useState<ClipFilter>("all");const [clearConfirm,setClearConfirm]=useState(false);const [selected,setSelected]=useState("");const [content,setContent]=useState<Content>();const [image,setImage]=useState("");const [error,setError]=useState("");const [message,setMessage]=useState("");const [undo,setUndo]=useState<string>();const [busy,setBusy]=useState(false);const [limit,setLimit]=useState(100);const input=useRef<HTMLInputElement>(null);const queryRef=useRef(query);queryRef.current=query;const request=useRef(0);
  const all=snapshot?.items??[];
  const counts=useMemo(()=>({all:all.length,text:all.filter(c=>c.kind==="text").length,image:all.filter(c=>c.kind==="image").length,files:all.filter(c=>c.kind==="files").length,favorite:all.filter(c=>c.favorite).length}),[all]);
  const items=all.filter(c=>type==="all"||(type==="favorite"?c.favorite:c.kind===type));const item=items.find(c=>c.id===selected)??items[0];
@@ -28,14 +29,16 @@ export function ClipboardHistory({compact=false,onClose}:{compact?:boolean;onClo
  useEffect(()=>{if(!content?.png?.length){setImage("");return;}const url=URL.createObjectURL(new Blob([new Uint8Array(content.png)],{type:"image/png"}));setImage(url);return()=>URL.revokeObjectURL(url);},[content]);
  // 탭을 바꾸면 목록의 처음부터 보여 주고 선택을 첫 항목으로 옮긴다.
  function chooseType(next:ClipFilter,focusTab=false){setType(next);setSelected("");setLimit(100);document.querySelector(".clipboard-list")?.scrollTo({top:0});if(focusTab)requestAnimationFrame(()=>document.querySelector<HTMLButtonElement>(`.clipboard-types [data-type="${next}"]`)?.focus());}
- async function action(kind:string){if(!item||busy)return;setBusy(true);setError("");setMessage("");try{
+ async function action(kind:string){if(!item||busy)return;setBusy(true);setError("");setMessage("");setUndo(undefined);try{
   if(kind==="save"){
    if(compact)await quickControl("dialogStart");
    const {save,open}=await import("@tauri-apps/plugin-dialog");const destination=content?.kind==="files"?await open({directory:true,multiple:false,title:"파일 사본을 저장할 폴더"}):await save({defaultPath:content?.kind==="image"?"clipboard.png":"clipboard.txt",title:"클립보드 내용 저장"});
-   if(typeof destination!=="string")return;await clipboardAction("save",item.id,destination);setMessage("사본을 저장했습니다.");
+   if(typeof destination!=="string")return;const saved=await clipboardAction<OperationResult>("save",item.id,destination);setMessage("사본을 저장했습니다.");setUndo(saved.undo);
   }else if(kind==="plain"){await writeClipboard(content?.kind==="files"?content.paths.join("\n"):content?.text??"");setMessage("텍스트로 복사했습니다.");}
   else{await clipboardAction(kind,item.id);if(kind==="copy")setMessage(`클립보드에 복사했습니다. ${mod}V로 붙여넣을 수 있습니다.`);await refresh();}
  }catch(e){setError(String(e));}finally{if(compact&&kind==="save")await quickControl("dialogEnd").catch(()=>undefined);setBusy(false);}}
+ // 방금 폴더에 복사한 파일 이력을 되돌린다.
+ async function undoSaved(){setBusy(true);setUndo(undefined);try{const result=await invoke<OperationResult>("ed_request",{kind:"operation",payload:{action:"undo",name:undo}});setMessage(`되돌렸습니다: ${result.label}`);}catch(e){setError(String(e));}finally{setBusy(false);}}
  if(!isTauri())return <p className="empty-state">클립보드 이력은 데스크톱 앱에서 이용할 수 있습니다.</p>;
  return <section className={`clipboard-history ${compact?"clipboard-compact":""}`} aria-label="클립보드 이력" onKeyDown={e=>{
   if(e.key==="Escape"&&clearConfirm){e.preventDefault();e.stopPropagation();setClearConfirm(false);return;}
@@ -59,6 +62,6 @@ export function ClipboardHistory({compact=false,onClose}:{compact?:boolean;onClo
  <div className="clipboard-preview" aria-label="클립보드 내용 미리보기">{image?<img src={image} alt="저장된 클립보드 이미지"/>:content?<pre>{content.kind==="files"?content.paths.join("\n"):content.text}</pre>:<p>{items.length?"내용을 불러오는 중…":"내용을 선택하세요."}</p>}</div></div>
  <div className="clipboard-actions"><button className="button primary small" disabled={!item||busy} onClick={()=>void action("copy")}><ClipboardCopy size={13}/>클립보드로 복사</button><button className="button secondary small" disabled={!content||content.kind==="image"||busy} onClick={()=>void action("plain")}><Copy size={13}/>텍스트로 복사</button><button className="button secondary small" disabled={!content||busy} onClick={()=>void action("save")}><Save size={13}/>사본 저장</button><button className="button secondary small" disabled={!item||busy} onClick={()=>void action("favorite")}><Star size={13}/>{item?.favorite?"즐겨찾기 해제":"즐겨찾기"}</button><button className="button secondary small" disabled={!item||busy} onClick={()=>void action("delete")}><Trash2 size={13}/>삭제</button><button className="button secondary small clipboard-clear" onClick={()=>setClearConfirm(true)}>전체 이력 삭제</button></div>
  {clearConfirm&&<div role="alert" className="clipboard-clear-confirm">저장된 이력을 모두 삭제할까요? <button className="button secondary small" onClick={()=>{setClearConfirm(false);void clipboardAction("clear").then(()=>refresh()).catch(e=>setError(String(e)));}}>전체 삭제 확인</button><button className="button secondary small" onClick={()=>setClearConfirm(false)}>취소</button></div>}
- <p role="status" className={error||snapshot?.error?"error-text":""}>{error||snapshot?.error||message||`↑↓ 이동 · Enter 복사 · Delete 삭제 · ${mod}1~5 종류 · ${mod}F 찾기`}</p>
+ <p role="status" className={error||snapshot?.error?"error-text":""}>{error||snapshot?.error||message||`↑↓ 이동 · Enter 복사 · Delete 삭제 · ${mod}1~5 종류 · ${mod}F 찾기`}{undo&&!error&&<button className="button secondary small" disabled={busy} onClick={()=>void undoSaved()}>실행 취소</button>}</p>
  </section>;
 }

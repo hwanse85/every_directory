@@ -5,13 +5,19 @@ import { updatePreferences, usePreferences } from "../preferences";
 import type { ContentStatus } from "../types";
 
 // 본문 찾기를 처음 켤 때 무엇을 하는지 알리고, 켠 뒤에는 색인이 끝날 때까지 진행 상황을 보여 준다.
-export function ContentSearchNotice({ client, onCancel, onReady, onError }: { client: IndexClient; onCancel: () => void; onReady: () => void; onError: (message: string) => void }) {
+export function ContentSearchNotice({ client, onCancel, onReading, onReady, onError }: { client: IndexClient; onCancel: () => void; onReading: (reading: boolean) => void; onReady: () => void; onError: (message: string) => void }) {
   const { preferences } = usePreferences();
   const enabled = preferences.contentSearch;
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<ContentStatus>();
   const ready = useRef(onReady);
   ready.current = onReady;
+  // 본문을 아직 다 읽지 않았는지 결과 화면에 알린다.
+  const reading = enabled && !!status && (status.loading || status.pending > 0);
+  useEffect(() => {
+    onReading(reading);
+    return () => onReading(false);
+  }, [reading, onReading]);
   useEffect(() => {
     if (!enabled) return;
     let alive = true;
@@ -31,7 +37,7 @@ export function ContentSearchNotice({ client, onCancel, onReady, onError }: { cl
     return () => { alive = false; clearTimeout(timer); };
   }, [client, enabled]);
   if (enabled) {
-    if (!status?.loading && !status?.pending) return null;
+    if (!reading) return null;
     return (
       <div className="search-corrected" role="status">
         <LoaderCircle size={12} className="spin" />

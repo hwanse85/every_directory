@@ -392,6 +392,27 @@ fn finds_who_is_editing() {
 }
 
 #[test]
+fn crafted_documents_stop_early_and_keep_their_text() {
+    let dir = tempfile::tempdir().unwrap();
+    // 끝(;)이 없는 글자 참조가 수백만 개여도 저마다 문서 끝까지 찾지 않는다.
+    let start = std::time::Instant::now();
+    let long = format!("<w:p><w:r><w:t>앞 글{}</w:t></w:r></w:p>", "&".repeat(3_000_000));
+    let read_long = read(&zipped(dir.path(), "참조.docx", &[("word/document.xml", &long)]));
+    assert!(matches!(&read_long.blocks[..], [Block::Text { text }] if text.starts_with("앞 글&&&")));
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+    // 표가 수없이 겹쳐도 가장 안쪽 칸의 글을 잃지 않는다.
+    let deep = ["<w:tbl><w:tr><w:tc>".repeat(200), "<w:p><w:r><w:t>안쪽 글</w:t></w:r></w:p>".into(), "</w:tc></w:tr></w:tbl>".repeat(200), "<w:p><w:r><w:t>표 뒤의 글</w:t></w:r></w:p>".into()].concat();
+    assert_eq!(read(&zipped(dir.path(), "겹친 표.docx", &[("word/document.xml", &deep)])).blocks, [text("안쪽 글\n표 뒤의 글")]);
+}
+
+// 문서를 읽다가 예상하지 못한 오류가 나도 그 문서만 읽지 못한 것으로 한다.
+#[test]
+fn an_unexpected_error_only_fails_that_document() {
+    assert_eq!(document::guarded(|| 1), Ok(1));
+    assert!(document::guarded(|| -> i32 { panic!("시험용 오류") }).unwrap_err().contains("손상되었거나"));
+}
+
+#[test]
 fn never_panics_on_damaged_documents() {
     let dir = tempfile::tempdir().unwrap();
     let mut seed = 0x2545_f491u32;

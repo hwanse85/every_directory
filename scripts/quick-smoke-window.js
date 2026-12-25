@@ -159,6 +159,43 @@
       "실제 사본 생성",
     );
     verify("연결 폴더로 실제 파일 복사", true);
+    // 같은 폴더에 한 번 더 복사하면 묻고, 고른 대로 번호를 붙인 뒤 그 자리에서 되돌린다.
+    const copyRoot = (await invoke("ed_request", { kind: "init", payload: {} }))[0].id;
+    const copiedNames = async () => (await invoke("ed_request", { kind: "list", payload: { rootId: copyRoot, path: "대상" } })).map((item) => item.name).sort().join();
+    const oneCopy = await copiedNames();
+    const button = (text) => [...document.querySelectorAll("button")].find((item) => item.textContent.includes(text));
+    const pressKey = (key, extra = {}) => document.querySelector('[aria-label="파일·폴더 빠른 검색"]').dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...extra }));
+    const undoKey = () => pressKey("z", /Mac/.test(navigator.platform) ? { metaKey: true } : { ctrlKey: true });
+    async function copyAgain() {
+      await until(() => { if (document.querySelector('[role="menu"]')) return true; if (!document.querySelector(".quick-input-row .spin")) pressKey("Tab"); return false; }, "작업 메뉴 다시 열기");
+      button("다른 폴더로 복사").click();
+      (await until(() => document.querySelector(".quick-destinations button"), "복사 대상 다시 고르기")).click();
+      (await until(() => [...document.querySelectorAll(".quick-destinations button")].find((item) => item.textContent.includes("대상")), "대상 폴더 다시 고르기")).click();
+      await until(() => document.querySelector(".quick-destination-path")?.textContent.includes("대상"), "대상 폴더 다시 진입");
+      document.querySelector(".quick-copy-confirm button").click();
+      await until(() => document.body.innerText.includes("‘대상’ 폴더에 같은 이름이 있습니다"), "이름 충돌 묻기");
+    }
+    await copyAgain();
+    await invoke("ed_request", { kind: "smokeShot", payload: { name: "quick-conflict" } });
+    verify("같은 이름이 있으면 바꾸기 전에 묻고, 둘 다 보관·바꾸기·취소를 제공", ["둘 다 보관", "바꾸기", "취소"].every((text) => button(text)) && (await copiedNames()) === oneCopy);
+    pressKey("Enter");
+    await until(() => document.querySelector('.quick-message[role="status"]')?.textContent.includes("‘업무 보고서 (1).txt’(으)로 복사했습니다"), "번호를 붙인 이름 안내");
+    verify("둘 다 보관하면 번호를 붙인 새 이름을 알려 줌", (await copiedNames()).includes("업무 보고서 (1).txt"));
+    await invoke("ed_request", { kind: "smokeShot", payload: { name: "quick-undo" } });
+    button("실행 취소").click();
+    await until(async () => document.querySelector('.quick-message[role="status"]')?.textContent.includes("되돌렸습니다") && (await copiedNames()) === oneCopy, "복사 실행 취소");
+    verify("빠른 검색 알림의 실행 취소로 사본을 되돌림", !button("실행 취소"));
+    await copyAgain();
+    button("바꾸기").click();
+    await until(() => document.querySelector('.quick-message[role="status"]')?.textContent.includes("‘대상’ 폴더에 복사했습니다"), "바꾸기 안내");
+    verify("바꾸기를 고르면 파일 수가 그대로임", (await copiedNames()) === oneCopy);
+    // 그사이 다른 창에서 작업하면 엉뚱한 작업을 되돌리지 않는다.
+    let refused = "";
+    await invoke("ed_request", { kind: "operation", payload: { action: "undo", name: "다른 작업" } }).catch((error) => { refused = String(error); });
+    verify("알림에 적힌 작업이 아니면 되돌리지 않음", refused.includes("그 뒤에 다른 작업을 했습니다"));
+    undoKey();
+    await until(async () => document.querySelector('.quick-message[role="status"]')?.textContent.includes("되돌렸습니다"), "바꾸기 실행 취소");
+    verify("알림이 떠 있는 동안 ⌘/Ctrl+Z로 되돌림", (await copiedNames()) === oneCopy);
     // 학습형 순위: 같은 검색어로 두 번 고른 사본(대상/업무 보고서.txt)이 다음 검색에서 1위로 올라온다.
     const learnRoots = await invoke("ed_request", { kind: "init", payload: {} });
     const copied = { rootId: learnRoots[0].id, path: "대상/업무 보고서.txt" };
@@ -390,6 +427,21 @@
     await until(() => status().includes("이름을 바꿨습니다"), "이름 바꾸기 안내");
     await until(async () => (await invoke("ed_request", { kind: "list", payload: { rootId: roots2[0].id, path: "문서" } })).some((item) => item.name === "메모 수정.txt"), "디스크 이름 변경");
     verify("빠른 검색에서 이름 바꾸기(디스크에 반영)", true);
+    // 알림이 떠 있는 동안 되돌리고, 다시 바꿔 둔다.
+    const names = async () => (await invoke("ed_request", { kind: "list", payload: { rootId: roots2[0].id, path: "문서" } })).map((item) => item.name);
+    key("z", mac2 ? { metaKey: true } : { ctrlKey: true });
+    await until(async () => status().includes("되돌렸습니다") && (await names()).includes("메모.txt"), "이름 바꾸기 되돌리기");
+    verify("빠른 검색에서 바꾼 이름을 ⌘/Ctrl+Z로 되돌림", !(await names()).includes("메모 수정.txt"));
+    await menuFor("메모", "메모.txt");
+    pick("이름 바꾸기");
+    const again = await until(() => document.querySelector('[aria-label="새 이름"]'), "이름 다시 입력");
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(again, "메모 수정.txt");
+    again.dispatchEvent(new Event("input", { bubbles: true }));
+    again.form.requestSubmit();
+    await until(async () => status().includes("이름을 바꿨습니다") && (await names()).includes("메모 수정.txt"), "다시 이름 바꾸기");
+    search("다른 검색어");
+    await until(() => !status(), "검색어를 바꾸면 알림을 지움");
+    verify("검색어를 고치면 지난 작업의 실행 취소가 사라짐", !button("실행 취소"));
     // 나란히 열기: 메인 창이 결과를 확인한다(quick-smoke-main.js).
     await menuFor("메모 수정", "메모 수정.txt");
     pick("탐색창 두 곳에 나란히 열기");

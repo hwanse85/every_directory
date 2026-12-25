@@ -33,10 +33,12 @@ const DATE: &str = concat!(
 );
 // 버전·상태 표시. 구분자 없이 한글 바로 뒤에 붙어 있어도 표시로 본다.
 const MARK: &str = concat!(
-    r"(?:v|ver|version|rev)[. ]?\d+(?:\.\d+)*[a-z]?|rev[. ]?[a-z]",                                 // v2 · Rev.3 · Rev.A
+    r"v[. ]?(?:\d{1,2}|0\d\d|(?:19|20)?\d{6})(?:\.\d+)*[a-z]?",                                      // v2 · v1.2 · v20260301 (V101은 밸브 번호일 수 있다)
+    r"|(?:ver|version|rev)[. ]?\d+(?:\.\d+)*[a-z]?|rev[. ]?[a-z]",                                  // Ver 2 · Rev.3 · Rev.A
     r"|[(\[]\d{1,3}[)\]]|(?:의\s*)?(?:사본|복사본|copy)[\s(]*\d*",                                   // (1) · 복사본 (2)
-    r"|(?:(?:이게|진짜|찐|정말|레알|리얼)[\s_]*)*최+종(?:본|안|판)?\d*",                              // 최종2 · 최최종 · 진짜진짜 최종본
-    r"|재?수정(?:본|안|판)\d*|재?수정\d+|초안\d*|(?:final|draft)\d*",                                // 수정본 · 수정2 · 초안
+    r"|(?:(?:이게|진짜|찐|정말|레알|리얼)[\s_]*)*최+종(?:본|안|판)?(?:\d*|[\s_-]\d{1,2})",            // 최종2 · 최종_2 · 최최종 · 진짜진짜 최종본
+    r"|재?수정(?:본|안|판)\d*|재?수정\d+|재?수정(?:본|안|판)?[\s_-]\d{1,2}",                          // 수정본 · 수정2 · 수정_2
+    r"|(?:초안|final|draft)(?:\d*|[\s_-]\d{1,2})",                                                  // 초안 · final2
     r"|(?:개정|검토|보완|확정|교정|완성|제출|배포|승인|서명|날인|결재|스캔|인쇄)(?:본|안|판)\d*",      // 확정안 · 제출본
     r"|(?:개정\s*)?제?\d{1,2}[차판]\s*(?:수정|검토|보완|개정|초|제출|최종)*(?:본|안)?",                // 2차 수정 · 제3판
 );
@@ -44,16 +46,31 @@ const MARK: &str = concat!(
 const LOOSE: &str = r"r\d{1,3}|재?수정|최신(?:본|판|버전)?|(?:백업|backup|bak|old|new)\d*|구버전|신버전|복사|마지막(?:본|안)?\d*";
 // 밑줄·괄호 뒤에서만 떼는 말. ‘계약 변경’처럼 문서 이름의 일부일 수 있다.
 const STRICT: &str = concat!(
-    r"(?:재?검토|보완|개정|변경|확정|완성|재?제출|배포|회신|승인|결재|서명|날인|직인|재?작성|재?수정|발송|송부|공유|인쇄|출력|스캔|교정|편집|취합)(?:본|안|판|용|중|완료|완|요청)?\d*",
-    r"|(?:회의|발표|보고|내부|외부|대외|고객|보관|참고|게시)용|(?:작업|진행)중|완료?|원본|임시(?:저장)?|[가시]안\d*|진짜|찐|정말|이게",
+    r"(?:재?검토|보완|개정|변경|확정|완성|재?제출|배포|승인|결재|서명|날인|직인|재?작성|재?수정|발송|송부|공유|인쇄|출력|스캔|교정|편집|취합)(?:본|안|판|용|중|완료|완|요청)?\d*",
+    r"|(?:회의|발표|보고|보관|참고|게시)용|(?:작업|진행)중|작업(?:본|용)|완료?|원본|임시(?:저장)?|[가시]안\d*|진짜|찐|정말|이게",
     r"|(?:재?검토|수정|보완|피드백|지적|자문)?\s*(?:의견|사항|내용)?\s*반영(?:본|안|중|완료)?\d*",       // 검토의견 반영
-    r"|(?:팀장|부장|과장|차장|실장|처장|본부장|센터장|소장|원장|대리|주임|이사|상무|전무|사장)(?:님)?\s*(?:검토|수정|의견|확인|피드백|승인|지시|요청|보완)(?:본|안|사항|내용|반영|완료)*", // 팀장님 검토
+    r"|(?:(?:팀장|부장|과장|차장|실장|처장|본부장|센터장|소장|원장|대리|주임|이사|상무|전무|사장)(?:님)?|법무(?:팀|실)?|발주[처자]|고객사?|본사|현장|협력사|감리|시공사|설계사)",
+    r"\s*(?:검토|수정|의견|확인|피드백|승인|지시|요청|보완)(?:\s*(?:의견|요청|본|안|사항|내용|반영|완료))*", // 팀장님 검토 · 법무 검토의견
 );
+// 쓰는 곳이 다르거나 답으로 쓴 글이라 내용도 다른 문서
+const USE: &str = r"(?:내부|외부|대외|고객)용|회신(?:본|안|문|서)?";
 
 // 이름 끝의 표시 하나. day는 0301 · 3.1처럼 날짜일 수도 번호일 수도 있는 숫자다.
-static TAIL: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?i)(?P<gap>[\s_\-.,+~·(\[]*)(?:(?P<date>{DATE})(?:[-_ ]\d{{4}}(?:\d{{2}})?)?|(?P<mark>{MARK})|(?P<loose>{LOOSE})|(?P<strict>{STRICT})|(?P<day>(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])|\d{{1,2}}\.\d{{1,2}}))[\s)\].]*$")).unwrap());
+static TAIL: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?i)(?P<gap>[\s_\-.,+~·(\[]*)(?:(?P<date>{DATE})(?:[-_ ]\d{{4}}(?:\d{{2}})?)?|(?P<mark>{MARK})|(?P<loose>{LOOSE})|(?P<strict>{STRICT})|(?P<use>{USE})|(?P<day>(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])|\d{{1,2}}\.\d{{1,2}}))[\s)\].]*$")).unwrap());
 // 이름 앞의 날짜와 ‘[최종]’ · ‘사본 - ’ 같은 표시
 static HEAD: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?i)^(?:{DATE}[\s_\-.]+|[(\[](?:{DATE}|{MARK}|{LOOSE}|{STRICT})[)\]][\s_\-.]*|(?:(?:진짜|찐)?최+종|수정|초안|사본|복사본)\d*\s*[_\-]+\s*|(?:사본|복사본|copy of)\s+)")).unwrap());
+// 날짜나 차수가 버전이 아니라 ‘어느 것인지’를 뜻하는 문서: 주간보고 · 회의록 · 점검 일지 · 기성검사 · 영수증
+static SERIES: LazyLock<Regex> = LazyLock::new(|| Regex::new(concat!(
+    r"(?i)주간|월간|일일|일간|정기|(?:^|\D)분기\s?(?:보고|실적|점검|결산)|기성\s?(?:검사|청구|신청|내역|실적|금|고)|(?:meeting|minutes|screenshot|receipt|invoice|daily|weekly|monthly)",
+    r"|(?:회의|미팅|면담|간담회|협의회|이사회|위원회)(?:록|자료|안건|결과|보고서?)?(?:$|[^가-힣])",
+    r"|(?:일지|일보|주보|월보|영수증|세금\s?계산서|(?:거래|급여|임금|이용)\s?명세서?|전표|송장|출장\s?보고서?|스크린샷|캡처|녹음|녹화|사진)(?:$|[^가-힣])",
+)).unwrap());
+// 고쳐 가며 쓰는 문서. ‘정기점검 절차서_20260301’의 날짜는 버전이다.
+static KEPT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:절차|지침|규정|기준|표준|시방|설명|안내|매뉴얼|양식|서식|템플릿)서?$").unwrap());
+// 제2차처럼 차수만 적은 표시. ‘2차 수정’은 아니다.
+static NTH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[(\[]?제?\d{1,2}차[)\]]?[\s_\-.]*$").unwrap());
+// 뒤의 3.1이 날짜가 아니라 번호인 문서: 절차서_3.1 · 설계기준_3.2
+static CHAPTER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:절차|지침|규정|기준|표준|시방|설명|매뉴얼)서?$|(?:부록|첨부|별첨|별표|그림|버전|\d\s*[장절편])$").unwrap());
 // 두 자리 연도로 적은 날짜: 260301 · 26.3.1 · 26년 3월 1일
 static SHORT_YEAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\d{2})(?:\d{4}$|\D+\d{1,2}\D+\d)").unwrap());
 // v20260301처럼 날짜 앞에 붙은 버전 표시
@@ -65,11 +82,23 @@ fn numbered(before: &str, date: &str) -> bool {
     joined || SHORT_YEAR.is_match(date) && before.strip_suffix('-').is_some_and(|rest| rest.ends_with(|c: char| c.is_ascii_alphanumeric()))
 }
 
+// 날짜나 차수가 다르면 다른 문서인지 본다.
+fn series(name: &str) -> bool {
+    SERIES.is_match(name) && !KEPT.is_match(name.trim_end_matches(|c: char| !c.is_alphanumeric()))
+}
+
 // 이름 끝의 표시 하나를 떼어 낸다. 표시가 아니면 None이다.
-fn strip(rest: &str) -> Option<&str> {
+// 회의록_제2차 · 절차서_3.1 · 점검표_내부용처럼 다른 문서임을 뜻하는 표시는 남긴다. all이면 그런 표시까지 뗀다.
+fn strip(rest: &str, all: bool) -> Option<&str> {
     let found = TAIL.captures(rest)?;
     let (gap, before) = (&found["gap"], &rest[..found.get(0)?.start()]);
     let last = before.chars().last()?;
+    let part = |name: &str| found.name(name).map(|part| part.as_str());
+    let when = part("date").is_some() || part("day").is_some() || part("mark").is_some_and(|mark| NTH.is_match(mark));
+    let chapter = part("day").is_some_and(|day| day.contains('.')) && CHAPTER.is_match(before);
+    if !all && (part("use").is_some() || chapter || when && series(before)) {
+        return None;
+    }
     let fits = if let Some(date) = found.name("date") {
         !numbered(&rest[..date.start()], date.as_str())
     } else if let Some(mark) = found.name("mark") {
@@ -77,7 +106,7 @@ fn strip(rest: &str) -> Option<&str> {
         !gap.is_empty() || !last.is_ascii_alphanumeric() || mark.as_str().starts_with(['(', '['])
     } else if found.name("loose").is_some() {
         !gap.is_empty()
-    } else if found.name("strict").is_some() {
+    } else if part("strict").or(part("use")).is_some() {
         gap.contains(['_', '-', '(', '['])
     } else {
         // 0301은 한글 이름 뒤에서만, 3.1은 밑줄·괄호 뒤에서만 날짜로 본다. ‘그림 3.1’은 번호다.
@@ -85,18 +114,32 @@ fn strip(rest: &str) -> Option<&str> {
         ('가'..='힣').contains(&last) && gap.contains(|c| near.contains(c))
     };
     // 앞에도 표시가 있으면 이어서 적은 표시로 본다: 최종 확정 · v2최종 · v2_0301
-    (fits || strip(before).is_some()).then_some(before)
+    (fits || strip(before, all).is_some()).then_some(before)
 }
 
-// 확장자를 뺀 이름에서 버전·날짜·사본 표시를 떼어 낸 문서 이름을 구한다.
-fn title(stem: &str) -> String {
-    let named = |rest: &str| key(rest).chars().count() >= 2;
+// 표시를 떼어도 될 만큼 이름이 남는지 본다.
+fn named(rest: &str) -> bool {
+    key(rest).chars().count() >= 2
+}
+
+// 이름 끝에 이어 적은 표시를 모두 뗀 앞부분
+fn body(stem: &str, all: bool) -> &str {
     let mut rest = stem;
-    while let Some(next) = strip(rest).filter(|next| named(next)) {
+    while let Some(next) = strip(rest, all).filter(|next| named(next)) {
         rest = next;
     }
-    while let Some(next) = HEAD.find(rest).map(|found| &rest[found.end()..]).filter(|next| named(next)) {
-        rest = next;
+    rest
+}
+
+// 확장자를 뺀 이름에서 버전·날짜·사본 표시를 떼어 낸 문서 이름을 구한다. all이면 다른 문서임을 뜻하는 날짜·차수까지 뗀다.
+fn title(stem: &str, all: bool) -> String {
+    let mut rest = body(stem, all);
+    while let Some(next) = HEAD.find(rest).map(|found| found.end()).filter(|end| named(&rest[*end..])) {
+        let (head, tail) = rest.split_at(next);
+        if !all && (ANY_DATE.is_match(head) || NTH.is_match(head)) && series(tail) {
+            break;
+        }
+        rest = tail;
     }
     rest.trim_matches(|c: char| c.is_whitespace() || "_-.,+~·".contains(c)).to_owned()
 }
@@ -128,24 +171,26 @@ fn related(first: &str, second: &str) -> bool {
 }
 
 // 고른 파일과 같은 문서의 버전을 연결 폴더 전체와 지금 폴더에서 찾아 최신순으로 돌려준다.
-// 문서 이름 뒤에 다른 말이 더 붙어 같은 문서인지 알 수 없는 파일은 similar에 따로 담는다.
+// 날짜·차수만 다른 문서나, 이름 뒤에 다른 말이 더 붙어 같은 문서인지 알 수 없는 파일은 similar에 따로 담는다.
 pub fn list(engine: &Engine, location: &Location) -> Result<Value, String> {
     let chosen = crate::quick_access::entry(engine, location)?;
     let directory = chosen.kind == "directory";
-    let title = title(&stem(&chosen.name, directory).nfc().collect::<String>());
-    let key = key(&normalize(&title));
-    let bits = letters(&key);
-    // 같은 문서면 Some(true), 이름만 비슷하면 Some(false)다. 표시를 떼기 전에도 문서 이름의 글자는 차례대로 들어 있으므로, 그런 이름만 자세히 비교한다.
+    let name: String = stem(&chosen.name, directory).nfc().collect();
+    let title = title(&name, false);
+    // 표시를 모두 뗀 이름(base)은 같은 문서든 비슷한 문서든 차례대로 들어 있으므로, 그런 이름만 자세히 비교한다.
+    let (key, base) = (key(&normalize(&title)), key(&normalize(&self::title(&name, true))));
+    let bits = letters(&base);
+    // 같은 문서면 Some(true), 이름만 비슷하면 Some(false)다.
     let compare = |name: &str, folder: bool, extension: &str| {
         if folder != directory || !(directory || related(&chosen.extension, extension)) {
             return None;
         }
         let stem = stem(name, folder);
-        if !self::key(stem).contains(&key) {
+        if !self::key(stem).contains(&base) {
             return None;
         }
-        let other = self::key(&self::title(stem));
-        other.starts_with(&key).then_some(other == key)
+        let same = self::key(&self::title(stem, false)) == key;
+        (same || self::key(&self::title(stem, true)).starts_with(&base)).then_some(same)
     };
     let mut found: Vec<Entry> = vec![];
     let similar: Vec<Entry> = {
@@ -196,15 +241,15 @@ pub fn list(engine: &Engine, location: &Location) -> Result<Value, String> {
 }
 
 // 이름 속 버전 번호: v2 · Ver 1.2 · Rev.3 · R1
-static NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(?:^|[^a-z0-9])(?:v|ver|version|rev|r)[. ]?(\d{1,4}(?:\.\d{1,4})*)").unwrap());
+static NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(?:^|[^a-z0-9])(?P<word>v|ver|version|rev|r)[. ]?(?P<number>\d{1,4}(?:\.\d{1,4})*)").unwrap());
 // 도면의 Rev.A
 static LETTER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(?:^|[^a-z0-9])rev[. ]?([a-y])(?:$|[^0-9a-z])").unwrap());
 // 3차 수정 · 2차안 · 제3판. ‘3차원’처럼 다른 낱말이면 쓰지 않는다.
-static ROUND: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\d{1,3})\s*([차판])(?:\s*(?:수정|검토|보완|개정|초안|제출|최종|본|안)|$|[^가-힣])").unwrap());
-// 최종2 · 수정본3 · final2
-static ENDING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(?:최종|수정|초안|검토|보완|개정|확정|시안|final|draft)(?:본|안|판)?(\d{1,3})(?:$|[^0-9a-z가-힣])").unwrap());
+static ROUND: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?P<number>\d{1,3})\s*(?P<unit>[차판])(?:\s*(?:수정|검토|보완|개정|초안|제출|최종|본|안)|$|[^가-힣])").unwrap());
+// 최종2 · 최종_2 · 수정본3 · final2
+static ENDING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(?:최종|수정|초안|검토|보완|개정|확정|시안|final|draft)(?:본|안|판)?[\s_-]?(?P<number>\d{1,3})(?:$|[^0-9a-z가-힣])").unwrap());
 // 이름 끝의 (2)
-static COUNT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[(\[](\d{1,3})[)\]]\s*$").unwrap());
+static COUNT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[(\[](?P<number>\d{1,3})(?P<unit>[)\]])\s*$").unwrap());
 static ANY_DATE: LazyLock<Regex> = LazyLock::new(|| Regex::new(DATE).unwrap());
 // ‘보고서_0315’처럼 이름 끝에 적은 월일 네 자리
 static MONTH_DAY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:^|[가-힣])[\s_(]+((?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01]))[\s)]*$").unwrap());
@@ -277,17 +322,35 @@ fn next_letter(stem: &str, siblings: &[String]) -> Option<String> {
     Some(format!("{}{next}{}", &stem[..letter.start()], &stem[letter.end()..]))
 }
 
+// 이름 가운데 있어도 버전이 분명한 번호인지 본다: Ver2_보고서 · 도면_Rev.3_계통도 · 계획서_v2_홍길동
+fn clearly_version(stem: &str, found: &Captures) -> bool {
+    match &found["word"] {
+        "r" | "R" => false,
+        // 대문자 V와 자릿수가 많은 번호는 밸브 번호(V101)일 수 있다.
+        word @ ("v" | "V") => {
+            let digits = found["number"].split('.').next().map_or(0, str::len);
+            found[0].starts_with('_') && stem[found.get(0).unwrap().end()..].starts_with('_') && digits <= if word == "v" { 2 } else { 1 }
+        }
+        _ => true,
+    }
+}
+
 // 다음 버전 이름(확장자 제외). 버전 번호가 있으면 하나 올리고 그 뒤의 날짜를 오늘로 바꾼다.
 // 번호가 없으면 날짜를 오늘로 바꾸고, 날짜도 없거나 이미 오늘이면 _v2를 붙인다.
 // siblings는 같은 폴더의 소문자 이름들이다. v2를 골라도 v5가 이미 있으면 v6을 만든다.
 fn next_stem(stem: &str, today: NaiveDate, siblings: &[String]) -> String {
+    // 이름 끝에 적은 표시가 시작하는 자리. ‘1차 계통 설계기준’ · ‘V101 점검표’의 앞 번호는 문서 이름이므로 올리지 않는다.
+    let body = body(stem, false);
+    let tail = if TAIL.find(body).is_some_and(|mark| mark.start() == 0) { 0 } else { body.len() };
+    let marked = |found: &Captures| found.name("number").is_some_and(|number| number.start() >= tail);
     // v20260301의 2026처럼 뒤에 글자가 이어지는 숫자는 번호가 아니다.
     let whole = |found: &Captures| !stem[found.get(0).unwrap().end()..].starts_with(|c: char| c.is_ascii_alphanumeric());
-    let number = NUMBER.captures_iter(stem).filter(whole).last().map(|found| (found, None))
-        .or_else(|| ROUND.captures_iter(stem).last().map(|found| { let unit = found[2].chars().next(); (found, unit) }))
-        .or_else(|| ENDING.captures_iter(stem).last().map(|found| (found, None)))
-        .or_else(|| COUNT.captures(stem).map(|found| (found, Some(')'))));
-    if let Some((number, unit)) = number.and_then(|(found, unit)| Some((found.get(1)?, unit))) {
+    let number = NUMBER.captures_iter(stem).filter(|found| whole(found) && (marked(found) || clearly_version(stem, found))).last()
+        .or_else(|| ROUND.captures_iter(stem).filter(marked).last())
+        .or_else(|| ENDING.captures_iter(stem).filter(marked).last())
+        .or_else(|| COUNT.captures(stem).filter(marked));
+    if let Some(found) = number {
+        let (number, unit) = (found.name("number").unwrap(), found.name("unit").and_then(|unit| unit.as_str().chars().next()));
         // 1.2처럼 나뉜 번호는 마지막 자리만 올린다. 앞자리 0은 그대로 둔다(09 → 10, 007 → 008).
         let start = number.start() + number.as_str().rfind('.').map_or(0, |at| at + 1);
         let (before, digits, after) = (&stem[..start], &stem[start..number.end()], &stem[number.end()..]);
@@ -325,7 +388,7 @@ mod tests {
 
     // 비교할 때 쓰는 문서 이름
     fn document(name: &str) -> String {
-        key(&title(&normalize(name)))
+        key(&title(&normalize(name), false))
     }
 
     #[test]
@@ -346,6 +409,8 @@ mod tests {
             // 날짜
             "사업계획서_20260301", "사업계획서_260301", "사업계획서 2026-03-01", "사업계획서_2026_03_01", "사업계획서(2026. 3. 1.)", "사업계획서_26.3.1", "사업계획서_3.1", "사업계획서_0315", "사업계획서(0315)", "사업계획서_3월1일", "사업계획서_20260301_1530",
             "사업계획서_v2_0301", "사업계획서_0301_v2", "사업계획서_v2_20260301_최종(2)", "20260301_사업계획서", "[최종] 사업계획서", "(최종)사업계획서", "최종_사업계획서", "[수정2]사업계획서",
+            // 표시 뒤에 띄어 적은 번호와, 누가 검토했는지 적은 표시
+            "사업계획서_v001", "사업계획서_최종_2", "사업계획서_최종본 3", "사업계획서_수정_2", "사업계획서_final_2", "사업계획서_작업본", "사업계획서_법무검토", "사업계획서_법무팀 의견", "사업계획서_발주처 검토의견", "사업계획서_본사확인",
         ] {
             assert_eq!(document(name), "사업계획서", "{name}");
         }
@@ -353,7 +418,15 @@ mod tests {
             assert_eq!(document(name), "report", "{name}");
         }
         // 화면에는 원래 대소문자로 보인다.
-        assert_eq!(title("Project Plan_v2"), "Project Plan");
+        assert_eq!(title("Project Plan_v2", false), "Project Plan");
+        // 회의록도 같은 날짜의 수정본은 같은 문서다.
+        for name in ["회의록_20260301_v2", "회의록_20260301_최종", "회의록_20260301(1)", "회의록_20260301_2차 수정"] {
+            assert_eq!(document(name), "회의록20260301", "{name}");
+        }
+        // 고쳐 가며 쓰는 문서는 이름에 ‘정기’ · ‘주간’이 있어도 날짜가 버전이다.
+        for (name, base) in [("정기점검 절차서_20260301", "정기점검절차서"), ("주간보고 양식(260301)", "주간보고양식"), ("20260301_주간보고 양식", "주간보고양식"), ("구조계산서_20260301", "구조계산서"), ("기술명세서_20260301", "기술명세서"), ("1분기 실적보고_20260401", "1분기실적보고"), ("현장 점검표_3.1", "현장점검표")] {
+            assert_eq!(document(name), base, "{name}");
+        }
     }
 
     #[test]
@@ -364,6 +437,11 @@ mod tests {
             "발주서 4500260315", "발주서 4500260316", "세금계산서_2026012345", "세금계산서_2026012346", "도면_A2111301", "도면_A2111302", "MD-A-260301", "MD-A-260302", "공문_2026-0301", "공문_2026-0302",
             // 사람·언어·장 번호가 다르면 다른 문서다.
             "근로계약서_홍길동", "근로계약서_김철수", "안내문_영문", "안내문_국문", "그림 3.1", "그림 3.2", "(3.1) 개요", "(3.2) 개요", "업종", "업", "주민등록초본", "주민등록등본",
+            // 날짜나 차수가 ‘어느 것인지’를 뜻하는 문서
+            "회의록_제1차", "회의록_제2차", "회의록_20260301", "회의록_20260308", "20260301_팀 회의", "20260308_팀 회의", "[제1차] 이사회 안건", "[제2차] 이사회 안건", "주간보고_20260301", "주간보고_20260308", "주간보고_3.1", "주간보고_3.8", "주간보고(0301)", "주간보고(0308)",
+            "분기 실적_20260331", "분기 실적_20260630", "안전점검 일지_260301", "안전점검 일지_260302", "영수증_3월1일", "영수증_3월2일", "스크린샷 2026-03-01", "스크린샷 2026-03-02", "출장보고서_20260301", "출장보고서_20260302",
+            // 쓰는 곳·절 번호·기기 번호가 다른 문서
+            "설비점검_내부용", "설비점검_외부용", "질의서", "질의서_회신", "기성검사_1차", "기성검사_2차", "절차서_3.1", "절차서_3.2", "설계기준_4.1", "설계기준_4.2", "점검표_V101", "점검표_V102", "1차 계통 설계기준", "2차 계통 설계기준",
         ];
         for (index, first) in names.iter().enumerate() {
             for second in &names[index + 1..] {
@@ -372,7 +450,11 @@ mod tests {
         }
         // 표시만으로 된 이름은 그대로 둔다.
         for name in ["20260301", "v2", "최종", "수정2", "(1)"] {
-            assert_eq!(title(name), name);
+            assert_eq!(title(name, false), name);
+        }
+        // 표시를 모두 뗀 이름은 같아서 ‘이름이 비슷한 다른 파일’로 보여 줄 수 있다.
+        for (name, base) in [("회의록_제1차", "회의록"), ("20260301_팀 회의", "팀회의"), ("주간보고_3.1", "주간보고"), ("설비점검_내부용", "설비점검"), ("질의서_회신", "질의서"), ("기성검사_2차", "기성검사"), ("절차서_3.1", "절차서")] {
+            assert_eq!(key(&title(name, true)), base, "{name}");
         }
     }
 
@@ -388,6 +470,10 @@ mod tests {
             ("2026년 3월 1일 보고", "2026년 12월 26일 보고"), ("20260301 보고", "20261226 보고"), ("보고서_v20260301", "보고서_v20261226"),
             // 번호가 있으면 번호가 버전이다. 번호 앞의 날짜(회의 날짜)는 그대로 두고 뒤의 날짜만 바꾼다.
             ("회의록_20260301_v2", "회의록_20260301_v3"), ("계획서_v2_20260301", "계획서_v3_20261226"), ("계획서_v2(260301)", "계획서_v3(261226)"), ("계획서_v2_0301", "계획서_v3_1226"),
+            // 이름 앞이나 가운데의 번호는 문서 이름의 일부다. 버전이 분명한 것만 올린다.
+            ("1차 계통 설계기준", "1차 계통 설계기준_v2"), ("1차 계통 설계기준_2차", "1차 계통 설계기준_3차"), ("제3차 정기회의 결과보고", "제3차 정기회의 결과보고_v2"), ("회의록_제1차", "회의록_제1차_v2"), ("V101 점검표", "V101 점검표_v2"), ("펌프_V101_점검표", "펌프_V101_점검표_v2"), ("점검표_V101", "점검표_V101_v2"),
+            ("R1 구역 배치도", "R1 구역 배치도_v2"), ("A동_R1_배치도", "A동_R1_배치도_v2"), ("계획서_v2_홍길동", "계획서_v3_홍길동"), ("계획서_v2_홍길동_20260301", "계획서_v3_홍길동_20261226"), ("Ver2_보고서", "Ver3_보고서"), ("도면_Rev.3_계통도", "도면_Rev.4_계통도"), ("도면_Rev.A_계통도", "도면_Rev.B_계통도"),
+            ("계획서_최종_2", "계획서_최종_3"), ("계획서_v001", "계획서_v002"), ("v2", "v3"), ("최종2", "최종3"),
             ("계획서", "계획서_v2"), ("보고서_20261226", "보고서_20261226_v2"), ("3차원 모델", "3차원 모델_v2"), ("dev2", "dev2_v2"), ("초안12월", "초안12월_v2"),
             // 문서 번호·전화번호·프로그램 버전의 숫자는 날짜처럼 보여도 바꾸지 않는다.
             ("세금계산서_2026012345", "세금계산서_2026012345_v2"), ("발주서 4500260315", "발주서 4500260315_v2"), ("도면_A2111301", "도면_A2111301_v2"), ("공문_설계-2612011234", "공문_설계-2612011234_v2"),

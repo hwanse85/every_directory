@@ -82,6 +82,7 @@ fn a_locked_file_between_volumes_loses_nothing() {
     // 읽기만 막은 파일은 복사할 때에야 걸린다. 앞 파일은 이미 바꿨지만, 걸린 파일이 바꾸려던 파일은 그대로 있어야 한다.
     let error = two.move_locked("2.txt", 4, &["1.txt", "2.txt"], replace);
     println!("바꾸는 중: {error}");
+    assert!(error.contains("열려 있습니다: 2.txt"), "{error}");
     let now = two.look();
     assert_eq!((now[1]["1.txt"].as_str(), now[1]["2.txt"].as_str(), now[0]["2.txt"].as_str(), now[0].contains_key("1.txt")), ("새 1", "옛 2", "새 2", false));
     assert_eq!(now[1].len(), 2, "{now:?}");
@@ -90,6 +91,7 @@ fn a_locked_file_between_volumes_loses_nothing() {
     // 폴더 안의 파일이 잠겨 있다. 양쪽에 나뉘었더라도 모든 파일이 어느 한쪽에는 온전히 있다.
     let error = two.move_locked("자료/2.txt", 0, &["자료"], two.to.clone());
     println!("폴더: {error}");
+    assert!(error.contains("열려 있습니다: 2.txt"), "{error}");
     let now = two.look();
     for (path, content) in [("자료/1.txt", "하나"), ("자료/2.txt", "둘"), ("자료/속/3.txt", "셋")] {
         assert!(now.iter().any(|side| side.get(path).is_some_and(|found| found == content)), "{path}: {now:?}");

@@ -363,6 +363,8 @@ export default function App() {
   // 이름과 함께 문서 본문에서도 찾기. 본문 색인을 켠 뒤에만 실제로 쓴다.
   const [searchContent, setSearchContent] = useState(readPreference<unknown>("searchContent", false) === true);
   const withContent = isDesktop && searchContent && preferences.contentSearch;
+  // 본문을 아직 다 읽지 않았는지
+  const [readingContent, setReadingContent] = useState(false);
   useEffect(() => { savePreference("searchContent", withContent); }, [withContent]);
   const [toolsTab,setToolsTab]=useState<"files"|"clipboard">("files");
   // 상단 편의 아이콘의 표시 항목과 순서. 알 수 없는 항목은 불러올 때 버린다.
@@ -656,7 +658,8 @@ export default function App() {
     reverting.current = true;
     try {
       const result = await client.request<OperationResult>("operation", { action: back ? "undo" : "redo" });
-      setToast({ message: `${back ? "되돌렸습니다" : "다시 실행했습니다"}: ${result.label}`, [back ? "redo" : "undo"]: result.label });
+      const missing = result.missing ? ` (${result.missing}개는 그 뒤에 옮겨지거나 지워져 빠졌습니다)` : "";
+      setToast({ message: `${back ? "되돌렸습니다" : "다시 실행했습니다"}: ${result.label}${missing}`, [back ? "redo" : "undo"]: result.label });
     } catch (cause) {
       const message = cause instanceof Error ? cause.message : String(cause);
       // 원래 자리에 다른 파일이 생기는 등으로 막히면, 그 작업을 건너뛰고 앞의 작업을 되돌릴 수 있게 한다.
@@ -687,10 +690,15 @@ export default function App() {
     return () => window.removeEventListener(fileDragErrorEvent, failed);
   }, [notify]);
 
+  // 시작할 때 색인이나 연결 폴더 목록을 읽지 못한 이유. 같은 이유는 한 번만 알린다.
+  const startupProblem = useRef<string>("");
   useEffect(() => {
     client.onProgress = setProgress;
     client.onError = (error) => notify(error.message, true);
     client.onUpdate = (status) => {
+      const problem = status.startupError ?? status.startupNotice ?? "";
+      if (problem && problem !== startupProblem.current) notify(problem, true);
+      startupProblem.current = problem;
       setScanning(status.scanning);
       setProgress(status.progress);
       setIndexReady(status.ready !== false);
@@ -1008,7 +1016,8 @@ export default function App() {
       if(!event.ctrlKey&&!event.metaKey&&!event.altKey){
         if(event.key==="F1"){event.preventDefault();setModal("help");return;}
         if(event.key==="F3"){event.preventDefault();focusSearch();return;}
-        if(event.key==="F10"){event.preventDefault();focusTools();return;}
+        // Shift+F10은 오른쪽 클릭 메뉴를 여는 키이므로 그대로 둔다.
+        if(event.key==="F10"&&!event.shiftKey){event.preventDefault();focusTools();return;}
         if(event.key==="F11"){
           event.preventDefault();
           if(isDesktop)void desktopControl("fullscreen").then(setDesktop).catch(cause=>notify(String(cause),true));
@@ -2612,7 +2621,7 @@ export default function App() {
                 </div>
               )}
               {isDesktop && searchContent && (
-                <ContentSearchNotice client={client} onCancel={() => setSearchContent(false)} onReady={() => setRevision((value) => value + 1)} onError={(message) => notify(message, true)} />
+                <ContentSearchNotice client={client} onCancel={() => setSearchContent(false)} onReading={setReadingContent} onReady={() => setRevision((value) => value + 1)} onError={(message) => notify(message, true)} />
               )}
               {unindexed && (
                 <div className="search-corrected" role="group" aria-label="연결하지 않은 폴더">
@@ -2678,7 +2687,8 @@ export default function App() {
                   searchSort,
                 ])}
                 snippets={result.snippets}
-                empty={indexReady && !searching && (conditioned || (query && isDesktop && !searchContent)) ? <>
+                // 다 읽기 전에는 ‘없습니다’라고 하지 않는다.
+                empty={!indexReady || readingContent ? <strong>{indexReady ? "지금까지 읽은 문서에는 없습니다" : "인덱스를 불러오는 중입니다"}</strong> : !searching && (conditioned || (query && isDesktop && !searchContent)) ? <>
                   <strong>검색 결과가 없습니다</strong>
                   {conditioned && <button className="button secondary small" onClick={clearConditions}>유형·폴더·기간 조건 지우기</button>}
                   {query && isDesktop && !searchContent && <button className="button secondary small" onClick={() => setSearchContent(true)}>문서 본문에서도 찾기</button>}

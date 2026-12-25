@@ -10,6 +10,8 @@ use std::{io::Write, path::Path, time::Duration};
 
 const MAGIC: &[u8] = b"EDINDEX1";
 pub const FILE: &str = "index.bin";
+// 손상된 연결 폴더 목록을 남겨 두는 이름
+const DAMAGED: &str = "index-damaged.json";
 // 항목을 이만큼씩 묶어 길이와 함께 적는다. 읽을 때 묶음을 나눠 여러 코어로 되살린다.
 const BLOCK: usize = 4096;
 
@@ -245,8 +247,35 @@ pub fn write(data: &Path, bytes: &[u8], roots: Vec<Root>) -> Result<(), String> 
     file.write_all(bytes).map_err(|e| e.to_string())?;
     file.as_file().sync_all().map_err(|e| e.to_string())?;
     file.persist(data.join(FILE)).map_err(|e| e.to_string())?;
+    write_list(data, roots)
+}
+
+// 연결 폴더 목록을 저장한다.
+fn write_list(data: &Path, roots: Vec<Root>) -> Result<(), String> {
     let listing = Listing { format: 1, storage: FILE.into(), snapshots: roots.into_iter().map(|root| Listed { root, entries: [] }).collect() };
     crate::store::write_json(&data.join("index.json"), &listing)
+}
+
+// 읽을 수 없는 연결 폴더 목록(index.json)을 색인 파일에 함께 적힌 목록으로 되살린다.
+// 색인 파일도 못 쓰면 망가진 목록을 따로 남겨 처음 상태로 시작하게 하고, 화면에 알릴 말을 돌려준다.
+pub fn repair(data: &Path) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Kind {
+        format: u64,
+    }
+    let path = data.join("index.json");
+    let exists = match std::fs::read(&path) {
+        // 나중 버전이 쓴 파일은 망가진 것이 아니므로 그대로 둔다.
+        Ok(bytes) if serde_json::from_slice::<Kind>(&bytes).is_ok_and(|kind| kind.format != 1) => return None,
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => return None,
+    };
+    if let Ok(saved) = read(data) {
+        let _ = write_list(data, saved.tables.into_iter().map(|table| table.root).collect());
+        return None;
+    }
+    (exists && std::fs::rename(&path, data.join(DAMAGED)).is_ok()).then(|| format!("연결 폴더 목록이 손상되어 처음 상태로 시작했습니다. 연결 폴더를 다시 추가해 주세요. 손상된 파일은 앱 데이터 폴더에 {DAMAGED}으로 남겨 두었습니다."))
 }
 
 // index.json이 연결 폴더 목록이면 그 목록을 돌려준다. 이전 형식(항목까지 든 큰 파일)이면 None이다.

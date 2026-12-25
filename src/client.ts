@@ -243,6 +243,9 @@ export interface ServerStatus {
   // 지금 되돌리거나 다시 실행할 수 있는 작업 이름. 웹 서버는 보내지 않는다.
   undo?: string | null;
   redo?: string | null;
+  // 시작할 때 색인을 읽지 못한 이유와, 연결 폴더 목록이 손상되어 처음 상태로 시작했다는 안내
+  startupError?: string | null;
+  startupNotice?: string | null;
 }
 
 // Tauri 엔진 또는 기존 웹 서버의 검색과 진행 상태를 화면에 연결한다.

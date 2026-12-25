@@ -53,7 +53,10 @@ fn undoes_in_reverse_order_and_clears_redo_after_new_work() {
     desk.run("rename", &["보고서.txt"], json!({"name":"보고서_v2.txt"})).unwrap();
     desk.run("move", &["보고서_v2.txt"], desk.to("보관")).unwrap();
     desk.run("trash", &["보관/메모.txt"], json!({})).unwrap();
-    for _ in 0..3 {
+    // 알림의 ‘실행 취소’는 그 알림에 적힌 작업이 마지막일 때만 되돌린다.
+    assert!(desk.run("undo", &[], json!({"name":"‘보고서_v2.txt’ 이동"})).unwrap_err().contains("그 뒤에 다른 작업을 했습니다"));
+    assert_eq!(desk.run("undo", &[], json!({"name":"‘메모.txt’ 삭제"})).unwrap()["label"], "‘메모.txt’ 삭제");
+    for _ in 0..2 {
         desk.run("undo", &[], json!({})).unwrap();
     }
     assert_eq!(desk.disk(), start);
@@ -65,12 +68,83 @@ fn undoes_in_reverse_order_and_clears_redo_after_new_work() {
     made["name"] = json!("새 폴더");
     desk.run("mkdir", &[], made).unwrap();
     assert!(desk.run("redo", &[], json!({})).unwrap_err().contains("다시 실행할 작업이 없습니다"));
-    // 되돌린 새 폴더에 그사이 파일을 넣었다면 지우지 않고 통째로 휴지통에 보관한다.
-    fs::write(desk.root.join("새 폴더/나중에 넣은 파일.txt"), "중요").unwrap();
+}
+
+// 만든 폴더에 그사이 다른 프로그램이 파일을 넣었으면, 무엇이 들어 있는지 알리고 폴더를 지우지 않는다.
+#[test]
+fn files_added_to_a_new_folder_survive_undo() {
+    let desk = Desk::new(&[("메모.txt", "메모")]);
+    let mut made = desk.to("");
+    made["names"] = json!(["2026/01_계획", "2026/02_결과"]);
+    desk.run("mkdirs", &[], made).unwrap();
+    let added = desk.root.join("2026/02_결과/회의록.hwp");
+    fs::write(&added, "중요").unwrap();
+    let before = desk.disk();
+    let error = desk.run("undo", &[], json!({})).unwrap_err();
+    assert!(error.contains("02_결과/회의록.hwp") && error.contains("건너뛸 수 있습니다"), "{error}");
+    assert_eq!(desk.disk(), before);
+    // 옮기고 나면 되돌릴 수 있다. 폴더를 열어 보기만 해도 생기는 파일은 넣은 것으로 보지 않는다.
+    fs::rename(&added, desk.root.join("회의록.hwp")).unwrap();
+    fs::write(desk.root.join("2026/02_결과/.DS_Store"), "").unwrap();
     desk.run("undo", &[], json!({})).unwrap();
-    assert!(!desk.root.join("새 폴더").exists());
+    assert_eq!(desk.disk().into_keys().collect::<Vec<_>>(), ["메모.txt", "회의록.hwp"]);
+    // 다시 만든 폴더도 마찬가지다.
     desk.run("redo", &[], json!({})).unwrap();
-    assert_eq!(fs::read_to_string(desk.root.join("새 폴더/나중에 넣은 파일.txt")).unwrap(), "중요");
+    fs::write(desk.root.join("2026/01_계획/초안.hwp"), "초안").unwrap();
+    assert!(desk.run("undo", &[], json!({})).unwrap_err().contains("01_계획/초안.hwp"));
+    assert_eq!(desk.disk()["2026/01_계획/초안.hwp"], "초안");
+}
+
+// 드라이브가 빠졌거나 네트워크가 끊긴 동안 되돌리기를 눌러도 기록이 남아, 다시 연결한 뒤 되돌릴 수 있다.
+#[test]
+fn undo_waits_for_a_disconnected_drive() {
+    let desk = Desk::new(&[("표.txt", "표"), ("그림.txt", "그림"), ("보관/메모.txt", "메모")]);
+    let (drive, away) = (desk.root.join("보관"), desk.root.join("빠진 드라이브"));
+    for (action, paths, extra) in [("move", ["표.txt", "그림.txt"], desk.to("보관")), ("rename", ["보관/메모.txt", ""], json!({"name":"메모_v2.txt"})), ("copy", ["표.txt", ""], desk.to("보관"))] {
+        let before = desk.disk();
+        let paths: Vec<_> = paths.into_iter().filter(|path| !path.is_empty()).collect();
+        desk.run(action, &paths, extra).unwrap();
+        fs::rename(&drive, &away).unwrap();
+        for _ in 0..2 {
+            let error = desk.run("undo", &[], json!({})).unwrap_err();
+            assert!(error.contains("폴더를 찾을 수 없습니다") && error.contains("건너뛸 수 있습니다"), "{action}: {error}");
+        }
+        assert!(!drive.exists());
+        fs::rename(&away, &drive).unwrap();
+        desk.run("undo", &[], json!({})).unwrap();
+        assert_eq!(desk.disk(), before, "{action}");
+    }
+    // 옮긴 원래 자리의 드라이브가 빠졌을 때도 같다. 그 자리에 폴더를 만들 수 없으면 까닭을 알린다.
+    desk.run("move", &["보관/메모.txt"], desk.to("")).unwrap();
+    fs::rename(&drive, &away).unwrap();
+    fs::write(&drive, "폴더가 아님").unwrap();
+    let error = desk.run("undo", &[], json!({})).unwrap_err();
+    assert!(error.contains("건너뛸 수 있습니다"), "{error}");
+    fs::remove_file(&drive).unwrap();
+    fs::rename(&away, &drive).unwrap();
+    desk.run("undo", &[], json!({})).unwrap();
+    assert_eq!(desk.disk()["보관/메모.txt"], "메모");
+}
+
+// 여러 파일 가운데 일부가 그 뒤에 없어졌으면 나머지를 되돌리고 몇 개가 빠졌는지 알린다.
+#[test]
+fn undoes_the_rest_when_some_files_are_gone() {
+    let desk = Desk::new(&[("1.txt", "일"), ("2.txt", "이"), ("3.txt", "삼"), ("보관/메모.txt", "메모")]);
+    desk.run("move", &["1.txt", "2.txt", "3.txt"], desk.to("보관")).unwrap();
+    fs::remove_file(desk.root.join("보관/2.txt")).unwrap();
+    assert_eq!(desk.run("undo", &[], json!({})).unwrap()["missing"], 1);
+    assert_eq!(desk.disk().into_keys().collect::<Vec<_>>(), ["1.txt", "3.txt", "보관", "보관/메모.txt"]);
+    assert_eq!(desk.run("redo", &[], json!({})).unwrap()["missing"], 0);
+    assert_eq!(desk.disk().into_keys().collect::<Vec<_>>(), ["보관", "보관/1.txt", "보관/3.txt", "보관/메모.txt"]);
+    // 파일을 바꾼 새 파일이 없어졌으면 바뀌기 전의 파일만 되살린다.
+    let mut replace = desk.to("");
+    replace["conflict"] = json!({"all":"replace"});
+    fs::write(desk.root.join("1.txt"), "옛 일").unwrap();
+    desk.run("move", &["보관/1.txt"], replace).unwrap();
+    fs::remove_file(desk.root.join("1.txt")).unwrap();
+    assert_eq!(desk.run("undo", &[], json!({})).unwrap()["missing"], 1);
+    assert_eq!(desk.disk()["1.txt"], "옛 일");
+    desk.check_index();
 }
 
 // 되돌릴 수 없으면 아무것도 바꾸지 않고, 자리가 비면 다시 되돌릴 수 있다.
@@ -149,6 +223,10 @@ fn asks_about_conflicts_and_follows_each_choice() {
         desk.run("redo", &[], json!({})).unwrap();
         assert_eq!(desk.disk(), after);
         desk.check_index();
+        // 한 항목이면 번호가 붙은 새 이름을 알려 준다.
+        let mut request = desk.to("보관");
+        request["conflict"] = json!({"all":"both"});
+        assert_eq!(desk.run(action, &["건너뛸.txt"], request).unwrap()["names"], json!(["건너뛸 (1).txt"]));
     }
 }
 

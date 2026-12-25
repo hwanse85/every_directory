@@ -403,7 +403,9 @@
   font-size: 11px;
   flex-shrink: 0;
 }
-.quick-corrected button {
+.quick-corrected button,
+.quick-message button {
+  flex-shrink: 0;
   border: 0;
   background: none;
   padding: 0;

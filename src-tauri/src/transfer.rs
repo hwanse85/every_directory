@@ -90,8 +90,9 @@ fn place(engine: &Engine, ready: &Path, plan: &Plan, done: Change, log: &mut Log
     if let Err(error) = move_unused(ready, &plan.target) {
         if let Some(kept) = kept {
             if let Err(failed) = trash::restore(&kept) {
+                let place = if kept.lost() { "바꾸려던 파일은 이 앱에서 되살릴 수 없습니다. 운영체제 휴지통을 확인해 주세요.".into() } else { format!("바꾸려던 파일은 휴지통에 있습니다: {failed}") };
                 log.add(Change::Trashed(kept));
-                return Err(format!("{error} 바꾸려던 파일은 휴지통에 있습니다: {failed}"));
+                return Err(format!("{error} {place}"));
             }
         }
         return Err(error);
@@ -121,7 +122,13 @@ pub(crate) fn save(engine: &Engine, target: &Path, write: impl FnOnce(&Path) -> 
     let ready = staging.path().join("result");
     write(&ready)?;
     let plan = Plan { source: ready.clone(), target: target.clone(), replace: there.is_some() };
-    place(engine, &ready, &plan, Change::Created(target), &mut Log::default())
+    let Err(error) = place(engine, &ready, &plan, Change::Created(target.clone()), &mut Log::default()) else { return Ok(()) };
+    // 맥에서 연 공유 폴더처럼 휴지통이 없는 곳에서는, 저장 창에서 ‘바꾸기’를 확인받은 대로 있던 파일을 바로 바꾼다.
+    let old = staging.path().join("old");
+    if there.is_none() || move_unused(&target, &old).is_err() {
+        return Err(error);
+    }
+    move_unused(&ready, &target).inspect_err(|_| drop(move_unused(&old, &target)))
 }
 
 // 작업하는 동안 새 항목을 담아 두는 숨은 폴더를 대상 폴더 안에 만든다. 돌려준 값이 사라질 때 안의 항목과 함께 지워진다.
@@ -166,7 +173,7 @@ pub(crate) fn settle(source: &Path, target: &Path) -> Vec<Change> {
     match (there(source), there(target)) {
         (None, Some(_)) => vec![Change::Moved(vec![(source.into(), target.into())])],
         (Some(_), Some(arrived)) => {
-            let mut changes = vec![Change::Created(target.into())];
+            let mut changes = vec![if arrived.is_dir() { Change::Folder(target.into()) } else { Change::Created(target.into()) }];
             if arrived.is_dir() {
                 for item in fs::read_dir(target).into_iter().flatten().flatten() {
                     changes.extend(settle(&source.join(item.file_name()), &item.path()));
@@ -195,9 +202,11 @@ fn carry(engine: &Engine, far: Vec<Plan>, staging: Option<&Path>, log: &mut Log,
     // 있던 파일을 바꾸는 항목은 새 파일이 대상 드라이브에 다 온 뒤에 하나씩 바꾼다.
     for plan in &replacing {
         let ready = waiting(staging, plan);
-        let result = send(&[(plan.source.clone(), ready.clone())]).and_then(|()| place(engine, &ready, plan, Change::Moved(vec![(plan.source.clone(), plan.target.clone())]), log));
+        let sent = send(&[(plan.source.clone(), ready.clone())]);
+        let arrived = sent.is_ok();
+        let result = sent.and_then(|()| place(engine, &ready, plan, Change::Moved(vec![(plan.source.clone(), plan.target.clone())]), log));
         if let Err(error) = result {
-            return Err(give_back(&ready, plan, log, error, &send));
+            return Err(give_back(&ready, plan, arrived, log, error, &send));
         }
     }
     Ok(())
@@ -212,13 +221,15 @@ fn waiting(staging: Option<&Path>, plan: &Plan) -> PathBuf {
 }
 
 // 제자리에 놓지 못한 새 파일을 원래 자리로 돌린다. 그것도 안 되면 대상 폴더에 번호를 붙여 남긴다.
-fn give_back(ready: &Path, plan: &Plan, log: &mut Log, error: String, send: &impl Fn(&[(PathBuf, PathBuf)]) -> Result<(), String>) -> String {
-    if fs::symlink_metadata(&plan.source).is_ok() {
-        // 원본이 그대로 있으면 임시 폴더에 온 것은 복사하다 만 파일이다.
+// arrived는 새 파일이 임시 폴더로 다 옮겨 왔는지다. 다 왔으면 그것이 하나뿐인 원본이므로, 그 사이 원래 자리에 다른 파일이 생겼어도 지우지 않는다.
+fn give_back(ready: &Path, plan: &Plan, arrived: bool, log: &mut Log, error: String, send: &impl Fn(&[(PathBuf, PathBuf)]) -> Result<(), String>) -> String {
+    let taken = fs::symlink_metadata(&plan.source).is_ok();
+    if !arrived && taken {
+        // 옮기다 멈춰 원본이 제자리에 있다. 임시 폴더에 온 것은 복사하다 만 파일이다.
         let _ = fs::remove_file(ready);
         return error;
     }
-    if fs::symlink_metadata(ready).is_err() || rename_new(ready, &plan.source).is_ok() || send(&[(ready.into(), plan.source.clone())]).is_ok() {
+    if fs::symlink_metadata(ready).is_err() || !taken && (rename_new(ready, &plan.source).is_ok() || send(&[(ready.into(), plan.source.clone())]).is_ok()) {
         return error;
     }
     let folder = plan.target.parent().unwrap_or(&plan.target);
@@ -259,7 +270,7 @@ fn shift_all(engine: &Engine, plans: Vec<Plan>, destination: &Path, staging: Opt
         if !plan.replace {
             log.add(done);
         } else if let Err(error) = place(engine, &ready, &plan, done, log) {
-            return Err(give_back(&ready, &plan, log, error, &|_| Err(String::new())));
+            return Err(give_back(&ready, &plan, true, log, error, &|_| Err(String::new())));
         }
     }
     #[cfg(windows)]
@@ -327,6 +338,11 @@ pub fn run(engine: &Engine, sources: &[PathBuf], destination: &Path, moving: boo
     if !conflicts.is_empty() {
         return Ok(json!({"count": 0, "conflicts": conflicts}));
     }
+    // 한 항목이면 새 이름도 알려 준다. 겹쳐서 번호가 붙었을 수 있다.
+    let names: Vec<String> = match &plans[..] {
+        [only] if merged.is_empty() => vec![only.target.file_name().unwrap_or_default().to_string_lossy().into_owned()],
+        _ => vec![],
+    };
     if moving {
         shift(engine, plans, destination, log)?;
         for folder in merged {
@@ -335,7 +351,7 @@ pub fn run(engine: &Engine, sources: &[PathBuf], destination: &Path, moving: boo
     } else {
         copy(engine, &plans, destination, log)?;
     }
-    Ok(json!({"count": sources.len() - skipped, "skipped": skipped}))
+    Ok(json!({"count": sources.len() - skipped, "skipped": skipped, "names": names}))
 }
 
 #[cfg(test)]
@@ -452,5 +468,11 @@ mod tests {
         assert_eq!((after.len(), &*after["나/표.txt"], &*after["나/표 (1).txt"]), (3, "옛 표", "새 표"));
         desk.step("undo");
         assert_eq!(desk.look(), before);
+        // 옮긴 사이에 다른 프로그램이 원래 자리에 같은 이름으로 저장했다. 다 옮겨 온 파일을 복사하다 만 것으로 보고 지우면 안 된다.
+        let source = desk.root.join("가/표.txt");
+        let error = desk.carry(&items, |pairs| send(pairs, "없음").map(|()| fs::write(&source, "다른 프로그램이 저장한 표").unwrap())).unwrap_err();
+        assert!(error.contains("‘표 (1).txt’"), "{error}");
+        let after = desk.look();
+        assert_eq!((&*after["가/표.txt"], &*after["나/표.txt"], &*after["나/표 (1).txt"]), ("다른 프로그램이 저장한 표", "옛 표", "새 표"));
     }
 }

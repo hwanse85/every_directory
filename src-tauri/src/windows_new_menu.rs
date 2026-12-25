@@ -120,7 +120,8 @@ pub fn show(
                 created = names(&path)?.difference(&before).map(|name| path.join(name)).collect();
                 log.label = crate::undo::label(&created, "만들기");
                 for path in &created {
-                    log.add(crate::undo::Change::Created(path.clone()));
+                    let path = path.clone();
+                    log.add(if path.is_dir() { crate::undo::Change::Folder(path) } else { crate::undo::Change::Created(path) });
                 }
                 command.map(|_| serde_json::json!({}))
             });

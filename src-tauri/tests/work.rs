@@ -129,14 +129,14 @@ fn shows_a_file_once_when_connected_folders_overlap() {
 
 #[test]
 fn counts_newer_versions_beyond_the_list() {
-    let files: Vec<(String, u64)> = (1..=230).map(|number| (format!("일지_v{number}.txt"), 231 - number)).collect();
+    let files: Vec<(String, u64)> = (1..=230).map(|number| (format!("일지_rev{number}.txt"), 231 - number)).collect();
     let desk = Desk::new(&files.iter().map(|(name, _)| (name.as_str(), "일지")).collect::<Vec<_>>());
     for (name, days) in &files {
         desk.age(name, *days);
     }
-    let found = dispatch(&desk.engine, "versions", json!({"rootId":desk.id,"path":"일지_v10.txt"})).unwrap();
+    let found = dispatch(&desk.engine, "versions", json!({"rootId":desk.id,"path":"일지_rev10.txt"})).unwrap();
     assert_eq!((&found["total"], &found["newer"], found["entries"].as_array().unwrap().len()), (&json!(230), &json!(220), 200));
-    assert_eq!(found["entries"][0]["name"], "일지_v230.txt");
+    assert_eq!(found["entries"][0]["name"], "일지_rev230.txt");
 }
 
 // 폴더가 달라 이름이 겹치는 항목도 번호를 붙여 모두 압축한다.

@@ -119,3 +119,18 @@ fn moves_between_drives_and_back() {
     desk.run("move", &["자료"], extra).unwrap();
     assert!(tagged(&usb.join("자료/표.xlsx")) && !desk.root.join("자료").exists());
 }
+
+// 휴지통을 만들 수 없는 드라이브(맥에서 연 공유 폴더 등)에서도, 저장 창에서 ‘바꾸기’를 고른 파일은 새 내용으로 바뀐다.
+#[test]
+fn saving_over_a_file_works_without_a_trash() {
+    let drive = Drive::new();
+    fs::write(drive.point.join(".Trashes"), "휴지통 자리를 막은 파일").unwrap();
+    let desk = Desk::new(&[("메모.txt", "메모")]);
+    let target = drive.point.join("list.csv");
+    fs::write(&target, "옛 목록").unwrap();
+    let kept = every_directory_lib::trash::put(&desk.engine, &target);
+    assert!(kept.is_err(), "이 드라이브에는 휴지통이 없어야 한다: {kept:?}");
+    dispatch(&desk.engine, "saveExport", json!({"destination": target, "content": "새 목록"})).unwrap();
+    assert_eq!(files(&drive.point), BTreeMap::from([("list.csv".to_owned(), "새 목록".to_owned())]));
+    assert!(fs::read_dir(&drive.point).unwrap().flatten().all(|item| !item.file_name().to_string_lossy().starts_with(".ed-work")));
+}

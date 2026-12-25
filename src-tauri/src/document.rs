@@ -8,10 +8,19 @@ use crate::{
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, io::Read, path::Path};
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, HashSet},
+    io::Read,
+    path::Path,
+};
 
 // 압축을 푼 뒤에도 이 크기까지만 읽어 압축 폭탄과 지나치게 큰 문서를 막는다.
 pub const PART: u64 = 32 * 1024 * 1024;
+// 문서 하나에서 압축을 풀 바이트의 합과 살펴볼 기록의 수, 표 안에 표가 겹치는 깊이. 일부러 꾸민 파일에서 멈추지 않게 한다.
+pub const UNPACKED: u64 = 1024 * 1024 * 1024;
+const MAX_STEPS: usize = 20_000_000;
+const MAX_TABLES: usize = 64;
 // 표에서 읽는 최대 칸 수
 const MAX_COLUMNS: usize = 60;
 // 미리보기에 보낼 최대 글자 바이트와 표 하나의 최대 줄 수
@@ -22,6 +31,30 @@ const PASSWORD: &str = "암호가 걸린 문서라 내용을 보여 줄 수 없�
 const SECURED: &str = "문서 보안 프로그램으로 잠긴 파일로 보입니다. 회사 보안 프로그램에서 해제하거나 기본 앱으로 열어 주세요.";
 const DAMAGED: &str = "손상되었거나 아직 읽지 못하는 형식입니다. 기본 앱으로 열어 확인해 주세요.";
 const UNKNOWN: &str = "앱 안에서 볼 수 없는 형식입니다. 기본 앱으로 열어 주세요.";
+
+thread_local! {
+    // 이 스레드가 문서를 읽는 중인지
+    static READING: Cell<bool> = const { Cell::new(false) };
+}
+
+// 문서를 읽다가 예상하지 못한 내용에 걸려 멈춰도(panic) 그 문서만 읽지 못한 것으로 하고 앱은 계속 쓴다.
+pub fn guarded<T>(work: impl FnOnce() -> T) -> Result<T, String> {
+    READING.set(true);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+    READING.set(false);
+    result.map_err(|_| DAMAGED.into())
+}
+
+// 문서를 읽는 중이 아닐 때 난 오류(panic)는 잘못된 상태로 계속 돌지 않게 앱을 끝낸다.
+pub fn stop_on_other_panics() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        report(info);
+        if !READING.get() {
+            std::process::abort();
+        }
+    }));
+}
 
 // 문서 조각: 제목(시트·슬라이드 이름), 글, 표
 #[derive(Serialize, Debug, Clone, PartialEq)]
@@ -48,12 +81,19 @@ pub struct Writer {
     left: usize,
     // 표 하나에 담을 최대 줄 수
     rows: usize,
+    steps: usize,
     pub full: bool,
 }
 
 impl Writer {
     pub fn new(limit: usize, rows: usize) -> Self {
-        Self { blocks: vec![], text: String::new(), left: limit, rows, full: false }
+        Self { blocks: vec![], text: String::new(), left: limit, rows, steps: 0, full: false }
+    }
+
+    // 기록 하나를 살펴볼 때마다 센다. 같은 자리를 수없이 가리키는 파일이면 멈추라고 표시한다.
+    pub fn step(&mut self) {
+        self.steps += 1;
+        self.full |= self.steps > MAX_STEPS;
     }
 
     // 남은 양을 줄인다. 다 쓰면 멈추라고 표시한다.
@@ -162,7 +202,7 @@ pub fn entities(text: &str, out: &mut String) {
     while let Some(at) = rest.find('&') {
         out.push_str(&rest[..at]);
         let tail = &rest[at..];
-        let Some(end) = tail.find(';').filter(|e| *e <= 10) else {
+        let Some(end) = tail.bytes().take(11).position(|byte| byte == b';') else {
             out.push('&');
             rest = &tail[1..];
             continue;
@@ -227,9 +267,9 @@ fn attribute<'a>(attributes: &'a str, name: &str) -> Option<&'a str> {
     }
 }
 
-// 속성 값을 숫자로 읽는다.
+// 속성 값을 숫자로 읽는다. 터무니없이 큰 값은 없는 것으로 본다.
 fn number(attributes: &str, name: &str) -> Option<usize> {
-    attribute(attributes, name)?.trim().parse().ok()
+    attribute(attributes, name)?.trim().parse::<u32>().ok().map(|value| value as usize)
 }
 
 // 문단·표로 된 XML(docx·pptx·hwpx)과 표로 내보낸 HTML·엑셀 2003 XML에서 글과 표를 뽑는다.
@@ -285,7 +325,9 @@ fn markup(xml: &str, html: bool, out: &mut Writer) {
             "p" | "div" | "li" if !opens || single => put(&mut open, "\n"),
             "tbl" | "table" => {
                 if opens && !single {
-                    open.push(Open::default());
+                    if open.len() < MAX_TABLES {
+                        open.push(Open::default());
+                    }
                 } else if let Some(done) = open.pop() {
                     match open.last_mut() {
                         Some(outer) => {
@@ -350,18 +392,27 @@ fn markup(xml: &str, html: bool, out: &mut Writer) {
     });
 }
 
-type Archive = zip::ZipArchive<std::fs::File>;
+// 연 압축 문서와 앞으로 더 풀 수 있는 바이트
+struct Archive {
+    zip: zip::ZipArchive<std::fs::File>,
+    left: u64,
+}
 
 // 압축 안의 파일 하나를 limit 바이트까지 읽는다.
 fn part(archive: &mut Archive, name: &str, limit: u64) -> Option<Vec<u8>> {
-    let mut data = vec![];
-    archive.by_name(name).ok()?.take(limit).read_to_end(&mut data).ok()?;
+    let file = archive.zip.by_name(name).ok()?;
+    let limit = limit.min(archive.left);
+    // 크기를 미리 잡아야 늘릴 때마다 버린 메모리가 쌓이지 않는다.
+    let mut data = Vec::with_capacity(file.size().min(limit) as usize);
+    file.take(limit).read_to_end(&mut data).ok()?;
+    archive.left -= data.len() as u64;
     Some(data)
 }
 
 // 압축 안의 XML 하나를 글자로 읽는다.
 fn xml(archive: &mut Archive, name: &str) -> String {
-    part(archive, name, PART).map(|data| String::from_utf8_lossy(&data).into_owned()).unwrap_or_default()
+    let data = part(archive, name, PART).unwrap_or_default();
+    String::from_utf8(data).unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
 }
 
 // 관계 파일(_rels)에서 id → 대상 경로를 읽는다.
@@ -381,27 +432,28 @@ fn relations(archive: &mut Archive, name: &str, folder: &str) -> BTreeMap<String
 fn word(archive: &mut Archive, out: &mut Writer) {
     markup(&xml(archive, "word/document.xml"), false, out);
     out.end_text();
-    let mut names: Vec<String> = archive.file_names().filter(|name| ["word/header", "word/footer", "word/footnotes"].iter().any(|start| name.starts_with(start)) && name.ends_with(".xml")).map(str::to_owned).collect();
+    let mut names: Vec<String> = archive.zip.file_names().filter(|name| ["word/header", "word/footer", "word/footnotes"].iter().any(|start| name.starts_with(start)) && name.ends_with(".xml")).map(str::to_owned).collect();
     names.sort();
-    let mut seen: Vec<String> = vec![];
+    // 여러 구역에 되풀이해 적힌 줄은 한 번만 적는다.
+    let (mut lines, mut seen) = (vec![], HashSet::new());
     for name in names {
         let mut one = Writer::new(64 * 1024, PREVIEW_ROWS);
         markup(&xml(archive, &name), false, &mut one);
         for text in plain(&one.finish().blocks).lines().map(str::trim).filter(|line| !line.is_empty()) {
-            if !seen.iter().any(|old| old == text) {
-                seen.push(text.to_owned());
+            if seen.insert(text.to_owned()) {
+                lines.push(text.to_owned());
             }
         }
     }
-    if !seen.is_empty() {
+    if !lines.is_empty() {
         out.title("머리말·꼬리말·각주");
-        out.text(&seen.join("\n"));
+        out.text(&lines.join("\n"));
     }
 }
 
 // 순서를 적은 부분이 빠졌거나 깨진 문서에서 쓸 파일 번호 순서(slide1, slide2, …)
 fn numbered(archive: &Archive, start: &str) -> Vec<String> {
-    let mut names: Vec<String> = archive.file_names().filter(|name| name.starts_with(start) && name.ends_with(".xml")).map(str::to_owned).collect();
+    let mut names: Vec<String> = archive.zip.file_names().filter(|name| name.starts_with(start) && name.ends_with(".xml")).map(str::to_owned).collect();
     names.sort_by_key(|name| name[start.len()..name.len() - 4].parse::<u32>().unwrap_or(u32::MAX));
     names
 }
@@ -582,7 +634,8 @@ fn cell_formats(xml: &str) -> Vec<Format> {
                 if let (Some(id), Some(code)) = (number(attributes, "numFmtId"), attribute(attributes, "formatCode")) {
                     let mut text = String::new();
                     entities(code, &mut text);
-                    codes.insert(id, text);
+                    // 엑셀의 표시 형식은 255자까지다.
+                    codes.insert(id, text.chars().take(255).collect());
                 }
             }
             "cellXfs" => inside = opens,
@@ -698,8 +751,9 @@ fn cell_address(name: &str) -> Option<(usize, usize)> {
 
 // 압축 문서(docx·xlsx·pptx·hwpx)를 읽는다.
 fn zipped(path: &Path, out: &mut Writer, image: &mut Option<Vec<u8>>) -> Result<(), &'static str> {
-    let mut archive = std::fs::File::open(path).ok().and_then(|file| zip::ZipArchive::new(file).ok()).ok_or(DAMAGED)?;
-    let inside = |archive: &Archive, start: &str| archive.file_names().any(|name| name.starts_with(start));
+    let zip = std::fs::File::open(path).ok().and_then(|file| zip::ZipArchive::new(file).ok()).ok_or(DAMAGED)?;
+    let mut archive = Archive { zip, left: UNPACKED };
+    let inside = |archive: &Archive, start: &str| archive.zip.file_names().any(|name| name.starts_with(start));
     if inside(&archive, "word/") {
         word(&mut archive, out);
     } else if inside(&archive, "xl/") {
@@ -976,7 +1030,7 @@ pub fn editor(path: &Path) -> Option<String> {
 pub fn preview(engine: &Engine, location: &Location) -> Result<Value, String> {
     let path = engine.resolve(location)?;
     let extension = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-    let document = read(&path, &extension, PREVIEW_TEXT, PREVIEW_ROWS).map_err(|error| crate::operations::explain(error, &path, &path))?;
+    let document = guarded(|| read(&path, &extension, PREVIEW_TEXT, PREVIEW_ROWS))?.map_err(|error| crate::operations::explain(error, &path, &path))?;
     let image = document.image.as_deref().and_then(|data| Some(format!("data:image/{};base64,{}", image_type(data)?, STANDARD.encode(data))));
     Ok(json!({
         "blocks": document.blocks,

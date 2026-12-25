@@ -99,6 +99,8 @@
     search.focus();const stops=[];for(let n=0;n<4;n++){key(document.activeElement,'F10');stops.push(area());}
     verify('F10은 검색 조건 → 위쪽 도구 → 사이드바 → 탐색창 목록 순서로 이동',stops.join()==='.search-refinements,.app-header,.sidebar,.file-scroll');
     key(document.activeElement,'F10');verify('목록에서 F10은 그 탐색창의 정렬·보기 단추 줄로 이동',area()==='.file-action-bar');
+    // Shift+F10은 오른쪽 클릭 메뉴를 여는 키이므로 막거나 초점을 옮기지 않는다.
+    search.focus();verify('검색창의 Shift+F10은 운영체제의 메뉴 키로 남겨 둠',key(search,'F10',{shiftKey:true})&&document.activeElement===search);
     // 화면의 모든 조작에 닿는지 따라가 본다. 앱이 가로채지 않은 Tab은 화면에 놓인 순서대로 앞뒤 조작으로 간다.
     const controls=()=>[...document.querySelectorAll('button,a[href],input,select,textarea,[tabindex]')].filter(item=>!item.disabled&&item.tabIndex>=0&&!item.closest('[inert]')&&item.getClientRects().length&&getComputedStyle(item).visibility==='visible');
     const missed=keys=>{

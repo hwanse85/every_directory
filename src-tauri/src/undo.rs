@@ -1,12 +1,13 @@
 // 파일 작업 되돌리기와 다시 실행. 앱을 켜 둔 동안 이 앱에서 한 최근 작업만 기억한다.
 use crate::{
-    operations::{protect, relocate},
+    operations::{explain, protect, relocate},
     store::Engine,
     trash::{self, Kept},
+    visibility::system_file,
 };
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -23,6 +24,8 @@ pub enum Change {
     Moved(Vec<(PathBuf, PathBuf)>),
     // 새로 만들었다. 되돌리면 휴지통으로 보낸다.
     Created(PathBuf),
+    // 빈 폴더를 만들었다. 되돌리면 지우지만, 그 뒤에 넣은 것이 있으면 지우지 않는다.
+    Folder(PathBuf),
     // 휴지통으로 보냈다. 되돌리면 제자리에 꺼낸다.
     Trashed(Kept),
     // 비어 있는 폴더를 지웠다. 되돌리면 다시 만든다.
@@ -53,7 +56,7 @@ impl Log {
     pub(crate) fn touch(&mut self, change: &Change) {
         match change {
             Change::Moved(pairs) => self.touched.extend(pairs.iter().flat_map(|(from, to)| [from.clone(), to.clone()])),
-            Change::Created(path) | Change::Removed(path) => self.touched.push(path.clone()),
+            Change::Created(path) | Change::Folder(path) | Change::Removed(path) => self.touched.push(path.clone()),
             Change::Trashed(kept) => self.touched.push(kept.original.clone()),
         }
     }
@@ -141,34 +144,81 @@ fn revert(engine: &Engine, change: Change) -> Result<Change, Half> {
             }
         }
         // 비어 있는 폴더는 휴지통에 쌓지 않고 바로 지운다. 안에 무엇이든 있으면 지워지지 않는다.
-        Change::Created(path) if path.is_dir() && fs::remove_dir(path).is_ok() => Ok(Change::Removed(path.clone())),
-        Change::Created(path) => trash::put(engine, path).map(Change::Trashed),
+        Change::Created(path) | Change::Folder(path) if path.is_dir() && fs::remove_dir(path).is_ok() => Ok(Change::Removed(path.clone())),
+        Change::Created(path) | Change::Folder(path) => trash::put(engine, path).map(Change::Trashed),
         Change::Trashed(kept) => trash::restore(kept).map(|()| Change::Created(kept.original.clone())),
-        Change::Removed(path) => fs::create_dir_all(path).map(|()| Change::Created(path.clone())).map_err(|error| error.to_string()),
+        Change::Removed(path) => fs::create_dir_all(path).map(|()| Change::Folder(path.clone())).map_err(|error| explain(error, path, path)),
     };
     result.map_err(|error| Half { error, left: vec![change], done: vec![] })
 }
 
-// 되돌릴 파일이 이미 없어져 다시 시도해도 소용없는지 확인한다.
-fn gone(change: &Change) -> bool {
-    let missing = |path: &Path| fs::symlink_metadata(path).is_err();
+// 변화가 남긴 항목이 지금 있는 자리
+fn places(change: &Change) -> Vec<&Path> {
     match change {
-        Change::Moved(pairs) => pairs.iter().any(|(_, now)| missing(now)),
-        Change::Created(path) => missing(path),
-        Change::Trashed(kept) => missing(&kept.stored),
-        Change::Removed(_) => false,
+        Change::Moved(pairs) => pairs.iter().map(|(_, now)| now.as_path()).collect(),
+        Change::Created(path) | Change::Folder(path) => vec![path],
+        Change::Trashed(kept) => vec![&kept.stored],
+        Change::Removed(_) => vec![],
     }
 }
 
-// 마지막 작업을 되돌리거나(back) 되돌린 작업을 다시 실행한다. 중간에 실패하면 시작하기 전 상태로 돌린다.
-pub fn run(engine: &Engine, back: bool, log: &mut Log) -> Result<Value, String> {
-    let step = engine.history.lock().unwrap().list(back).pop();
-    let Step { label, mut changes } = step.ok_or(if back { "되돌릴 작업이 없습니다." } else { "다시 실행할 작업이 없습니다." })?;
+// 지금 되돌릴 수 있는지 살핀다. 그 뒤에 지워지거나 옮겨져 찾을 수 없는 자리를 돌려준다.
+fn check(engine: &Engine, changes: &[Change]) -> Result<HashSet<PathBuf>, String> {
+    let there = |path: &Path| fs::symlink_metadata(path).is_ok();
+    let known: HashSet<&Path> = changes.iter().flat_map(places).collect();
+    let missing: HashSet<PathBuf> = known.iter().filter(|path| !there(path)).map(|path| path.to_path_buf()).collect();
+    // 들어 있던 폴더까지 보이지 않으면 드라이브가 빠졌거나 네트워크가 끊긴 것일 수 있다. 다시 연결하면 되돌릴 수 있다.
+    if let Some(folder) = missing.iter().filter_map(|path| path.parent()).find(|folder| !there(folder)) {
+        return Err(format!("폴더를 찾을 수 없습니다: {}. 드라이브나 네트워크가 연결되어 있는지, 폴더 이름이 바뀌지 않았는지 확인해 주세요.", folder.display()));
+    }
+    // 만든 폴더에 그 뒤에 넣은 것이 있으면 함께 지우지 않는다.
+    for folder in changes.iter().filter_map(|change| if let Change::Folder(path) = change { Some(path) } else { None }) {
+        let mut items = fs::read_dir(folder).into_iter().flatten().flatten().map(|item| item.path());
+        if let Some(added) = items.find(|path| !known.contains(path.as_path()) && !path.file_name().is_some_and(|name| system_file(&name.to_string_lossy()))) {
+            let name = |path: &Path| path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            return Err(format!("폴더를 만든 뒤에 넣은 항목이 있습니다: {}/{}. 이 항목을 옮긴 뒤 다시 시도해 주세요.", name(folder), name(&added)));
+        }
+    }
     // 만든 폴더를 그 뒤에 연결했다면 지우지 않는다.
-    let created: Vec<PathBuf> = changes.iter().filter_map(|change| if let Change::Created(path) = change { Some(path.clone()) } else { None }).collect();
-    if let Err(error) = protect(engine, &created) {
-        engine.history.lock().unwrap().list(back).push(Step { label, changes });
-        return Err(error + SKIPPABLE);
+    let created: Vec<PathBuf> = changes.iter().filter_map(|change| if let Change::Created(path) | Change::Folder(path) = change { Some(path.clone()) } else { None }).collect();
+    protect(engine, &created).map(|()| missing)
+}
+
+// 찾을 수 없는 항목을 뺀 변화. 남는 것이 없으면 None이다.
+fn remaining(change: Change, missing: &HashSet<PathBuf>) -> Option<Change> {
+    if let Change::Moved(pairs) = change {
+        let pairs: Vec<_> = pairs.into_iter().filter(|(_, now)| !missing.contains(now)).collect();
+        return (!pairs.is_empty()).then_some(Change::Moved(pairs));
+    }
+    let gone = places(&change).iter().any(|path| missing.contains(*path));
+    (!gone).then_some(change)
+}
+
+// 마지막 작업을 되돌리거나(back) 되돌린 작업을 다시 실행한다. 중간에 실패하면 시작하기 전 상태로 돌린다.
+// 알림의 단추처럼 되돌릴 작업이 정해져 있으면 name으로 그 이름을 받아, 그사이 한 다른 작업은 되돌리지 않는다.
+pub fn run(engine: &Engine, back: bool, name: Option<&str>, log: &mut Log) -> Result<Value, String> {
+    let step = {
+        let mut history = engine.history.lock().unwrap();
+        let last = history.list(back).last().map(|step| step.label.as_str());
+        if name.is_some() && last.is_some() && name != last {
+            return Err("그 뒤에 다른 작업을 했습니다. 메인 창에서 차례대로 되돌려 주세요.".into());
+        }
+        history.list(back).pop()
+    };
+    let Step { label, changes } = step.ok_or(if back { "되돌릴 작업이 없습니다." } else { "다시 실행할 작업이 없습니다." })?;
+    let failed = format!("{label}: {} 못했습니다.", if back { "되돌리지" } else { "다시 실행하지" });
+    let missing = match check(engine, &changes) {
+        Ok(missing) => missing,
+        Err(error) => {
+            engine.history.lock().unwrap().list(back).push(Step { label, changes });
+            return Err(format!("{failed} {error}{SKIPPABLE}"));
+        }
+    };
+    // 그 뒤에 지워지거나 옮겨진 항목은 되돌릴 수 없으므로 빼고, 나머지는 되돌린다. 빠진 자리도 색인을 다시 읽는다.
+    log.touched.extend(missing.iter().cloned());
+    let mut changes: Vec<Change> = changes.into_iter().filter_map(|change| remaining(change, &missing)).collect();
+    if changes.is_empty() {
+        return Err(format!("{failed} 그 뒤에 파일이 옮겨지거나 지워져 되돌리기 목록에서 뺐습니다."));
     }
     let mut done = vec![];
     while let Some(change) = changes.pop() {
@@ -188,12 +238,8 @@ pub fn run(engine: &Engine, back: bool, log: &mut Log) -> Result<Value, String> 
                     again.iter().for_each(|change| log.touch(change));
                     changes.extend(again);
                 }
-                let action = if back { "되돌리지" } else { "다시 실행하지" };
-                if changes.iter().any(gone) {
-                    return Err(format!("{label}: {action} 못했습니다. 그 뒤에 파일이 옮겨지거나 지워져 되돌리기 목록에서 뺐습니다. ({error})"));
-                }
-                engine.history.lock().unwrap().list(back).push(Step { label: label.clone(), changes });
-                return Err(format!("{label}: {action} 못했습니다. {error}{SKIPPABLE}"));
+                engine.history.lock().unwrap().list(back).push(Step { label, changes });
+                return Err(format!("{failed} {error}{SKIPPABLE}"));
             }
         }
     }
@@ -202,7 +248,7 @@ pub fn run(engine: &Engine, back: bool, log: &mut Log) -> Result<Value, String> 
     if !done.is_empty() {
         engine.history.lock().unwrap().list(!back).push(Step { label: label.clone(), changes: done });
     }
-    Ok(json!({"count": 1, "label": label}))
+    Ok(json!({"count": 1, "label": label, "missing": missing.len()}))
 }
 
 // 원래 자리에 다른 파일이 생기는 등으로 막힌 작업을 목록에서 빼, 그 앞의 작업을 되돌릴 수 있게 한다. 파일은 바꾸지 않는다.

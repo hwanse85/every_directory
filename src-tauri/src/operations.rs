@@ -154,9 +154,19 @@ pub(crate) fn explain(error: std::io::Error, source: &Path, target: &Path) -> St
         _ => format!("{name}: {error}"),
     }
 }
-// 기존 파일을 덮어쓰지 않고 옮긴다.
+// 기존 파일을 덮어쓰지 않고 옮긴다. Windows에서는 백신이 막 만든 파일을 검사하느라 잠깐 잡고 있을 수 있어, 조금 기다려 다시 해 본다.
 pub(crate) fn move_unused(source: &Path, target: &Path) -> Result<(), String> {
-    rename_new(source, target).map_err(|error| explain(error, source, target))
+    let waits: &[u64] = if cfg!(windows) { &[50, 100, 200, 400] } else { &[] };
+    let mut result = rename_new(source, target);
+    for wait in waits {
+        // 5: 접근 거부, 32·33: 다른 프로그램이 열고 있음
+        if !matches!(&result, Err(error) if matches!(error.raw_os_error(), Some(5 | 32 | 33))) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(*wait));
+        result = rename_new(source, target);
+    }
+    result.map_err(|error| explain(error, source, target))
 }
 // 운영체제 함수에 넘길 경로
 #[cfg(target_os = "macos")]
@@ -275,7 +285,7 @@ pub fn perform(engine: &Arc<Engine>, work: impl FnOnce(&mut Log) -> Result<Value
         engine.history.lock().unwrap().record(log.label.clone(), log.changes);
     }
     // 일부만 끝나고 멈췄으면 끝난 부분을 되돌릴 수 있다고 함께 알린다.
-    let mut result = result.map_err(|error| if undoable { format!("{error} · 먼저 끝난 항목은 실행 취소로 되돌릴 수 있습니다.") } else { error })?;
+    let mut result = result.map_err(crate::file_clipboard::plain_error).map_err(|error| if undoable { format!("{error} · 먼저 끝난 항목은 실행 취소로 되돌릴 수 있습니다.") } else { error })?;
     refreshed?;
     if let Some(object) = result.as_object_mut() {
         // 화면은 이 이름이 있을 때 ‘실행 취소’ 버튼을 보여 준다.
@@ -506,8 +516,8 @@ fn make_folders(destination: &Path, names: &[String], log: &mut Log) -> Result<V
     }
     let mut created = vec![];
     let result = paths.iter().filter(|path| !path.is_dir()).try_for_each(|path| {
-        fs::create_dir(path).map_err(|error| format!("{}: {error}", path.file_name().unwrap().to_string_lossy()))?;
-        log.add(Change::Created(path.clone()));
+        fs::create_dir(path).map_err(|error| explain(error, path, path))?;
+        log.add(Change::Folder(path.clone()));
         created.push(path.clone());
         Ok::<_, String>(())
     });
@@ -552,7 +562,8 @@ pub(crate) fn relocate(pairs: &[(PathBuf, PathBuf)]) -> Result<(), Stuck> {
             },
         });
         if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            // 되돌릴 때 원래 폴더가 없어졌으면 다시 만든다.
+            fs::create_dir_all(parent).map_err(|error| format!("원래 폴더를 만들지 못했습니다: {}. 드라이브나 네트워크가 연결되어 있는지 확인해 주세요. ({error})", parent.display()))?;
         }
     }
     // 옮길 차례: (항목 번호, 옮길 자리)
@@ -1105,7 +1116,7 @@ pub fn operate(engine: &Arc<Engine>, request: Operation) -> Result<Value, String
 fn change(engine: &Engine, request: &Operation, log: &mut Log) -> Result<Value, String> {
     let action = request.action.as_str();
     if ["undo", "redo"].contains(&action) {
-        return undo::run(engine, action == "undo", log);
+        return undo::run(engine, action == "undo", request.name.as_deref(), log);
     }
     if ["skipUndo", "skipRedo"].contains(&action) {
         return undo::skip(engine, action == "skipUndo");
@@ -1216,11 +1227,11 @@ fn change(engine: &Engine, request: &Operation, log: &mut Log) -> Result<Value, 
     let mut result = json!({"count":sources.len().max(1)});
     let kind = match action {
         "mkdir" => {
-            fs::create_dir(&target).map_err(|e| e.to_string())?;
+            fs::create_dir(&target).map_err(|error| explain(error, &target, &target))?;
             "폴더 만들기"
         }
         "mkfile" => {
-            OpenOptions::new().write(true).create_new(true).open(&target).map_err(|e| e.to_string())?;
+            OpenOptions::new().write(true).create_new(true).open(&target).map_err(|error| explain(error, &target, &target))?;
             "파일 만들기"
         }
         "resizeImages" => {
@@ -1246,7 +1257,7 @@ fn change(engine: &Engine, request: &Operation, log: &mut Log) -> Result<Value, 
         }
     };
     log.label = undo::label(std::slice::from_ref(&target), kind);
-    log.add(Change::Created(target));
+    log.add(if action == "mkdir" { Change::Folder(target) } else { Change::Created(target) });
     Ok(result)
 }
 

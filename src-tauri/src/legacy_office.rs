@@ -53,7 +53,8 @@ pub fn word(ole: &Ole, out: &mut Writer) -> Option<()> {
     let mut clean = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
-            '\u{13}' => hidden.push(true),
+            // 필드 안의 필드는 스무 겹까지다.
+            '\u{13}' if hidden.len() < 64 => hidden.push(true),
             '\u{14}' => {
                 if let Some(last) = hidden.last_mut() {
                     *last = false;
@@ -140,12 +141,16 @@ fn packed(value: u32) -> f64 {
 // 엑셀 97~2003: 시트마다 칸 값을 모아 표로 만든다. 암호가 걸려 있으면 None이다.
 pub fn excel(ole: &Ole, out: &mut Writer) -> Option<()> {
     let data = ole.stream("Workbook", PART as usize * 2).or_else(|| ole.stream("Book", PART as usize * 2))?;
-    let (mut names, mut shared, mut formats, mut styles): (Vec<(usize, String)>, Vec<String>, HashMap<u16, String>, Vec<u16>) = Default::default();
+    let (mut names, mut shared, mut formats, mut styles): (Vec<String>, Vec<String>, HashMap<u16, String>, Vec<u16>) = Default::default();
+    // 시트가 시작하는 자리 → 시트 순번
+    let mut starts: HashMap<usize, usize> = HashMap::new();
     let (mut modern, mut from_1904) = (true, false);
     let mut tables: BTreeMap<usize, Table> = BTreeMap::new();
     let (mut sheet, mut waiting) = (usize::MAX, None);
+    // 모은 칸 글자의 크기. 긴 글 하나를 수많은 칸이 함께 쓸 수 있어 한도를 둔다.
+    let mut filled = 0;
     let mut at = 0;
-    while at + 4 <= data.len() {
+    while at + 4 <= data.len() && filled < PART as usize {
         let place = at;
         let (kind, size) = (u16_at(&data, at), u16_at(&data, at + 2) as usize);
         let body = data.get(at + 4..(at + 4 + size).min(data.len())).unwrap_or(&[]);
@@ -157,6 +162,7 @@ pub fn excel(ole: &Ole, out: &mut Writer) -> Option<()> {
         let cell = (u16_at(body, 0) as usize, u16_at(body, 2) as usize);
         let mut put = |cell: (usize, usize), text: String| {
             if sheet != usize::MAX && !text.is_empty() {
+                filled += text.len();
                 tables.entry(sheet).or_default().cells.insert(cell, text);
             }
         };
@@ -165,18 +171,20 @@ pub fn excel(ole: &Ole, out: &mut Writer) -> Option<()> {
             // 시트의 시작
             0x0809 | 0x0409 | 0x0209 => {
                 modern = kind == 0x0809 && u16_at(body, 0) >= 0x0600;
-                sheet = names.iter().position(|(start, _)| *start == place).unwrap_or(usize::MAX);
+                sheet = starts.get(&place).copied().unwrap_or(usize::MAX);
             }
             0x85 => {
                 let mut name = short_text(body.get(6..).unwrap_or(&[]), false, modern);
                 if body.get(4).is_some_and(|state| state & 3 != 0) {
                     name.push_str(" (숨긴 시트)");
                 }
-                names.push((u32_at(body, 0) as usize, name));
+                starts.entry(u32_at(body, 0) as usize).or_insert(names.len());
+                names.push(name);
             }
             0x22 => from_1904 = u16_at(body, 0) == 1,
             0x041e | 0x1e => {
-                formats.insert(u16_at(body, 0), short_text(body.get(2..).unwrap_or(&[]), modern, modern));
+                // 엑셀의 표시 형식은 255자까지다.
+                formats.insert(u16_at(body, 0), short_text(body.get(2..).unwrap_or(&[]), modern, modern).chars().take(255).collect());
             }
             0xe0 => styles.push(u16_at(body, 2)),
             // 공유 글자: 이어지는 기록까지 한꺼번에 읽는다.
@@ -227,7 +235,7 @@ pub fn excel(ole: &Ole, out: &mut Writer) -> Option<()> {
         if out.full {
             break;
         }
-        out.title(&names[sheet].1);
+        out.title(&names[sheet]);
         out.table(table);
     }
     Some(())
@@ -243,6 +251,7 @@ fn record(data: &[u8], at: usize) -> Option<(u16, u16, &[u8])> {
 fn texts(data: &[u8], depth: usize, out: &mut Writer) {
     let mut at = 0;
     while let Some((head, kind, body)) = record(data, at) {
+        out.step();
         match kind {
             // 글자 기록: 2바이트 글자(4000)와 1바이트 글자(4008)
             4000 => {
@@ -280,10 +289,11 @@ pub fn slides(ole: &Ole, out: &mut Writer) -> Option<()> {
         let Some((_, 4085, body)) = record(&data, edit) else { break };
         if let Some((_, 6002, list)) = record(&data, u32_at(body, 12) as usize) {
             let mut at = 0;
-            while at + 4 <= list.len() {
+            while at + 4 <= list.len() && !out.full {
                 let head = u32_at(list, at);
                 at += 4;
                 for index in 0..head >> 20 {
+                    out.step();
                     places.entry((head & 0xf_ffff) + index).or_insert(u32_at(list, at) as usize);
                     at += 4;
                 }
@@ -327,7 +337,7 @@ pub fn rich_text(data: &[u8]) -> String {
             out.push_str(&crate::content::decode(&std::mem::take(&mut bytes)));
         }
         match c {
-            b'{' => groups.push(*groups.last().unwrap_or(&(false, 1))),
+            b'{' if groups.len() < 100_000 => groups.push(*groups.last().unwrap_or(&(false, 1))),
             b'}' => {
                 if groups.len() > 1 {
                     groups.pop();

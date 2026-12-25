@@ -72,6 +72,8 @@ const LONGEST: Duration = Duration::from_secs(1);
 struct Startup {
     roots: bool,
     index: Option<Result<(), String>>,
+    // 연결 폴더 목록이 손상되어 처음 상태로 시작했을 때 화면에 알릴 말
+    notice: Option<String>,
 }
 
 // 파일 엔진과 진행 상태를 데스크톱 명령 사이에서 공유한다.
@@ -258,13 +260,18 @@ impl Engine {
     // 저장 파일을 읽어 색인을 되살린다. 색인 파일이 망가져 다시 색인해야 하면 true를 돌려준다.
     fn restore(self: &Arc<Self>) -> Result<bool, String> {
         index_file::remove_leftovers(&self.data);
-        let listed = index_file::listed_roots(&self.data);
+        let mut listed = index_file::listed_roots(&self.data);
+        let legacy = if listed.is_none() { index_file::legacy_roots(&self.data) } else { None };
+        if listed.is_none() && legacy.is_none() {
+            let notice = index_file::repair(&self.data);
+            self.startup.lock().unwrap().notice = notice;
+            listed = index_file::listed_roots(&self.data);
+        }
         let current = listed.is_some();
         // 항목을 읽기 전에 연결 폴더부터 알려 탐색창을 바로 쓰게 한다.
-        if let Some(roots) = listed.or_else(|| index_file::legacy_roots(&self.data)) {
+        if let Some(roots) = listed.or(legacy) {
             self.open_roots(roots);
         }
-        // 이전 형식이나 망가진 연결 폴더 목록은 고치지 않고 오류로 알린다(사용자 설정을 잃지 않게).
         let read = if current { index_file::read(&self.data) } else { index_file::read_legacy(&self.data) };
         let joined = read.and_then(|saved| {
             let (journal, changes) = Journal::load(&self.data, &saved.generation, saved.sequence)?;
@@ -273,7 +280,7 @@ impl Engine {
         let (tables, journal, changes) = match joined {
             Ok(joined) => joined,
             Err(_) if current => return Ok(true),
-            Err(error) => return Err(error),
+            Err(error) => return Err(format!("저장된 색인을 읽지 못했습니다. 앱 데이터 폴더의 index.json을 확인해 주세요. ({error})")),
         };
         if !self.startup.lock().unwrap().roots {
             self.open_roots(tables.iter().map(|table| table.root.clone()).collect());
@@ -346,7 +353,7 @@ impl Engine {
         let error = startup.index.as_ref().and_then(|result| result.as_ref().err());
         let history = self.history.lock().unwrap();
         let (undo, redo) = history.labels();
-        json!({"ready":ready,"undo":undo,"redo":redo,"startupError":error,"startupElapsedMs":self.startup_elapsed_ms.load(Ordering::Relaxed),
+        json!({"ready":ready,"undo":undo,"redo":redo,"startupError":error,"startupNotice":startup.notice,"startupElapsedMs":self.startup_elapsed_ms.load(Ordering::Relaxed),
         "instanceId":self.instance,"roots":self.roots(),"version":self.store.lock().unwrap().version,
         "scanning":self.busy.load(Ordering::SeqCst)>0,"progress":self.progress.lock().unwrap().clone(),"runtime":"tauri"})
     }
@@ -512,6 +519,7 @@ impl Engine {
         let result = self.scan_folder(payload);
         self.busy.fetch_sub(1, Ordering::SeqCst);
         self.clear_progress();
+        crate::content::retry_now(self);
         result
     }
     // 폴더를 처음부터 읽어 색인을 만들고, 다 읽은 결과만 반영한다.
@@ -1156,16 +1164,53 @@ mod startup_tests {
     }
 
     #[test]
-    fn broken_folder_list_is_preserved_and_reported() {
+    fn broken_folder_list_is_restored_from_the_index_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let files = temp.path().join("files");
+        fs::create_dir_all(files.join("제외")).unwrap();
+        fs::write(files.join("보고서.txt"), "1").unwrap();
+        let data = temp.path().join("data");
+        let id = Engine::new(data.clone()).unwrap().scan(&json!({"absolutePath": files, "excludedPaths": ["제외"]})).unwrap().id;
+        let list = data.join("index.json");
+        for broken in [Some(""), Some("{incomplete"), Some(r#"{"format":1}"#), None] {
+            match broken {
+                Some(text) => fs::write(&list, text).unwrap(),
+                None => fs::remove_file(&list).unwrap(),
+            }
+            let engine = Engine::new(data.clone()).unwrap();
+            let roots = engine.roots();
+            assert_eq!((roots.len(), &roots[0].id, &roots[0].excluded_paths[..]), (1, &id, &["제외".to_string()][..]), "{broken:?}");
+            assert_eq!(engine.store.lock().unwrap().index.len(), 1);
+            assert!(engine.status()["startupNotice"].is_null());
+            assert_eq!(index_file::listed_roots(&data).unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn app_starts_empty_when_the_list_and_the_index_are_both_broken() {
         let temp = tempfile::tempdir().unwrap();
         let data = temp.path().join("data");
         fs::create_dir(&data).unwrap();
         fs::write(data.join("index.json"), "{incomplete").unwrap();
+        fs::write(data.join(index_file::FILE), "broken").unwrap();
         let engine = Engine::start(data.clone(), false).unwrap();
+        engine.wait_ready().unwrap();
+        // 손상된 파일은 남겨 두고 이유를 알리며, 폴더를 다시 연결해 쓸 수 있다.
+        assert!(engine.status()["startupNotice"].as_str().unwrap().contains("index-damaged.json"));
+        assert_eq!(fs::read_to_string(data.join("index-damaged.json")).unwrap(), "{incomplete");
+        crate::dispatch(&engine, "scan", json!({"absolutePath": temp.path().canonicalize().unwrap()})).unwrap();
+        assert_eq!(Engine::new(data).unwrap().roots().len(), 1);
+    }
+
+    #[test]
+    fn a_list_saved_by_a_newer_version_is_left_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let list = temp.path().join("index.json");
+        fs::write(&list, r#"{"format":2,"folders":[]}"#).unwrap();
+        let engine = Engine::start(temp.path().to_path_buf(), false).unwrap();
         assert!(engine.wait_ready().is_err());
-        assert!(engine.status()["startupError"].is_string());
-        assert!(crate::dispatch(&engine, "scan", json!({"absolutePath": temp.path()})).is_err());
-        assert_eq!(fs::read_to_string(data.join("index.json")).unwrap(), "{incomplete");
+        assert!(engine.status()["startupError"].as_str().unwrap().contains("index.json"));
+        assert_eq!(fs::read_to_string(list).unwrap(), r#"{"format":2,"folders":[]}"#);
     }
 
     #[test]

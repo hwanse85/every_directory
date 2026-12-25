@@ -61,7 +61,7 @@ export function Versions({ client, entry, roots, onOpen, onPreview, onReveal, on
           <div className="versions-lists">
             <ul className="picked-files" aria-label="같은 문서의 버전">{found.entries.filter(nearby).map(row)}</ul>
             {similar.length > 0 && <>
-              <h3 id="versions-similar">이름이 비슷한 다른 파일 <small>뒤에 다른 말이 더 붙어 있습니다 · 최근 것부터 최대 10개</small></h3>
+              <h3 id="versions-similar">이름이 비슷한 다른 파일 <small>날짜나 차수가 다르거나 뒤에 다른 말이 더 붙어 있습니다 · 최근 것부터 최대 10개</small></h3>
               <ul className="picked-files" aria-labelledby="versions-similar">{similar.map(row)}</ul>
             </>}
           </div>

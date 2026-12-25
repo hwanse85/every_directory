@@ -2,7 +2,7 @@
 // 폴더 경로는 폴더 표에 한 번만 두고, 항목은 폴더 번호와 이름만 갖는다. 화면에 보낼 때만 Entry로 펼친다.
 use crate::{
     model::{Entry, Root},
-    search::normalize,
+    search::{normalize, split_consonants},
     visibility,
 };
 use std::{
@@ -33,10 +33,8 @@ fn letter_bit(c: char) -> u64 {
         'a'..='z' => 1 << (code - 'a' as u32),
         '0'..='9' => 1 << (26 + code - '0' as u32),
         '가'..='힣' => 1 << (36 + (code - 0xac00) / 588),
-        'ㄱ'..='ㅎ' => match INITIALS.chars().position(|initial| initial == c) {
-            Some(index) => 1 << (36 + index),
-            None => 1 << (55 + code % 9),
-        },
+        // 겹자음(ㄳ 등)은 두 초성(ㄱㅅ)으로 나눠 찾으므로 두 칸에 표시한다.
+        'ㄱ'..='ㅎ' => split_consonants(&c.to_string()).chars().filter_map(|c| INITIALS.chars().position(|initial| initial == c)).fold(0, |bits, index| bits | 1 << (36 + index)),
         _ => 1 << (55 + code % 9),
     }
 }
@@ -453,6 +451,7 @@ mod tests {
             assert_eq!(letters(name) & letters(word), letters(word), "{name} {word}");
         }
         assert_eq!(letters("ㅂㄱㅅ") & letters("보고서"), letters("ㅂㄱㅅ"));
+        assert_eq!((letters("ㄳ"), letters("ㅄ")), (letters("ㄱㅅ"), letters("ㅂㅅ")));
         assert_ne!(letters("회의록") & letters("ㅂ"), letters("ㅂ"));
     }
 
