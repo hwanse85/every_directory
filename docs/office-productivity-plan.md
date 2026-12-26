@@ -128,3 +128,109 @@
 - 화면: 실제 앱(WKWebView·WebView2)에서 도는 E2E. 새 기능은 `undo`·`documents`·`find`·`work`·`company` 스위트로 나눈다.
 - Windows 전용 기능(셸 메뉴·휴지통 되돌리기)은 GitHub Actions의 Windows에서 검증한다.
 - 채점은 구현한 쪽의 판단과 별도로, 코드와 시험 결과만 보고 한 번 더 한다.
+
+## 7. 결과
+
+2026-12-26 · 소스 `615ac4e`(0.13.0 이후, 브랜치 `feature/office-productivity`)
+
+- 점수는 **9.75 / 10**이다. 5절의 항목과 기준값은 바꾸지 않았다.
+- 점수는 구현한 쪽이 아니라 두 검토자가 코드, 시험, 직접 잰 값만 보고 매겼다. A·B·E와 C·D·F·G로 나누고, H는 시험 결과를 그대로 썼다.
+- 점수는 커밋 `defb42f`를 검토한 값이다. 그 검토에서 나온 결함 9개는 `615ac4e`에서 고쳤고 시험과 E2E는 통과했지만, **고친 뒤 검토자가 다시 확인하지는 않았다.** 그래서 D2의 점수도 올리지 않았다.
+
+### 점수와 근거
+
+| 번호 | 점수 | 근거 |
+|---|---|---|
+| **A 찾기** | **2.25** | |
+| A1 | 0.25 | 30만 항목 검색 시간(아래 측정값), `index_cost` |
+| A2 | 0.25 | `find.rs` `best_matches_come_first_and_newer_files_win_ties`, `literal_matches_come_before_initials` |
+| A3 | 0.25 | `find.rs` `searches_only_inside_the_chosen_folder` |
+| A4 | 0.25 | `find.rs` `narrows_by_modified_time_and_shows_recent_documents_without_a_query`, `find` 스위트 |
+| A5 | 0.25 | `find.rs` `finds_document_numbers_typed_without_separators` |
+| A6 | 0.25 | `search` 스위트, `content.rs`·`pdf_text.rs` 단위 시험 |
+| A7 | 0.25 | `documents.rs` `reads_legacy_office_files` |
+| A8 | 0.25 | `find.rs` `finds_words_inside_documents_and_shows_the_sentence`, `find` 스위트 |
+| A9 | 0.25 | `find` 스위트(최근 문서) |
+| **B 확인** | **0.875** | |
+| B1 | 0.25 | `documents.rs` `reads_hangul_text_tables_and_first_page`, `documents` 스위트 |
+| B2 | 0.25 | `documents.rs` `reads_word_and_hangul_xml`, `reads_tables_on_slides` |
+| B3 | 0.25 | `quick`·`documents` 스위트 |
+| B4 | 0.125 | `documents.rs` `explains_why_a_document_cannot_be_read`, `finds_who_is_editing`. macOS에서 한글 문서를 편집 중인 사람은 알 수 없다 |
+| **C 안전** | **1.5** | |
+| C1·C2 | 0.5 | `undo.rs` `every_operation_can_be_undone_and_redone`, `undo` 스위트 |
+| C3 | 0.25 | `undo` 스위트(앱 휴지통·운영체제 휴지통) |
+| C4 | 0.25 | `undo`·`quick` 스위트 |
+| C5 | 0.25 | `undo.rs` `asks_about_conflicts_and_follows_each_choice`, `quick` 스위트 |
+| C6 | 0.25 | `safety.rs`, `transfer.rs`·`undo.rs`의 실패 시험, Windows 두 드라이브 시험 |
+| **D 업무 흐름** | **1.625** | |
+| D1 | 0.25 | `work.rs` `collects_files_from_several_folders`, `work` 스위트 |
+| D2 | 0.125 | `work.rs` `gathers_versions_newest_first`, `unsure_files_are_shown_from_both_sides`, `versions.rs` 단위 시험, 아래 이름 표본 |
+| D3 | 0.25 | `work.rs` `duplicates_as_the_next_version`, `versions.rs` 단위 시험 |
+| D4 | 0.25 | `work.rs` `pasted_content_becomes_a_new_file`, `work` 스위트(그림의 화소까지 비교) |
+| D5·D6 | 0.5 | `work.rs` `makes_many_folders_at_once`, `renames_from_a_list` |
+| D7 | 0.25 | `work` 스위트 |
+| **E 속도·메모리** | **1.25** | 아래 측정값 |
+| **F 회사 환경** | **1.0** | |
+| F1 | 0.25 | Windows `windows` 스위트 |
+| F2 | 0.25 | `company` 스위트 |
+| F3 | 0.25 | `defaults.rs`, `company.rs`, `company` 스위트 |
+| F4 | 0.25 | `offline.test.ts`, `privacy.test.ts` |
+| **G 배우기** | **0.5** | `help.test.ts`, 스위트마다 이름표 검사 |
+| **H 검증** | **0.75** | Rust macOS 212·Windows 221개·화면 단위 시험 110개, macOS 22묶음(검사 628개, 두 번에 나눠 통과), Windows 25묶음(검사 664개) |
+
+### 측정값(30만 항목)
+
+| 항목 | 기준 | 0.13.0 | 지금(M3 Max) | 지금(Windows CI) |
+|---|---|---|---|---|
+| 가장 느린 검색(연산자 포함) | 100ms | 11ms(초성·일반) | 23.6ms | 37.8ms |
+| 메모리 | 200MB | 655MB | 94MB | 53MB |
+| 색인 복원 | 1초 | 4.2초 | 0.15초 | 0.26초 |
+| 파일 1개 변경 반영 | 10ms | 53~67ms | 최대 0.4ms | 최대 5.4ms |
+| 색인 파일 | 항목당 150바이트 | 항목당 427바이트 | 57바이트 | 57바이트 |
+
+- M3 Max 값은 다른 작업이 함께 도는 상태에서 쟀다. Windows CI는 GitHub Actions의 Windows 실행기다. 측정 도구는 `src-tauri/examples/index_cost.rs`다.
+- 본문 찾기를 켜면 메모리가 최대 256MB 더 든다. 본문 251MB(문서 3,914개)에서 가장 느린 찾기는 139ms(M3 Max), 80ms(Windows CI)다.
+
+### 이름 표본으로 본 버전 모으기(D2)
+
+- 저장소를 보지 않은 쪽이 지은 이름이다. 한 파일을 골랐을 때 나머지 파일이 어디에 보이는지를 셌다.
+- 첫 측정 뒤 검토에서 나온 결함(다른 부서의 회신을 최신 버전으로 알림)을 고치느라 규칙을 한 번 더 바꿨다. 아래는 바꾼 규칙으로 다시 잰 값이라, 처음 보는 이름으로 잰 값보다 좋게 나왔을 수 있다.
+
+| 표본 | 버전으로 묶음 | ‘이름이 비슷한 다른 파일’에 보임 | 보이지 않음 |
+|---|---|---|---|
+| 표본 1 · 같은 문서(444건) | 372(84%) | 72(16%) | 0 |
+| 표본 1 · 다른 문서(300건) | 8(3%) | 248(83%) | 44(15%) |
+| 표본 2 · 같은 문서(216건) | 150(69%) | 66(31%) | 0 |
+| 표본 2 · 다른 문서(60건) | 0 | 56(93%) | 4(7%) |
+
+- 같은 문서를 놓치더라도 모두 비슷한 파일 목록에는 보인다. 다른 문서를 최신 버전이라고 단정하지 않는 쪽을 골랐다.
+
+## 8. 남은 과제
+
+### 먼저 확인할 것
+
+| 순서 | 할 일 | 까닭 |
+|---|---|---|
+| 1 | 실제 Windows 업무용 PC에서 써 보기 | 지금까지의 Windows 검증은 GitHub Actions에서만 했다. 문서 보안·백신이 깔린 PC와 느린 노트북에서는 확인하지 못했다 |
+| 2 | 실제 공유 폴더(네트워크 드라이브)에서 이동·바꾸기·삭제 | 시험은 디스크 이미지와 같은 PC의 공유로만 했다. macOS에서 연결하지 않은 공유 폴더로 옮기면 양쪽에 파일이 남고 오류가 날 수 있다(코드로만 확인) |
+| 3 | 다른 PC에서 연 문서의 편집자 표시, 한컴오피스가 직접 만든 hwpx, 드라이브 사이 이동 중 [취소] | 실제 환경이 없어 시험하지 못했다 |
+| 4 | `615ac4e`에서 고친 9개의 독립 재확인 | 버전 모으기(D2)와 되돌리기(C)가 대상이다 |
+
+### 개선할 것
+
+| 우선순위 | 내용 | 지금 상태 |
+|---|---|---|
+| 높음 | 이동 중 앱이나 PC가 꺼졌을 때의 복구 | 대상 폴더의 숨은 `.ed-work-` 폴더에 파일이 남는다. 앱이 알려 주거나 되돌리지 않는다 |
+| 높음 | 버전 모으기의 판단 근거 늘리기 | 이름만 본다. 본문이 얼마나 같은지를 함께 보면 `_1`·`_추가` 같은 애매한 이름도 가를 수 있다 |
+| 중간 | 앱을 껐다 켜도 되돌리기 | 켜 둔 동안의 최근 50개 작업만 되돌린다 |
+| 중간 | macOS에서 한글 문서를 편집 중인 사람(B4) | 한글은 macOS에 편집자 이름을 남기지 않아 오피스·LibreOffice 문서만 알 수 있다 |
+| 중간 | 비슷한 이름이 수만 개일 때 버전 보기 시간 | 검색은 기다리지 않게 했지만, 창이 뜨기까지 바쁜 PC에서 1~2초 걸린다 |
+| 낮음 | 본문 찾기의 한도 | 파일마다 20MB, 글 64KB, 표 50,000줄까지다. 무거운 도형이 많은 1,300쪽 PDF는 뒤쪽을 다 읽지 못한다 |
+| 낮음 | 간헐 실패하는 `grid` E2E | 제품 결함은 찾지 못했고 시험은 보강하지 않았다 |
+
+### 추가를 검토할 것
+
+- 메일 파일(`.msg`·`.eml`) 미리보기
+- 버전끼리 글 비교
+- 미리보기에서 검색어 강조와 이전·다음 파일 이동
+- 사용 제한만 걸린 PDF의 본문 읽기
