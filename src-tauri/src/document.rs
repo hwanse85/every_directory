@@ -78,7 +78,7 @@ pub struct Document {
 pub struct Writer {
     blocks: Vec<Block>,
     text: String,
-    left: usize,
+    pub left: usize,
     // 표 하나에 담을 최대 줄 수
     rows: usize,
     steps: usize,
@@ -728,7 +728,8 @@ fn sheet(xml: &str, shared: &[String], formats: &[Format], from_1904: bool, out:
                     "" | "n" => value.trim().parse().map(|n| show_number(n, formats.get(style).copied().unwrap_or(Format::General), from_1904)).unwrap_or_default(),
                     _ => value.clone(),
                 };
-                if !shown.is_empty() {
+                // 공백만 든 칸은 빈칸이다. 줄 수에도 넣지 않아 그 뒤의 글까지 읽는다.
+                if !shown.trim().is_empty() {
                     size += shown.len();
                     table.cells.insert(at, shown);
                 }

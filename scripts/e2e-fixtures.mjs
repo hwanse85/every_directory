@@ -232,6 +232,8 @@ export async function prepare(root, suite) {
     await write("업무/계약/주간보고_2026-03-02.txt", 9);
     await write("업무/보고/용역 계약서_진짜최종.txt", 2, "계약 최종");
     await write("업무/보고/용역 계약서_홍길동.txt", 1, "다른 사람 계약");
+    await write("업무/보고/운영계획_2026-03-02.txt", 8);
+    await write("업무/보고/운영계획_2026-04-06.txt", 4);
     await write("도면/배관도.txt", 5);
     await write("모을 곳/안내.txt", 3);
     await write("새 과제/안내.txt", 3);
@@ -312,6 +314,10 @@ export async function prepare(root, suite) {
       // 빠른 검색 창 안에서 미리 볼 문서
       await copyFile(path.resolve("src-tauri/tests/documents/report.hwp"), path.join(root, "문서", "현장 설계도.hwp"));
       await budget(path.join(root, "문서", "출장 예산안.xlsx"));
+      // 이름이 비슷한 다른 파일. 어제 고친 것으로 해 검색 결과에서 위 파일보다 뒤에 나온다.
+      const similar = path.join(root, "문서", "출장 예산안_부산.xlsx");
+      await writeFile(similar, "xlsx placeholder");
+      await utimes(similar, new Date(Date.now() - 86_400_000), new Date(Date.now() - 86_400_000));
       // 사용자 동작이 셸을 거치지 않는지 확인하는 위험한 이름(Windows에서도 쓸 수 있는 글자만)
       await writeFile(path.join(root, "주입 시험; touch hacked && echo $(id).txt"), "injection fixture");
     }

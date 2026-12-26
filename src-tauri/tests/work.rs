@@ -104,6 +104,37 @@ fn gathers_versions_newest_first() {
     assert_eq!(desk.versions("진행/사업계획.hwp"), ["진행/사업계획.hwp"]);
 }
 
+// 같은 문서인지 이름만으로 알 수 없는 파일은 어느 쪽을 골라도 ‘비슷한 파일’로 보이고, 날짜만 다르면 버전이라고 단정하지 않는다.
+#[test]
+fn unsure_files_are_shown_from_both_sides() {
+    let desk = Desk::new(&[
+        ("판매계획.xlsx", "1"), ("부산/판매계획_부산지사_김대리.xlsx", "2"), ("판매계획표.xlsx", "3"), ("판매.xlsx", "4"), ("발주서_0301.pdf", "5"), ("발주서_0308.pdf", "6"), ("2공장 시험계획.hwp", "7"), ("2공장 시험계획 전기.hwp", "8"),
+        ("제안서_0301.hwp", "9"), ("제안서_0308.hwp", "10"), ("계약서_0301.hwp", "11"), ("계약서_v2.hwp", "12"), ("견적서_v1.2.xlsx", "13"), ("견적서_v1.3.xlsx", "14"),
+    ]);
+    let ask = |path: &str| dispatch(&desk.engine, "versions", json!({"rootId":desk.id,"path":path})).unwrap();
+    let similar = |path: &str| ask(path)["similar"].as_array().unwrap().iter().map(|entry| entry["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+    for (first, second) in [("판매계획.xlsx", "부산/판매계획_부산지사_김대리.xlsx"), ("발주서_0301.pdf", "발주서_0308.pdf"), ("2공장 시험계획.hwp", "2공장 시험계획 전기.hwp")] {
+        for (chosen, other) in [(first, second), (second, first)] {
+            assert!(similar(chosen).iter().any(|name| other.ends_with(name.as_str())), "{chosen}: {:?}", similar(chosen));
+            assert_eq!(desk.versions(chosen), [chosen]);
+        }
+    }
+    assert!(!similar("부산/판매계획_부산지사_김대리.xlsx").contains(&"판매.xlsx".to_owned()));
+    for (old, new, dated) in [("제안서_0301.hwp", "제안서_0308.hwp", true), ("계약서_0301.hwp", "계약서_v2.hwp", false), ("견적서_v1.2.xlsx", "견적서_v1.3.xlsx", false)] {
+        desk.age(old, 3);
+        assert_eq!(desk.versions(old), [new, old]);
+        assert_eq!((&ask(old)["dated"], &ask(new)["dated"]), (&json!(dated), &json!(false)), "{old}");
+    }
+    // 이름 뒤에 붙은 말만 다른 파일은 열 개까지 보여 주고, 더 많으면 대상마다 따로 쓴 문서로 보아 모두 뺀다.
+    for (count, shown) in [(11, 10), (12, 0)] {
+        for name in &["가온", "나래", "다솜", "라온", "마루", "바름", "사랑", "아람", "자람", "차오름", "타래", "하늘"][..count] {
+            fs::write(desk.root.join(format!("초대장_{name}.hwp")), name).unwrap();
+        }
+        desk.engine.scan(&json!({"absolutePath":desk.root})).unwrap();
+        assert_eq!(similar("초대장_가온.hwp").len(), shown);
+    }
+}
+
 // 버전이 아주 많아 고른 파일이 목록에서 잘려도 더 새 버전이 몇 개인지 알린다.
 #[test]
 fn shows_a_file_once_when_connected_folders_overlap() {

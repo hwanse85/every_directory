@@ -92,16 +92,19 @@ fn concurrent_window_updates_are_not_lost() {
     .is_err());
 }
 
-// 손상된 저장 파일은 덮어쓰지 않고 따로 남긴 뒤 한 번 알리고, 다음부터는 빈 목록으로 다시 쓴다.
+// 손상된 저장 파일은 덮어쓰지 않고 따로 남긴다. 빠른 검색 창이 먼저 읽어도 알림은 상태에 남아 메인 창에 보인다.
 #[test]
 fn damaged_favorites_are_kept_aside_and_reported_once() {
     let (_temp, engine, _root) = fixture();
     let (path, aside) = (engine.data.join("quick-access.json"), engine.data.join("quick-access-damaged.json"));
     fs::write(&path, "damaged").unwrap();
-    // 빠른 검색은 이유와 함께 연결 폴더를 그대로 보여 준다.
     let suggestions = dispatch(&engine, "quickSuggestions", json!({})).unwrap();
-    assert_eq!(suggestions["roots"].as_array().unwrap().len(), 1);
-    assert!(suggestions["warning"].as_str().unwrap().contains("quick-access-damaged.json"));
+    assert_eq!((suggestions["roots"].as_array().unwrap().len(), &suggestions["warning"]), (1, &json!(null)));
+    for _ in 0..2 {
+        let notice = dispatch(&engine, "status", json!({})).unwrap()["startupNotice"].as_str().unwrap().to_owned();
+        assert_eq!(notice.matches("quick-access-damaged.json").count(), 1, "{notice}");
+        dispatch(&engine, "quickAccess", json!({})).unwrap();
+    }
     assert_eq!(fs::read_to_string(aside).unwrap(), "damaged");
     let access = dispatch(&engine, "quickAccess", json!({"action":"clearRecent"})).unwrap();
     assert!(access["favorites"].as_array().unwrap().is_empty() && path.exists());

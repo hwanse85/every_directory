@@ -161,7 +161,7 @@ pub fn excel(ole: &Ole, out: &mut Writer) -> Option<()> {
         };
         let cell = (u16_at(body, 0) as usize, u16_at(body, 2) as usize);
         let mut put = |cell: (usize, usize), text: String| {
-            if sheet != usize::MAX && !text.is_empty() {
+            if sheet != usize::MAX && !text.trim().is_empty() {
                 filled += text.len();
                 tables.entry(sheet).or_default().cells.insert(cell, text);
             }
@@ -231,13 +231,18 @@ pub fn excel(ole: &Ole, out: &mut Writer) -> Option<()> {
             _ => {}
         }
     }
+    let mut cut = false;
     for (sheet, table) in tables {
+        out.title(&names[sheet]);
+        out.table(table);
+        // 긴 시트는 앞부분만 보여 주고, 다음 시트는 이어서 읽는다.
+        cut |= out.full;
+        out.full = out.left == 0;
         if out.full {
             break;
         }
-        out.title(&names[sheet]);
-        out.table(table);
     }
+    out.full |= cut;
     Some(())
 }
 
@@ -367,6 +372,8 @@ pub fn rich_text(data: &[u8]) -> String {
                         b'\\' | b'{' | b'}' if !hidden => out.push(symbol as char),
                         b'~' if !hidden => out.push(' '),
                         b'_' if !hidden => out.push('-'),
+                        // 맥에서 저장한 글은 문단 끝을 역슬래시와 줄바꿈으로 적는다.
+                        b'\r' | b'\n' if !hidden => out.push('\n'),
                         _ => {}
                     }
                     continue;

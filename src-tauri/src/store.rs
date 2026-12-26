@@ -72,7 +72,7 @@ const LONGEST: Duration = Duration::from_secs(1);
 struct Startup {
     roots: bool,
     index: Option<Result<(), String>>,
-    // 연결 폴더 목록이 손상되어 처음 상태로 시작했을 때 화면에 알릴 말
+    // 연결 폴더 목록이나 즐겨찾기가 손상되어 처음 상태로 시작했을 때 메인 창에 알릴 말
     notice: Option<String>,
 }
 
@@ -263,8 +263,7 @@ impl Engine {
         let mut listed = index_file::listed_roots(&self.data);
         let legacy = if listed.is_none() { index_file::legacy_roots(&self.data) } else { None };
         if listed.is_none() && legacy.is_none() {
-            let notice = index_file::repair(&self.data);
-            self.startup.lock().unwrap().notice = notice;
+            index_file::repair(&self.data).into_iter().for_each(|notice| self.tell(&notice));
             listed = index_file::listed_roots(&self.data);
         }
         let current = listed.is_some();
@@ -340,6 +339,12 @@ impl Engine {
     pub fn wait_ready(&self) -> Result<(), String> {
         let state = self.startup_complete.wait_while(self.startup.lock().unwrap(), |state| state.index.is_none()).unwrap();
         state.index.clone().unwrap()
+    }
+
+    // 메인 창에 한 번 알릴 말을 더한다. 어느 창이 먼저 읽었든 상태로 전하므로, 숨은 빠른 검색 창이 받아 사라지지 않는다.
+    pub fn tell(&self, notice: &str) {
+        let mut startup = self.startup.lock().unwrap();
+        startup.notice = Some(startup.notice.take().map_or(notice.into(), |old| format!("{old} {notice}")));
     }
 
     // 등록된 연결 폴더만 반환한다.

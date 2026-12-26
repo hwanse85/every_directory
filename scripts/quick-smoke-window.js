@@ -191,7 +191,7 @@
     verify("바꾸기를 고르면 파일 수가 그대로임", (await copiedNames()) === oneCopy);
     // 그사이 다른 창에서 작업하면 엉뚱한 작업을 되돌리지 않는다.
     let refused = "";
-    await invoke("ed_request", { kind: "operation", payload: { action: "undo", name: "다른 작업" } }).catch((error) => { refused = String(error); });
+    await invoke("ed_request", { kind: "operation", payload: { action: "undo", undoId: 999999 } }).catch((error) => { refused = String(error); });
     verify("알림에 적힌 작업이 아니면 되돌리지 않음", refused.includes("그 뒤에 다른 작업을 했습니다"));
     undoKey();
     await until(async () => document.querySelector('.quick-message[role="status"]')?.textContent.includes("되돌렸습니다"), "바꾸기 실행 취소");
@@ -347,6 +347,20 @@
     verify("빠른 검색 창에서 한글 문서의 글·표·첫 장 그림 표시", [...hangul.querySelectorAll("td")].some((cell) => cell.textContent === "배관"));
     const sheet = await documentPreview("ㅊㅈ ㅇㅅㅇ", "출장 예산안.xlsx", (box) => box.querySelector("table"));
     verify("빠른 검색 창에서 엑셀 표 표시", [...sheet.querySelectorAll("td")].some((cell) => cell.textContent === "125000"));
+    // 버전 모아 보기: 같은 문서는 최근에 고친 순서로, 이름이 비슷한 다른 파일은 그 뒤에 보여 준다.
+    async function versionsOf(query, name, heading) {
+      await menuFor(query, name);
+      pick("버전 모아 보기");
+      await until(() => document.body.innerText.includes(heading), `버전 목록 ${heading}`);
+      const items = [...document.querySelectorAll('[role="menuitem"]')].map((item) => item.textContent);
+      key("Escape");
+      await until(() => !document.querySelector('[role="menu"]'), "버전 목록 닫기");
+      return items;
+    }
+    const reports = await versionsOf("업무 보고서", "업무 보고서.txt", "‘업무 보고서’ 버전 2개");
+    verify("빠른 검색에서 다른 폴더에 있는 같은 문서까지 최신순으로 표시", reports.length === 2 && reports[0].includes("(최신)") && reports.some((text) => text.includes("대상")));
+    const budgets = await versionsOf("출장 예산안", "출장 예산안.xlsx", "‘출장 예산안’ 버전 1개");
+    verify("빠른 검색에서 이름이 비슷한 다른 파일도 따로 알려 줌", budgets.length === 2 && !budgets[0].includes("(최신)") && budgets[1].startsWith("출장 예산안_부산.xlsx") && budgets[1].includes("이름이 비슷한 다른 파일"));
     // ── 4단계: 계산 결과와 앱 실행(설정에서 켠 상태)
     search("12*3+4");
     await until(() => document.querySelector(".quick-special.calc.active")?.textContent.includes("40"), "계산 결과 줄");

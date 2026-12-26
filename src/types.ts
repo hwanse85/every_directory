@@ -126,8 +126,9 @@ export interface QuickAccess {
 }
 
 // 같은 문서로 보이는 파일들. 최근에 고친 것이 앞에 오고, newer는 고른 파일보다 최근에 고친 수다.
-// similar는 문서 이름 뒤에 다른 말이 붙어 같은 문서인지 사람이 확인해야 하는 파일이다.
-export interface VersionList { title: string; entries: FileEntry[]; total: number; newer: number; similar: FileEntry[] }
+// dated는 가장 최근 파일이 고른 파일과 날짜·차수만 달라, 날마다 새로 쓴 다른 문서일 수도 있다는 뜻이다.
+// similar는 날짜·차수나 이름 뒤에 붙은 말이 달라 같은 문서인지 사람이 확인해야 하는 파일이다.
+export interface VersionList { title: string; entries: FileEntry[]; total: number; newer: number; dated: boolean; similar: FileEntry[] }
 // 파일을 열 수 있는 앱(macOS)
 export interface AppChoice { name: string; path: string; default: boolean }
 // 고른 항목을 모으거나 보내는 작업. 탐색창과 검색 결과가 함께 쓴다.
@@ -314,9 +315,12 @@ export interface OperationResult {
   // 글이나 그림을 붙여넣어 새 파일을 만들었는지
   created?: boolean;
   names?: string[];
+  // 복사·이동에서 이름이 겹쳐 번호를 붙인 항목 수
+  numbered?: number;
   label?: string;
-  // 되돌릴 수 있으면 작업 이름
+  // 되돌릴 수 있으면 작업 이름과, 알림의 단추가 그 작업만 되돌리게 하는 번호
   undo?: string;
+  undoId?: number;
   // 휴지통이 없는 위치라 되살릴 수 없게 지워진 항목 수
   lost?: number;
   // 되돌리려 했지만 그 뒤에 옮겨지거나 지워져 빠진 항목 수

@@ -123,6 +123,18 @@ fn reads_legacy_office_files() {
             text("계약 해지 위약금 산정 기준"),
         ]
     );
+    // 긴 시트는 앞부분만 보여 주고, 다음 시트는 이어서 읽는다.
+    let short = document::read(&dir.path().join("정산.xls"), "xls", 256 * 1024, 2).unwrap();
+    assert_eq!((&short.blocks[2..], short.truncated), (&xls.blocks[2..], true));
+    assert!(matches!(&short.blocks[1], Block::Table { rows } if rows.len() == 2));
+    // 공백만 든 줄은 빈 줄이라 줄 수에 넣지 않는다. 표본의 제목 줄을 같은 길이의 공백으로 바꿔 본다.
+    let utf16 = |text: &str| text.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+    let mut spaced = sample("settlement.xls");
+    for word in ["일자", "항목", "금액", "비율"] {
+        let at = spaced.windows(4).position(|bytes| bytes == utf16(word)).unwrap();
+        spaced[at..at + 4].copy_from_slice(&utf16("  "));
+    }
+    assert!(matches!(&read_bytes(dir.path(), "공백.xls", &spaced).blocks[1], Block::Table { rows } if rows.len() == 3 && rows[0][1] == "출장비"));
     let ppt = read_bytes(dir.path(), "발표.ppt", &sample("slides.ppt.gz"));
     assert_eq!(ppt.blocks, [text("분기 실적 보고\n계약 해지 일정 안내\n다음 계획\n3월 착수 회의\n글 상자 메모")]);
 }
@@ -205,6 +217,12 @@ fn reads_spreadsheet_values_as_shown_in_excel() {
     assert!(read.truncated);
     // 본문 검색은 줄 수로 자르지 않는다.
     assert!(content::extract(&xlsx, "xlsx").unwrap().ends_with("399"));
+    // 공백만 든 줄은 줄 수에 넣지 않아, 그 뒤의 글도 읽는다.
+    let blank: String = (2..400).map(|n| format!(r#"<row r="{n}"><c r="A{n}" t="inlineStr"><is><t xml:space="preserve"> </t></is></c></row>"#)).collect();
+    let line = |n: usize, text: &str| format!(r#"<row r="{n}"><c r="A{n}" t="inlineStr"><is><t>{text}</t></is></c></row>"#);
+    let spaced = zipped(dir.path(), "빈 줄.xlsx", &[("xl/worksheets/sheet1.xml", &format!("<worksheet><sheetData>{}{blank}{}</sheetData></worksheet>", line(1, "처음"), line(400, "마지막")))]);
+    let spaced = self::read(&spaced);
+    assert_eq!((spaced.blocks, spaced.truncated), (vec![title("시트 1"), table(&[&["처음"], &[""], &["마지막"]])], false));
 }
 
 #[test]
@@ -299,6 +317,9 @@ fn reads_rich_text_and_unknown_text_files() {
     let rtf = br"{\rtf1\ansi\ansicpg949{\fonttbl{\f0 Gulim;}}{\*\generator Msftedit;}\f0 No. {\b ABC-123}\par \u44228?\u50557? \{\'31\}\tab end\par}";
     let read = read_bytes(dir.path(), "양식.rtf", rtf);
     assert_eq!(read.blocks, [text("No. ABC-123\n계약 {1}\tend")]);
+    // 맥에서 저장한 글은 문단 끝을 역슬래시와 줄바꿈으로 적는다.
+    let mac = b"{\\rtf1\\ansi\\ansicpg949\\cocoartf2822\n\\f0\\fs24 \\cf0 \\uc0\\u44228 \\u50557 \\\n\\\nNo. 7\\\r\n\\u54644 \\u51648 }";
+    assert_eq!(read_bytes(dir.path(), "맥 메모.rtf", mac).blocks, [text("계약\n\nNo. 7\n해지")]);
     if cfg!(any(windows, target_os = "macos")) {
         // 사내 양식은 .doc 이름의 RTF에 완성형 한글이 든 경우가 많다.
         assert_eq!(read_bytes(dir.path(), "양식.doc", br"{\rtf1\ansi \'b0\'e8\'be\'e0 \'c7\'d8\'c1\'f6\par}").blocks, [text("계약 해지")]);

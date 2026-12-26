@@ -107,7 +107,7 @@ pub(crate) fn copy_target(
     Err("사용할 수 있는 사본 이름이 없습니다.".into())
 }
 // 링크와 표기 차이를 풀어 낸 실제 경로. 없는 항목이면 받은 경로를 그대로 쓴다.
-fn real(path: &Path) -> PathBuf {
+pub(crate) fn real(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.into())
 }
 // 같은 드라이브 안에서 옮긴다. 운영체제의 배타적 이동으로 검사 이후에 생긴 파일도 덮어쓰지 않는다.
@@ -281,16 +281,15 @@ pub fn perform(engine: &Arc<Engine>, work: impl FnOnce(&mut Log) -> Result<Value
     let worked = Instant::now();
     let refreshed = if log.touched.is_empty() { Ok(()) } else { engine.refresh(&log.touched) };
     let undoable = !log.changes.is_empty();
-    if undoable {
-        engine.history.lock().unwrap().record(log.label.clone(), log.changes);
-    }
+    let id = undoable.then(|| engine.history.lock().unwrap().record(log.label.clone(), log.changes, log.counts));
     // 일부만 끝나고 멈췄으면 끝난 부분을 되돌릴 수 있다고 함께 알린다.
     let mut result = result.map_err(crate::file_clipboard::plain_error).map_err(|error| if undoable { format!("{error} · 먼저 끝난 항목은 실행 취소로 되돌릴 수 있습니다.") } else { error })?;
     refreshed?;
     if let Some(object) = result.as_object_mut() {
-        // 화면은 이 이름이 있을 때 ‘실행 취소’ 버튼을 보여 준다.
-        if undoable {
+        // 화면은 이 이름이 있을 때 ‘실행 취소’ 버튼을 보여 주고, 누르면 이 번호의 작업을 되돌린다.
+        if let Some(id) = id {
             object.insert("undo".into(), json!(log.label));
+            object.insert("undoId".into(), json!(id));
         }
         // 휴지통이 없는 드라이브라 되살릴 수 없게 지워진 항목 수
         if log.lost > 0 {
@@ -1116,10 +1115,10 @@ pub fn operate(engine: &Arc<Engine>, request: Operation) -> Result<Value, String
 fn change(engine: &Engine, request: &Operation, log: &mut Log) -> Result<Value, String> {
     let action = request.action.as_str();
     if ["undo", "redo"].contains(&action) {
-        return undo::run(engine, action == "undo", request.name.as_deref(), log);
+        return undo::run(engine, action == "undo", request.undo_id, log);
     }
     if ["skipUndo", "skipRedo"].contains(&action) {
-        return undo::skip(engine, action == "skipUndo");
+        return undo::skip(engine, action == "skipUndo", request.undo_id);
     }
     if action == "restore" {
         let kept = trash::find(engine, request.trash_id.as_deref().ok_or("복구 항목을 선택해 주세요.")?)?;

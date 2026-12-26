@@ -153,14 +153,15 @@ fn add_favorites(engine: &Engine, access: &mut QuickAccess, values: &Value) {
     }
 }
 
-// 저장한 목록을 읽는다. 손상되었으면 그 파일을 따로 남겨 두고 한 번 알린 뒤, 다음부터 빈 목록으로 다시 시작한다.
+// 저장한 목록을 읽는다. 손상되었으면 그 파일을 따로 남겨 두고 메인 창에 알린 뒤 빈 목록으로 다시 시작한다.
 fn read(engine: &Engine) -> Result<QuickAccess, String> {
     let path = engine.data.join("quick-access.json");
     match std::fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes).unwrap_or_else(|_| {
             let _ = std::fs::rename(&path, engine.data.join("quick-access-damaged.json"));
-            "즐겨찾기와 모음을 저장한 파일이 손상되어 빈 목록으로 다시 시작합니다. 손상된 파일은 앱 데이터 폴더에 quick-access-damaged.json으로 남겨 두었습니다.".into()
-        }),
+            engine.tell("즐겨찾기와 모음을 저장한 파일이 손상되어 빈 목록으로 다시 시작합니다. 손상된 파일은 앱 데이터 폴더에 quick-access-damaged.json으로 남겨 두었습니다.");
+            QuickAccess::default()
+        })),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(QuickAccess::default()),
         Err(e) => Err(e.to_string()),
     }

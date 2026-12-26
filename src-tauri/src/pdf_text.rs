@@ -4,7 +4,7 @@ use flate2::read::ZlibDecoder;
 use std::{
     borrow::Cow,
     cell::Cell,
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     io::Read,
     ops::Range,
     rc::Rc,
@@ -16,11 +16,11 @@ const MAX_STREAM: usize = 32 * 1024 * 1024;
 const MAX_DEPTH: usize = 24;
 const MAX_FORMS: usize = 8;
 // 아래는 망가지거나 일부러 꾸민 파일에서 멈추거나 메모리를 다 쓰지 않게 하는 한도다.
-// 값 하나에 든 값의 수, 글꼴 표 하나에서 펼칠 글자 수, 객체의 수
+// 값 하나에 든 값의 수, 글꼴의 유니코드 표 하나의 바이트, 객체의 수
 const MAX_ITEMS: usize = 200_000;
-const MAX_CODES: usize = 200_000;
+const MAX_TABLE: usize = 4 * 1024 * 1024;
 const MAX_OBJECTS: usize = 2_000_000;
-// 문서 하나의 쪽 내용에서 읽을 값의 수, 객체를 읽고 압축을 풀 바이트의 합
+// 문서 하나의 쪽 내용에서 읽을 값의 수, 객체·글꼴을 읽고 압축을 풀 바이트의 합
 const MAX_STEPS: usize = 20_000_000;
 const MAX_WORK: usize = 256 * 1024 * 1024;
 
@@ -346,6 +346,15 @@ impl<'a> Document<'a> {
         left > bytes
     }
 
+    // 값 하나를 읽고 그 크기를 한도에서 뺀다. 한도를 다 썼으면 읽지 않는다.
+    fn parse<'b>(&self, reader: &mut Reader<'b>) -> Option<Value<'b>> {
+        let start = reader.at;
+        if self.left.get() == 0 {
+            return None;
+        }
+        reader.next(0).filter(|_| self.spend(reader.at - start))
+    }
+
     // 객체가 적힌 바이트
     fn bytes(&self, place: &Place) -> &[u8] {
         let data = if place.source == 0 { self.data } else { &self.packed[place.source - 1] };
@@ -354,9 +363,8 @@ impl<'a> Document<'a> {
 
     // 객체의 값. 없는 번호는 null과 같다.
     fn object(&self, number: u32) -> Value<'_> {
-        let mut reader = Reader::new(self.places.get(&number).map_or(&[], |place| self.bytes(place)), 0);
-        let value = reader.next(0);
-        value.filter(|_| self.spend(reader.at)).unwrap_or(Value::Word(b"null"))
+        let bytes = self.places.get(&number).map_or(&[][..], |place| self.bytes(place));
+        self.parse(&mut Reader::new(bytes, 0)).unwrap_or(Value::Word(b"null"))
     }
 
     // Type이 kind인 객체의 번호들. 값을 모두 풀어 보면 느리므로 그 이름이 적힌 객체만 본다.
@@ -382,9 +390,11 @@ impl<'a> Document<'a> {
         dict.entry(key).map(|value| self.resolve(value))
     }
 
-    // 목록이면 그 값들을, 아니면 빈 목록을 돌려준다.
+    // 목록이면 그 값들을, 아니면 빈 목록을 돌려준다. 목록을 베끼므로 그 크기도 한도에서 뺀다.
     fn list<'b>(&'b self, dict: &Value<'b>, key: &str) -> Vec<Value<'b>> {
-        if let Some(Value::List(items)) = self.get(dict, key).map(Cow::into_owned) { items } else { vec![] }
+        let Some(Value::List(items)) = self.get(dict, key).map(Cow::into_owned) else { return vec![] };
+        self.spend(size_of_val(&items[..]));
+        items
     }
 
     // 스트림이 파일에서 차지하는 범위. 적힌 길이가 맞지 않으면 endstream을 찾는다.
@@ -392,7 +402,7 @@ impl<'a> Document<'a> {
         let place = self.places.get(&number).filter(|place| place.source == 0)?;
         let object = &self.data[..place.end];
         let mut reader = Reader::new(object, place.start);
-        let dict = reader.next(0)?;
+        let dict = self.parse(&mut reader)?;
         reader.skip();
         if !reader.rest().starts_with(b"stream") {
             return None;
@@ -480,10 +490,39 @@ impl<'a> Document<'a> {
     }
 }
 
+// 글자 코드에 딸린 값. 몇 바이트로 수만 글자를 적을 수 있어 범위를 펼치지 않고 그대로 둔다.
+// 처음 코드 → (끝 코드, 문서에 적힌 처음 코드, 값). 범위끼리 겹치지 않는다.
+struct Codes<T>(BTreeMap<u32, (u32, u32, T)>);
+
+impl<T: Clone> Codes<T> {
+    // 범위 하나를 더한다. 앞서 적힌 범위와 겹치는 부분은 새 값으로 바뀐다.
+    fn insert(&mut self, first: u32, last: u32, value: T) {
+        if last < first {
+            return;
+        }
+        while let Some((&start, _)) = self.0.range(..=last).next_back().filter(|(_, range)| range.0 >= first) {
+            let Some((end, origin, old)) = self.0.remove(&start) else { break };
+            if end > last {
+                self.0.insert(last + 1, (end, origin, old.clone()));
+            }
+            if start < first {
+                self.0.insert(start, (first - 1, origin, old));
+            }
+        }
+        self.0.insert(first, (last, first, value));
+    }
+
+    // 코드의 값과, 문서에 적힌 범위에서 몇 번째인지
+    fn get(&self, code: u32) -> Option<(&T, u32)> {
+        let (_, (last, origin, value)) = self.0.range(..=code).next_back()?;
+        (code <= *last).then(|| (value, code - origin))
+    }
+}
+
 // 글자 코드를 유니코드로 바꾸는 방법
 enum Encoding {
-    // 글꼴에 든 대응표(ToUnicode)
-    Table(HashMap<u32, String>),
+    // 글꼴에 든 대응표(ToUnicode). 글은 적힌 그대로 UTF-16BE로 둔다.
+    Table(Codes<Rc<[u8]>>),
     // 1바이트 영문
     Latin,
     // 코드가 곧 유니코드(UTF-16BE)
@@ -523,7 +562,7 @@ struct Font {
     // 글자 코드가 2바이트인 글꼴인지, 대응표에 없는 글자를 영문으로 읽을지
     wide: bool,
     latin: bool,
-    widths: HashMap<u32, f64>,
+    widths: Codes<f64>,
     width: f64,
 }
 
@@ -541,7 +580,12 @@ impl Font {
     fn load(document: &Document, dict: &Value) -> Font {
         let wide = document.get(dict, "Subtype").is_some_and(|kind| kind.is("Type0"));
         let name = if let Some(Value::Name(name)) = document.get(dict, "Encoding").as_deref() { String::from_utf8_lossy(name).into_owned() } else { String::new() };
-        let table = dict.entry("ToUnicode").and_then(|table| document.stream(table)).map(|bytes| unicode_table(&bytes)).unwrap_or_default();
+        let table = dict.entry("ToUnicode").and_then(|table| document.stream(table)).map(|bytes| {
+            let bytes = &bytes[..bytes.len().min(MAX_TABLE)];
+            // 표로 만들면 적힌 것보다 네 배쯤 커진다.
+            document.spend(bytes.len() * 4);
+            unicode_table(bytes)
+        });
         let children = document.list(dict, "DescendantFonts");
         let child = children.first().map(|child| document.resolve(child));
         let korean = || {
@@ -550,7 +594,7 @@ impl Font {
         };
         let encoding = if wide && name.starts_with("KSC") {
             Encoding::Korean
-        } else if !table.is_empty() {
+        } else if let Some(table) = table.filter(|table| !table.0.is_empty()) {
             Encoding::Table(table)
         } else if !wide {
             Encoding::Latin
@@ -563,7 +607,7 @@ impl Font {
         };
         // 대응표에 없는 글자를 영문으로 읽어도 되는지. 글자 순서를 따로 정한 글꼴이면 엉뚱한 글자가 된다.
         let latin = !wide && dict.entry("Encoding").is_some();
-        let mut font = Font { encoding, wide, latin, widths: HashMap::new(), width: 0.5 };
+        let mut font = Font { encoding, wide, latin, widths: Codes(BTreeMap::new()), width: 0.5 };
         if let Some(child) = child.filter(|_| wide) {
             font.wide_widths(document, &child);
         } else {
@@ -571,7 +615,8 @@ impl Font {
             let unit = document.list(dict, "FontMatrix").first().and_then(Value::number).unwrap_or(0.001);
             let first = document.get(dict, "FirstChar").and_then(|first| first.number()).unwrap_or(0.0) as u32;
             for (code, width) in document.list(dict, "Widths").iter().take(256).enumerate() {
-                font.widths.insert(first.saturating_add(code as u32), document.resolve(width).number().unwrap_or(0.0) * unit);
+                let code = first.saturating_add(code as u32);
+                font.widths.insert(code, code, document.resolve(width).number().unwrap_or(0.0) * unit);
             }
         }
         font
@@ -590,25 +635,19 @@ impl Font {
             let first = first as u32;
             match document.resolve(next).as_ref() {
                 Value::List(widths) => {
-                    for (code, width) in widths.iter().enumerate() {
-                        self.widths.insert(first.saturating_add(code as u32), width.number().unwrap_or(0.0) / 1000.0);
+                    if !document.spend(size_of_val(&widths[..])) {
+                        break;
+                    }
+                    for (code, width) in (first..).zip(widths) {
+                        self.widths.insert(code, code, width.number().unwrap_or(0.0) / 1000.0);
                     }
                     at += 2;
                 }
                 last => {
                     let width = list.get(at + 2).and_then(Value::number).unwrap_or(0.0) / 1000.0;
-                    let last = last.number().unwrap_or(0.0) as u32;
-                    // 글자마다 다른 폭이 아니라 넓은 범위를 한꺼번에 적은 것이면 기본 폭으로 삼는다.
-                    if last.saturating_sub(first) > 30_000 {
-                        self.width = width;
-                    } else {
-                        self.widths.extend((first..=last).map(|code| (code, width)));
-                    }
+                    self.widths.insert(first, last.number().unwrap_or(0.0) as u32, width);
                     at += 3;
                 }
-            }
-            if self.widths.len() > MAX_CODES {
-                break;
             }
         }
     }
@@ -631,10 +670,10 @@ impl Font {
             let number = code.iter().fold(0u32, |sum, byte| sum << 8 | u32::from(*byte));
             shown.count += 1;
             shown.spaces += usize::from(!self.wide && number == 32);
-            shown.width += self.widths.get(&number).copied().unwrap_or(self.width);
+            shown.width += self.widths.get(number).map_or(self.width, |(width, _)| *width);
             match &self.encoding {
-                Encoding::Table(table) => match table.get(&number) {
-                    Some(text) => shown.text.push_str(text),
+                Encoding::Table(table) => match table.get(number) {
+                    Some((text, step)) => shown.text.push_str(&later(text, step)),
                     None if self.latin => shown.text.push(latin(number)),
                     None => {}
                 },
@@ -656,13 +695,20 @@ impl Font {
     }
 }
 
+// UTF-16BE로 적은 첫 글에서 마지막 자리를 step만큼 올린 글
+fn later(first: &[u8], step: u32) -> String {
+    let Some((head, tail)) = first.split_last_chunk::<2>().filter(|_| step > 0) else { return utf16(first) };
+    utf16(&[head, &u16::from_be_bytes(*tail).wrapping_add(step as u16).to_be_bytes()].concat())
+}
+
 // 글꼴의 유니코드 표(ToUnicode)를 읽는다. 글자 하나씩(bfchar) 또는 범위(bfrange)로 적혀 있다.
-fn unicode_table(bytes: &[u8]) -> HashMap<u32, String> {
+fn unicode_table(bytes: &[u8]) -> Codes<Rc<[u8]>> {
     let number = |bytes: &[u8]| bytes.iter().fold(0u32, |sum, byte| sum << 8 | u32::from(*byte));
-    let mut table = HashMap::new();
+    // <41>처럼 한 바이트만 적은 글도 있다.
+    let letters = |text: &[u8]| -> Rc<[u8]> { if let [byte] = text { Rc::new([0, *byte]) } else { text.into() } };
+    let mut table = Codes(BTreeMap::new());
     let mut reader = Reader::new(bytes, 0);
     let mut items = vec![];
-    let mut left = MAX_CODES;
     while let Some(value) = reader.next(0) {
         let Value::Word(word) = value else {
             if items.len() < MAX_ITEMS {
@@ -671,37 +717,25 @@ fn unicode_table(bytes: &[u8]) -> HashMap<u32, String> {
             continue;
         };
         if word == b"endbfchar" {
-            for pair in items.chunks_exact(2).take(left) {
-                left -= 1;
+            for pair in items.chunks_exact(2) {
                 if let [Value::Text(code), Value::Text(text)] = pair {
-                    table.insert(number(code), utf16(text));
+                    table.insert(number(code), number(code), letters(text));
                 }
             }
         } else if word == b"endbfrange" {
             for range in items.chunks_exact(3) {
                 let [Value::Text(first), Value::Text(last), text] = range else { continue };
                 let (first, last) = (number(first), number(last));
-                let size = last.saturating_sub(first) as usize + 1;
-                if last < first || size > left {
-                    continue;
-                }
-                left -= size;
                 match text {
                     Value::List(texts) => {
-                        for (step, text) in texts.iter().take(size).enumerate() {
+                        for (code, text) in (first..=last).zip(texts) {
                             if let Value::Text(text) = text {
-                                table.insert(first.wrapping_add(step as u32), utf16(text));
+                                table.insert(code, code, letters(text));
                             }
                         }
                     }
                     // 첫 글자만 적혀 있으면 마지막 자리를 하나씩 올린다.
-                    Value::Text(text) if text.len() >= 2 => {
-                        let (head, tail) = text.split_at(text.len() - 2);
-                        let tail = u16::from_be_bytes([tail[0], tail[1]]);
-                        for step in 0..size {
-                            table.insert(first.wrapping_add(step as u32), utf16(&[head, &tail.wrapping_add(step as u16).to_be_bytes()[..]].concat()));
-                        }
-                    }
+                    Value::Text(text) if !text.is_empty() => table.insert(first, last, letters(text)),
                     _ => {}
                 }
             }
@@ -805,7 +839,11 @@ impl<'a> Extractor<'a> {
                 return Some(known.clone());
             }
         }
-        self.steps += 1000;
+        // 자원에 바로 적은 글꼴은 고를 때마다 다시 읽으므로 그 크기도 센다.
+        self.steps += 1000 + if let Value::Dict(items) = font { items.len() } else { 0 };
+        if self.document.left.get() == 0 {
+            return None;
+        }
         let loaded = Rc::new(Font::load(self.document, &self.document.resolve(font)));
         if let Value::Reference(number) = font {
             self.fonts.insert(*number, loaded.clone());
@@ -817,6 +855,7 @@ impl<'a> Extractor<'a> {
     fn show(&mut self, bytes: &[u8], state: &State, text: &mut Matrix, marks: &mut [Option<String>]) {
         let Some(font) = &state.font else { return };
         let mut shown = font.read(bytes, self.limit);
+        self.steps += shown.count;
         let start = combine(*text, state.page);
         let advance = (shown.width * state.size + shown.count as f64 * state.letter_gap + shown.spaces as f64 * state.word_gap) * state.stretch;
         *text = combine(shift(advance, 0.0), *text);
@@ -866,7 +905,10 @@ impl<'a> Extractor<'a> {
                 return;
             }
             let Value::Word(operator) = value else {
-                // 연산자 하나에 붙는 값은 많아야 수십 개다.
+                // 연산자 하나에 붙는 값은 많아야 수십 개이고, 목록과 사전은 마지막 것만 쓴다.
+                if matches!(value, Value::List(_) | Value::Dict(_)) {
+                    operands.clear();
+                }
                 if operands.len() < 100 {
                     operands.push(value);
                 }
@@ -921,7 +963,7 @@ impl<'a> Extractor<'a> {
                         }
                     }
                 }
-                b"BMC" | b"BDC" if marks.len() < 1000 => marks.push(match operands.last().and_then(|mark| mark.entry("ActualText")) {
+                b"BMC" | b"BDC" if marks.len() < 100 => marks.push(match operands.last().and_then(|mark| mark.entry("ActualText")) {
                     Some(Value::Text(actual)) => Some(description(actual)),
                     _ => None,
                 }),
@@ -985,7 +1027,7 @@ fn extract_within(data: &[u8], limit: usize, work: usize) -> Result<String, Stri
         join_lines(&extractor.lines, &mut out);
         extractor.lines.clear();
         extractor.end = None;
-        if extractor.size >= limit || extractor.steps > MAX_STEPS {
+        if extractor.size >= limit || extractor.steps > MAX_STEPS || document.left.get() == 0 {
             break;
         }
     }
@@ -1222,6 +1264,28 @@ mod tests {
     }
 
     #[test]
+    fn wide_code_ranges_are_kept_unexpanded() {
+        // 수십억 글자를 가리키는 범위도 그대로 두고, 겹치면 나중에 적힌 것을 쓴다. 한 바이트로 적은 글도 읽는다.
+        let table = unicode_table(b"beginbfrange <00000000> <FFFFFFFF> <0041> endbfrange beginbfchar <0003> <AC00> <0004> <42> endbfchar beginbfrange <0010> <0012> [<0031> <00320033>] <0020> <001F> <0058> endbfrange");
+        let read = |code: u32| table.get(code).map(|(text, step)| later(text, step)).unwrap();
+        assert_eq!([0, 2, 3, 4, 5, 0x10, 0x11, 0x12, 0x20, 0x10001].map(read), ["A", "C", "가", "B", "F", "1", "23", "S", "a", "B"]);
+        // 아무렇게나 겹쳐 적어도 글자마다 차례로 덮어쓴 것과 같다.
+        let (mut codes, mut plain, mut seed) = (Codes(BTreeMap::new()), [None; 64], 5u32);
+        for round in 0..3000 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let (first, last) = (seed >> 8 & 63, seed >> 16 & 63);
+            codes.insert(first, last, round);
+            for code in first..=last {
+                plain[code as usize] = Some((round, code - first));
+            }
+            assert!((0..64).all(|code| codes.get(code).map(|(value, step)| (*value, step)) == plain[code as usize]), "{first}~{last}");
+            if round % 40 == 0 {
+                (codes, plain) = (Codes(BTreeMap::new()), [None; 64]);
+            }
+        }
+    }
+
+    #[test]
     fn crafted_files_stop_at_a_limit() {
         // 닫히지 않은 목록·글자열이 수만 개면 객체마다 파일 끝까지 다시 읽게 된다.
         for open in ["[", "(", "<<", "[[<<["] {
@@ -1240,6 +1304,18 @@ mod tests {
         let file = [b"%PDF-1.7\n".to_vec(), numbered(&objects)].concat();
         let count = |work: usize| extract_within(&file, 100_000, work).unwrap().matches("kept").count();
         assert_eq!((count(4 << 20), count(16 << 20)), (2, 6));
+        // 큰 사전을 수만 번 가리켜도 한도까지만 읽는다. 그 앞쪽의 글은 남는다.
+        let big = format!("<<{}/Length 1>>stream\n \nendstream", (0..20_000).map(|n| format!("/K{n} 1")).collect::<String>());
+        let again = numbered(&[
+            (1, b"<</Type/Catalog/Pages 2 0 R>>".to_vec()),
+            (2, b"<</Type/Pages/Resources<</Font<</F1 5 0 R>>>>/Kids[3 0 R 4 0 R]>>".to_vec()),
+            (3, b"<</Type/Page/Contents 6 0 R>>".to_vec()),
+            (4, format!("<</Type/Page/Contents[{}]>>", "7 0 R ".repeat(50_000)).into_bytes()),
+            (5, b"<</Type/Font/Subtype/Type1>>".to_vec()),
+            (6, stream("", "BT /F1 10 Tf 72 700 Td (kept) Tj ET").into_bytes()),
+            (7, big.into_bytes()),
+        ]);
+        assert_eq!(extract_within(&[b"%PDF-1.7\n", &again[..]].concat(), 1000, 4 << 20).unwrap().trim(), "kept");
         // 글자 하나를 긴 글로 바꾸는 글꼴 표나 글 없는 줄로도 메모리를 다 쓰지 못한다.
         let table = format!("begincmap 1 beginbfchar <41> <{}> endbfchar endcmap", "0041".repeat(20_000));
         let long = numbered(&[

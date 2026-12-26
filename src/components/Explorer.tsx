@@ -358,11 +358,12 @@ export function Explorer({
     return () => { stopped = true; unlisten?.(); if (paneElement) delete paneElement.dataset.nativeDropReady; window.removeEventListener("ed-file-drag", internal); };
   }, [location.rootId, location.path, root?.id, root?.demo]);
   const {preferences}=usePreferences();
-  const [hiddenOverride,setHiddenOverride]=useState<boolean>();
-  const showHidden=hiddenOverride??preferences.showHidden;
+  // 저장이 끝날 때까지 방금 고른 값을 보여 준다. 연달아 눌러도 앞서 누른 것의 저장 결과가 나중 선택을 되돌리지 않는다.
+  const [hiddenChoice,setHiddenChoice]=useState<{show:boolean}>();
+  const showHidden=hiddenChoice?.show??preferences.showHidden;
   const setShowHidden=(next:boolean|((old:boolean)=>boolean))=>{
-    const value=typeof next==="function"?next(showHidden):next;setHiddenOverride(value);
-    void updatePreferences({...preferences,showHidden:value}).catch(cause=>{setHiddenOverride(undefined);onError(String(cause));});
+    const choice={show:typeof next==="function"?next(showHidden):next};setHiddenChoice(choice);
+    void updatePreferences({...preferences,showHidden:choice.show}).catch(cause=>onError(String(cause))).finally(()=>setHiddenChoice(now=>now===choice?undefined:now));
   };
   const [analysis, setAnalysis] = useState<AnalysisKind>();
   const [paneTransfer, setPaneTransfer] = useState<"copy" | "move">();
@@ -377,7 +378,6 @@ export function Explorer({
   );
   // 화면에 보이는 순서(정렬·분류 적용). 전체 선택·선택 반전·목록 내보내기도 이 순서를 쓴다.
   const orderedEntries = groupedEntries(sortEntries(visibleEntries, roots, explorerSort.key, explorerSort.descending), explorerGroup, roots, Date.now(), explorerSort).entries;
-  useEffect(()=>setHiddenOverride(undefined),[preferences.showHidden]);
 
   useEffect(() => {
     if (!toolRequest || handledExternal.current === toolRequest.id || loading)

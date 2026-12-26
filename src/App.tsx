@@ -468,8 +468,8 @@ export default function App() {
   >();
   const [clipboard, setClipboard] = useState<FileClipboard>();
   const [preview, setPreview] = useState<FileEntry>();
-  // undo·redo가 있으면 알림에 ‘실행 취소’·‘다시 실행’ 단추를, action이 있으면 이어서 할 일의 단추를 붙인다.
-  const [toast, setToast] = useState<{ message: string; error?: boolean; undo?: string; redo?: string; action?: { label: string; run: () => void } }>();
+  // undo·redo(작업 이름)가 있으면 알림에 ‘실행 취소’·‘다시 실행’ 단추를, action이 있으면 이어서 할 일의 단추를 붙인다. undoId는 그 작업의 번호다.
+  const [toast, setToast] = useState<{ message: string; error?: boolean; undo?: string; redo?: string; undoId?: number; action?: { label: string; run: () => void } }>();
   // 여러 폴더에서 담아 둔 항목. 빠른 검색 창과 함께 쓴다.
   const [basket, setBasket] = useState<Favorite[]>([]);
   const [versionsOf, setVersionsOf] = useState<FileEntry>();
@@ -633,7 +633,7 @@ export default function App() {
 
   // 오류와 처리 결과를 잠시 표시한다.
   // 방금 끝난 파일 작업. 곧이어 나오는 완료 알림에 ‘실행 취소’ 단추를 이어 붙인다.
-  const finished = useRef<{ label?: string; lost?: number; at: number } | undefined>(undefined);
+  const finished = useRef<{ label?: string; undoId?: number; lost?: number; at: number } | undefined>(undefined);
   const notify = useCallback((message: string, error = false) => {
     const recent = finished.current && performance.now() - finished.current.at < 3000 ? finished.current : undefined;
     finished.current = undefined;
@@ -641,29 +641,29 @@ export default function App() {
     const problem = error && !message.includes(cancelledMessage);
     // 도중에 멈췄어도 먼저 끝난 항목이 있으면 오류와 함께 되돌리기 단추를 보여 준다.
     const partly = problem && message.includes(partlyDoneMessage) ? "먼저 끝난 항목" : undefined;
-    setToast({ message: !problem && recent?.lost ? lostNotice(recent.lost) : message.replace(/^Error: /, ""), error: problem, undo: problem ? partly : recent?.label });
+    setToast({ message: !problem && recent?.lost ? lostNotice(recent.lost) : message.replace(/^Error: /, ""), error: problem, undo: problem ? partly : recent?.label, undoId: problem ? undefined : recent?.undoId });
   }, []);
   useEffect(() => watchOperations(
     (items, moving) => new Promise((resolve) => setConflicts({ items, moving, answer: (choices) => { setConflicts(undefined); resolve(choices); } })),
     (result) => {
-      finished.current = { label: result.undo, lost: result.lost, at: performance.now() };
+      finished.current = { label: result.undo, undoId: result.undoId, lost: result.lost, at: performance.now() };
       if (result.undo) setHistory({ undo: result.undo });
-      setToast({ message: result.lost ? lostNotice(result.lost) : `${result.undo} 완료`, undo: result.undo });
+      setToast({ message: result.lost ? lostNotice(result.lost) : `${result.undo} 완료`, undo: result.undo, undoId: result.undoId });
     },
   ), []);
-  // 마지막 파일 작업을 되돌리거나(back) 되돌린 작업을 다시 실행한다.
+  // 마지막 파일 작업을 되돌리거나(back) 되돌린 작업을 다시 실행한다. 알림의 단추는 그 알림의 작업 번호(undoId)를 넘겨, 그사이 다른 창에서 한 작업은 되돌리지 않는다.
   const reverting = useRef(false);
-  const revertLast = useCallback(async (back: boolean) => {
+  const revertLast = useCallback(async (back: boolean, undoId?: number) => {
     if (reverting.current) return;
     reverting.current = true;
     try {
-      const result = await client.request<OperationResult>("operation", { action: back ? "undo" : "redo" });
+      const result = await client.request<OperationResult>("operation", { action: back ? "undo" : "redo", undoId });
       const missing = result.missing ? ` (${result.missing}개는 그 뒤에 옮겨지거나 지워져 빠졌습니다)` : "";
-      setToast({ message: `${back ? "되돌렸습니다" : "다시 실행했습니다"}: ${result.label}${missing}`, [back ? "redo" : "undo"]: result.label });
+      setToast({ message: `${back ? "되돌렸습니다" : "다시 실행했습니다"}: ${result.label}${missing}`, [back ? "redo" : "undo"]: result.label, undoId: result.undoId });
     } catch (cause) {
       const message = cause instanceof Error ? cause.message : String(cause);
       // 원래 자리에 다른 파일이 생기는 등으로 막히면, 그 작업을 건너뛰고 앞의 작업을 되돌릴 수 있게 한다.
-      if (message.includes(skippableMessage)) setToast({ message, error: true, action: { label: "이 작업 건너뛰기", run: () => void skipBlocked(back) } });
+      if (message.includes(skippableMessage)) setToast({ message, error: true, action: { label: "이 작업 건너뛰기", run: () => void skipBlocked(back, undoId) } });
       else notify(message, true);
     } finally {
       reverting.current = false;
@@ -672,12 +672,12 @@ export default function App() {
   }, [notify]);
 
   // 되돌리지 못한 작업을 목록에서 뺀다. 파일은 바꾸지 않는다.
-  const skipBlocked = useCallback(async (back: boolean) => {
+  const skipBlocked = useCallback(async (back: boolean, undoId?: number) => {
     try {
-      const result = await client.request<OperationResult>("operation", { action: back ? "skipUndo" : "skipRedo" });
+      const result = await client.request<OperationResult>("operation", { action: back ? "skipUndo" : "skipRedo", undoId });
       const next = result.next ?? undefined, list = back ? "undo" : "redo";
       setHistory((old) => ({ ...old, [list]: next }));
-      setToast({ message: `건너뛰었습니다: ${result.label}. 파일은 그대로입니다.`, [list]: next });
+      setToast({ message: `건너뛰었습니다: ${result.label}. 파일은 그대로입니다.`, [list]: next, undoId: result.undoId });
     } catch (cause) {
       notify(cause instanceof Error ? cause.message : String(cause), true);
     }
@@ -1548,7 +1548,7 @@ export default function App() {
   const finishJob=useCallback((job:CodecJob)=>{
     if(job.state==="done"){
       setRevision(value=>value+1);
-      if(job.undo){finished.current={label:job.undo,at:performance.now()};setHistory({undo:job.undo});}
+      if(job.undo){finished.current={label:job.undo,undoId:job.undoId??undefined,at:performance.now()};setHistory({undo:job.undo});}
       notify(`UU ${job.kind==="uuencode"?"인코딩":"디코딩"} 완료: ${job.name}`);
     }
     else if(job.state==="error")notify(job.message??"작업에 실패했습니다.",true);
@@ -2688,8 +2688,8 @@ export default function App() {
                 ])}
                 snippets={result.snippets}
                 // 다 읽기 전에는 ‘없습니다’라고 하지 않는다.
-                empty={!indexReady || readingContent ? <strong>{indexReady ? "지금까지 읽은 문서에는 없습니다" : "인덱스를 불러오는 중입니다"}</strong> : !searching && (conditioned || (query && isDesktop && !searchContent)) ? <>
-                  <strong>검색 결과가 없습니다</strong>
+                empty={!indexReady ? <strong>인덱스를 불러오는 중입니다</strong> : readingContent || (!searching && (conditioned || (query && isDesktop && !searchContent))) ? <>
+                  <strong>{readingContent ? "지금까지 읽은 문서에는 없습니다" : "검색 결과가 없습니다"}</strong>
                   {conditioned && <button className="button secondary small" onClick={clearConditions}>유형·폴더·기간 조건 지우기</button>}
                   {query && isDesktop && !searchContent && <button className="button secondary small" onClick={() => setSearchContent(true)}>문서 본문에서도 찾기</button>}
                 </> : undefined}
@@ -3511,7 +3511,7 @@ export default function App() {
           {toast.error ? <CircleHelp size={17} /> : <CheckCheck size={17} />}
           <span>{toast.message}</span>
           {(toast.undo || toast.redo) && (
-            <button className="toast-action" title={`${toast.undo ? "실행 취소" : "다시 실행"}: ${toast.undo ?? toast.redo}`} onClick={() => void revertLast(!!toast.undo)}>
+            <button className="toast-action" title={`${toast.undo ? "실행 취소" : "다시 실행"}: ${toast.undo ?? toast.redo}`} onClick={() => void revertLast(!!toast.undo, toast.undoId)}>
               {toast.undo ? <Undo2 size={13} /> : <Redo2 size={13} />}
               {toast.undo ? "실행 취소" : "다시 실행"}
             </button>

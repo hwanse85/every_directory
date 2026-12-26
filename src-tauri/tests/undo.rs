@@ -45,17 +45,64 @@ impl Desk {
     }
 }
 
+// 이름이 같은 작업을 두 번 해도, 알림의 ‘실행 취소’와 ‘건너뛰기’는 그 알림이 가리키는 작업만 다룬다.
+#[test]
+fn a_notice_only_undoes_its_own_operation() {
+    let desk = Desk::new(&[("표.txt", "표"), ("가/x.txt", "가"), ("나/x.txt", "나")]);
+    let first = desk.run("copy", &["표.txt"], desk.to("가")).unwrap();
+    let second = desk.run("copy", &["표.txt"], desk.to("나")).unwrap();
+    assert_eq!(first["undo"], second["undo"]);
+    let id = |result: &Value| json!({"undoId":result["undoId"]});
+    for action in ["undo", "skipUndo"] {
+        assert!(desk.run(action, &[], id(&first)).unwrap_err().contains("그 뒤에 다른 작업을 했습니다"));
+    }
+    assert!(desk.root.join("가/표.txt").exists() && desk.root.join("나/표.txt").exists());
+    let undone = desk.run("undo", &[], id(&second)).unwrap();
+    assert!(desk.root.join("가/표.txt").exists() && !desk.root.join("나/표.txt").exists());
+    // 되돌리고 다시 실행해도 같은 작업을 가리킨다.
+    assert_eq!(undone["undoId"], second["undoId"]);
+    assert!(desk.run("redo", &[], id(&first)).is_err());
+    desk.run("redo", &[], id(&second)).unwrap();
+    assert!(desk.root.join("나/표.txt").exists());
+    let skipped = desk.run("skipUndo", &[], id(&second)).unwrap();
+    assert_eq!(skipped["undoId"], first["undoId"]);
+    desk.run("undo", &[], id(&first)).unwrap();
+    assert!(!desk.root.join("가/표.txt").exists() && desk.root.join("나/표.txt").exists());
+}
+
+// 한 작업에서 같은 자리를 두 번 거쳐도 되돌리면 처음과 같다.
+// ‘계약’ 폴더를 합치면서 들어온 파일이, 함께 고른 ‘사업A/계약/계약서.hwp’의 자리를 거쳐 한 칸 위로 옮겨진다.
+#[test]
+fn undoes_a_move_that_passes_one_place_twice() {
+    let desk = Desk::new(&[("사업A/계약/계약서.hwp", "A의 계약서"), ("사업A/계약/자료/표.xlsx", "A의 표"), ("백업/계약/계약서.hwp", "백업의 계약서"), ("백업/계약/별첨.hwp", "별첨"), ("백업/계약/자료/표.xlsx", "백업의 표"), ("백업/계약/자료/그림.png", "그림")]);
+    let mut request = desk.to("사업A");
+    request["conflict"] = json!({"all":"replace"});
+    desk.round_trip("move", &["백업/계약", "사업A/계약/계약서.hwp", "사업A/계약/자료"], request);
+}
+
+// 앱 휴지통 폴더를 직접 지웠으면 삭제한 파일은 되살릴 수 없지만, 그 앞의 작업은 바로 되돌릴 수 있다.
+#[test]
+fn a_removed_trash_folder_does_not_block_earlier_work() {
+    let desk = Desk::new(&[("가.txt", "가"), ("나.txt", "나")]);
+    desk.run("rename", &["가.txt"], json!({"name":"다.txt"})).unwrap();
+    desk.run("trash", &["나.txt"], json!({})).unwrap();
+    fs::remove_dir_all(desk.root.join(".every-directory-trash")).unwrap();
+    assert!(desk.run("undo", &[], json!({})).unwrap_err().contains("되돌리기 목록에서 뺐습니다"));
+    assert_eq!(desk.run("undo", &[], json!({})).unwrap()["label"], "‘가.txt’ 이름 변경");
+    assert!(desk.root.join("가.txt").exists());
+}
+
 // 여러 작업은 마지막 것부터 차례로 되돌리고, 새 작업을 하면 다시 실행 목록이 비워진다.
 #[test]
 fn undoes_in_reverse_order_and_clears_redo_after_new_work() {
     let desk = Desk::new(&[("보고서.txt", "내용"), ("보관/메모.txt", "메모")]);
     let start = desk.disk();
     desk.run("rename", &["보고서.txt"], json!({"name":"보고서_v2.txt"})).unwrap();
-    desk.run("move", &["보고서_v2.txt"], desk.to("보관")).unwrap();
-    desk.run("trash", &["보관/메모.txt"], json!({})).unwrap();
+    let moved = desk.run("move", &["보고서_v2.txt"], desk.to("보관")).unwrap();
+    let removed = desk.run("trash", &["보관/메모.txt"], json!({})).unwrap();
     // 알림의 ‘실행 취소’는 그 알림에 적힌 작업이 마지막일 때만 되돌린다.
-    assert!(desk.run("undo", &[], json!({"name":"‘보고서_v2.txt’ 이동"})).unwrap_err().contains("그 뒤에 다른 작업을 했습니다"));
-    assert_eq!(desk.run("undo", &[], json!({"name":"‘메모.txt’ 삭제"})).unwrap()["label"], "‘메모.txt’ 삭제");
+    assert!(desk.run("undo", &[], json!({"undoId":moved["undoId"]})).unwrap_err().contains("그 뒤에 다른 작업을 했습니다"));
+    assert_eq!(desk.run("undo", &[], json!({"undoId":removed["undoId"]})).unwrap()["label"], "‘메모.txt’ 삭제");
     for _ in 0..2 {
         desk.run("undo", &[], json!({})).unwrap();
     }
@@ -93,6 +140,38 @@ fn files_added_to_a_new_folder_survive_undo() {
     fs::write(desk.root.join("2026/01_계획/초안.hwp"), "초안").unwrap();
     assert!(desk.run("undo", &[], json!({})).unwrap_err().contains("01_계획/초안.hwp"));
     assert_eq!(desk.disk()["2026/01_계획/초안.hwp"], "초안");
+}
+
+// 복사하거나 사본으로 만든 폴더, 압축을 푼 폴더도 그 뒤에 넣은 것이 있으면 휴지통으로 보내지 않는다.
+#[test]
+fn files_added_to_a_copied_folder_survive_undo() {
+    let desk = Desk::new(&[("자료/원본.txt", "원본"), ("자료/그림/1.txt", "하나"), ("보관/메모.txt", "메모")]);
+    let mut zip = desk.to("");
+    zip["name"] = json!("자료.zip");
+    desk.run("zip", &["자료"], zip).unwrap();
+    let mut unzip = desk.to("");
+    unzip["name"] = json!("풀린 자료");
+    for (action, paths, extra, made) in [("copy", ["자료"], desk.to("보관"), "보관/자료"), ("duplicate", ["자료"], json!({}), "자료 사본"), ("unzip", ["자료.zip"], unzip, "풀린 자료")] {
+        desk.run(action, &paths, extra).unwrap();
+        let folder = desk.root.join(made);
+        assert!(folder.is_dir(), "{action}: {made}");
+        // 폴더를 열어 보기만 해도 생기는 파일이나 지운 파일은 넣은 것으로 보지 않는다.
+        fs::write(folder.join(".DS_Store"), "").unwrap();
+        for _ in 0..2 {
+            let added = desk.root.join(made).join("새 그림.txt");
+            fs::write(&added, "나중에 넣은 그림").unwrap();
+            let error = desk.run("undo", &[], json!({})).unwrap_err();
+            assert!(error.contains("그 뒤에 넣은 항목이 1개") && error.contains("건너뛸 수 있습니다"), "{action}: {error}");
+            assert_eq!(fs::read_to_string(&added).unwrap(), "나중에 넣은 그림");
+            fs::remove_file(&added).unwrap();
+            // 되돌렸다가 다시 실행한 폴더도 마찬가지다.
+            desk.run("undo", &[], json!({})).unwrap();
+            assert!(!folder.exists());
+            desk.run("redo", &[], json!({})).unwrap();
+            assert!(folder.is_dir());
+        }
+        desk.run("undo", &[], json!({})).unwrap();
+    }
 }
 
 // 드라이브가 빠졌거나 네트워크가 끊긴 동안 되돌리기를 눌러도 기록이 남아, 다시 연결한 뒤 되돌릴 수 있다.
@@ -206,7 +285,7 @@ fn asks_about_conflicts_and_follows_each_choice() {
         let key = |number: usize| conflicts[number]["key"].as_str().unwrap().to_owned();
         request["conflict"] = json!({"all":"ask","each":{key(0):"replace",key(1):"both",key(2):"skip"}});
         let done = desk.run(action, &names, request).unwrap();
-        assert_eq!((done["count"].as_u64(), done["skipped"].as_u64()), (Some(3), Some(1)));
+        assert_eq!((done["count"].as_u64(), done["skipped"].as_u64(), done["numbered"].as_u64()), (Some(3), Some(1), Some(1)));
         let after = desk.disk();
         assert_eq!(after["보관/바꿀.txt"], "새 내용");
         assert_eq!((after["보관/둘다.txt"].as_str(), after["보관/둘다 (1).txt"].as_str()), ("옛 내용", "새 내용"));
@@ -227,6 +306,17 @@ fn asks_about_conflicts_and_follows_each_choice() {
         let mut request = desk.to("보관");
         request["conflict"] = json!({"all":"both"});
         assert_eq!(desk.run(action, &["건너뛸.txt"], request).unwrap()["names"], json!(["건너뛸 (1).txt"]));
+    }
+}
+
+// 대소문자만 다른 이름의 파일을 바꾸거나 폴더를 합쳤다가 되돌리면 이름의 표기까지 그대로 돌아온다.
+#[test]
+fn names_that_differ_only_in_case_keep_their_spelling() {
+    let desk = Desk::new(&[("Plan.TXT", "새 내용"), ("Docs/A.txt", "새 내용"), ("Docs/b.txt", "새 파일"), ("Docs/Sub/c.txt", "새 폴더"), ("보관/plan.txt", "옛 내용"), ("보관/docs/a.txt", "옛 내용"), ("보관/docs/z.txt", "그대로")]);
+    for action in ["copy", "move"] {
+        let mut request = desk.to("보관");
+        request["conflict"] = json!({"all":"replace"});
+        desk.round_trip(action, &["Plan.TXT", "Docs"], request);
     }
 }
 

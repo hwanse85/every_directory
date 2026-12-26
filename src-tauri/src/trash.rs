@@ -1,7 +1,7 @@
 // 휴지통. 연결 폴더의 항목은 그 폴더 안 앱 휴지통에, 색인하지 않은 위치의 항목은 운영체제 휴지통에 보관한다.
 use crate::{
     model::{Root, TrashItem},
-    operations::move_unused,
+    operations::{move_unused, real},
     store::{now, Engine},
 };
 use std::{
@@ -47,6 +47,8 @@ fn root_of(engine: &Engine, path: &Path) -> Option<Root> {
 
 // 항목을 휴지통으로 옮긴다. 폴더를 버릴 때는 먼저 operations::protect로 연결 폴더가 들어 있지 않은지 확인한다.
 pub fn put(engine: &Engine, path: &Path) -> Result<Kept, String> {
+    // ‘Plan.txt’로 ‘plan.txt’를 바꿀 때처럼 표기만 다른 이름으로 가리켰어도, 디스크에 적힌 이름으로 보관해 그대로 되돌린다.
+    let path = &if path.is_symlink() { path.into() } else { real(path).file_name().map_or(path.into(), |name| path.with_file_name(name)) };
     let Some(root) = root_of(engine, path) else {
         let (mut kept, result) = put_system(&[path.into()]);
         return result.and_then(|()| kept.pop().ok_or_else(|| "휴지통으로 옮기지 못했습니다.".into()));

@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use windows::{
-    core::PCWSTR,
+    core::{HRESULT, PCWSTR},
     Win32::{
         System::Com::{
             CoCreateInstance, CoInitializeEx, CoUninitialize, IBindCtx, CLSCTX_INPROC_SERVER,
@@ -13,11 +13,17 @@ use windows::{
         },
         UI::Shell::{
             FileOperation, IFileOperation, IFileOperationProgressSink, IShellItem,
-            SHCreateItemFromParsingName, FOFX_DONTDISPLAYDESTPATH, FOFX_EARLYFAILURE,
-            FOFX_NOCOPYHOOKS, FOF_NOCONFIRMMKDIR, FOF_NOERRORUI, FOF_NO_CONNECTED_ELEMENTS,
+            SHCreateItemFromParsingName, COPYENGINE_E_USER_CANCELLED, FOFX_DONTDISPLAYDESTPATH,
+            FOFX_EARLYFAILURE, FOFX_NOCOPYHOOKS, FOF_NOCONFIRMMKDIR, FOF_NOERRORUI,
+            FOF_NO_CONNECTED_ELEMENTS,
         },
     },
 };
+
+// 진행 창에서 [취소]를 눌러 멈췄을 때의 말. 이때는 까닭을 찾지 않는다.
+const CANCELLED: &str = "작업을 취소했습니다.";
+// 취소를 뜻하는 다른 오류 번호(ERROR_CANCELLED)
+const WIN32_CANCELLED: HRESULT = HRESULT(0x8007_04C7_u32 as i32);
 
 fn wide(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain(Some(0)).collect()
@@ -92,9 +98,10 @@ pub(crate) fn transfer(plans: &[(PathBuf, PathBuf)], moving: bool) -> Result<(),
         .join()
         .map_err(|_| "Windows 파일 작업 스레드가 종료되었습니다.".to_string())?;
     // Windows는 어느 파일에서 왜 멈췄는지 알려 주지 않는다. 끝나지 않은 첫 항목에서 열리지 않는 파일을 찾아 까닭과 할 일을 알린다.
-    result.map_err(|error| match plans.iter().find(|(source, target)| fs::symlink_metadata(target).is_err() || (moving && source.exists())) {
+    let unfinished = |error: &String| plans.iter().find(|(source, target)| error != CANCELLED && (fs::symlink_metadata(target).is_err() || (moving && source.exists())));
+    result.map_err(|error| match unfinished(&error) {
         Some((source, target)) => match blocked(source, moving) {
-            Some((file, reason)) => crate::operations::explain(reason, &file, target),
+            Some((file, reason)) => format!("작업이 끝나기 전에 멈췄습니다. {}", crate::operations::explain(reason, &file, target)),
             None => format!("{}: {error}", source.file_name().unwrap_or_default().to_string_lossy()),
         },
         None => error,
@@ -161,9 +168,9 @@ fn perform(plans: &[(PathBuf, PathBuf)], moving: bool) -> Result<(), String> {
             };
             result.map_err(|error| error.to_string())?;
         }
-        operation
-            .PerformOperations()
-            .map_err(|error| error.to_string())?;
+        operation.PerformOperations().map_err(|error| {
+            if [COPYENGINE_E_USER_CANCELLED, WIN32_CANCELLED].contains(&error.code()) { CANCELLED.into() } else { error.to_string() }
+        })?;
         if operation
             .GetAnyOperationsAborted()
             .map_err(|error| error.to_string())?

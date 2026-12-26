@@ -6,6 +6,7 @@ import { FileRow, modifiedText } from "./FileRow";
 import { Modal } from "./Modal";
 
 // 이름만 조금씩 다른 같은 문서를 최신순으로 모아 보여 주고, 고른 파일보다 새 버전이 있으면 알려 준다.
+// 이름의 날짜나 차수만 다르면 날마다 새로 쓴 문서일 수도 있어 ‘버전’이라고 단정하지 않는다.
 export function Versions({ client, entry, roots, onOpen, onPreview, onReveal, onClose }: {
   client: IndexClient;
   entry: FileEntry;
@@ -36,7 +37,7 @@ export function Versions({ client, entry, roots, onOpen, onPreview, onReveal, on
       key={item.id}
       entry={item}
       root={roots.find((root) => root.id === item.rootId)}
-      marks={<>{item.id === newest?.id && <em className="mark-newest">최신</em>}{item.id === entry.id && <em>고른 파일</em>}</>}
+      marks={<>{item.id === newest?.id && <em className="mark-newest">{found?.dated ? "가장 최근" : "최신"}</em>}{item.id === entry.id && <em>고른 파일</em>}</>}
     >
       {item.kind === "file" && <button className="icon-button" aria-label={`${item.name} 미리보기`} title="미리보기" onClick={() => onPreview(item)}><Eye size={14} /></button>}
       <button className="icon-button" aria-label={`${item.name} 열기`} title="기본 앱으로 열기" onClick={() => onOpen(item)}><ExternalLink size={14} /></button>
@@ -52,16 +53,16 @@ export function Versions({ client, entry, roots, onOpen, onPreview, onReveal, on
           <div className={`versions-notice ${newer > 0 ? "newer" : ""}`} role="status">
             <span>
               {newer > 0
-                ? <>고른 파일보다 최근에 고친 버전이 <strong>{newer}개</strong> 있습니다. 가장 최신은 ‘{newest.name}’({modifiedText(newest)})입니다.</>
+                ? <>고른 파일보다 최근에 고친 {found.dated ? "파일" : "버전"}이 <strong>{newer}개</strong> 있습니다. 가장 {found.dated ? "최근 것은" : "최신은"} ‘{newest.name}’({modifiedText(newest)})입니다.{found.dated && " 이름의 날짜나 차수만 다르니, 날마다 새로 쓰는 문서라면 다른 문서일 수 있습니다."}</>
                 : found.total > 1 ? "고른 파일이 가장 최신입니다." : "다른 버전을 찾지 못했습니다."}
               {found.similar.length > 0 && " 이름이 비슷한 다른 파일도 아래에 있으니 같은 문서인지 확인해 주세요."}
             </span>
-            {newer > 0 && <button className="button primary small" onClick={() => onOpen(newest)}><ExternalLink size={13} />최신 버전 열기</button>}
+            {newer > 0 && <button className="button primary small" onClick={() => onOpen(newest)}><ExternalLink size={13} />{found.dated ? "가장 최근 파일 열기" : "최신 버전 열기"}</button>}
           </div>
           <div className="versions-lists">
             <ul className="picked-files" aria-label="같은 문서의 버전">{found.entries.filter(nearby).map(row)}</ul>
             {similar.length > 0 && <>
-              <h3 id="versions-similar">이름이 비슷한 다른 파일 <small>날짜나 차수가 다르거나 뒤에 다른 말이 더 붙어 있습니다 · 최근 것부터 최대 10개</small></h3>
+              <h3 id="versions-similar">이름이 비슷한 다른 파일 <small>날짜나 차수, 이름 뒤에 붙은 말이 다릅니다 · 최대 10개</small></h3>
               <ul className="picked-files" aria-labelledby="versions-similar">{similar.map(row)}</ul>
             </>}
           </div>

@@ -159,6 +159,8 @@ pub struct Operation {
     pub name: Option<String>,
     pub rule: Option<RenameRule>,
     pub trash_id: Option<String>,
+    // 알림의 단추로 되돌리거나 건너뛸 작업의 번호. 없으면 마지막 작업이다.
+    pub undo_id: Option<u64>,
     pub image: Option<ImageOptions>,
     // 목록으로 이름을 바꾸거나(고른 순서대로) 폴더를 여러 개 만들 때(‘상위/하위’)의 이름들
     #[serde(default)]

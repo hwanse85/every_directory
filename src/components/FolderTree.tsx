@@ -25,7 +25,6 @@ function Branch({name,location,context,depth=0}:{name:string;location:Location;c
   const key=treeKey(location),open=context.expanded.has(key);
   const selected=context.current.rootId===location.rootId&&context.current.path===location.path;
   const [children,setChildren]=useState<FileEntry[]>([]);
-  const [loading,setLoading]=useState(false);
   const [loaded,setLoaded]=useState(false);
   const [error,setError]=useState("");
   const [retry,setRetry]=useState(0);
@@ -33,11 +32,11 @@ function Branch({name,location,context,depth=0}:{name:string;location:Location;c
   // 파일이 바뀌어 다시 읽는 동안 펼친 폴더는 지금 모습을 유지한다. 접은 폴더는 하위 폴더가 생겼을 수 있으므로 다시 펼칠 수 있게 한다.
   useEffect(()=>{if(!open)setLoaded(false);},[context.revision]);
   useEffect(()=>{
-    if(!open){setLoading(false);return;}
-    let alive=true;setLoading(true);setError("");
+    if(!open)return;
+    let alive=true;setError("");
     context.client.request<FileEntry[]>("list",location).then(items=>{
       if(alive){setChildren(items.filter(entry=>entry.kind==="directory").sort((a,b)=>fileCollator.compare(a.name,b.name)));setLoaded(true);}
-    }).catch(cause=>{if(alive)setError(String(cause));}).finally(()=>{if(alive)setLoading(false);});
+    }).catch(cause=>{if(alive)setError(String(cause));});
     return()=>{alive=false;};
   },[open,location.rootId,location.path,context.client,context.revision,retry]);
   useEffect(()=>{
@@ -47,7 +46,8 @@ function Branch({name,location,context,depth=0}:{name:string;location:Location;c
   },[selected]);
   const visible=children.filter(entry=>visibleFile(entry,{...context.preferences,showHidden:context.showHidden})||onTreePath({rootId:entry.rootId,path:entry.path},context.current));
   const expandable=!loaded||Boolean(visible.length)||Boolean(error);
-  const waiting=loading&&!loaded;
+  // 펼친 폴더는 나타난 순간부터 다 읽을 때까지 읽는 중이다.
+  const waiting=open&&!loaded&&!error;
   return <div ref={item} className="tree-node" role="treeitem" tabIndex={-1} aria-label={name} aria-level={depth+1}
     aria-selected={selected} aria-expanded={expandable?open:undefined} aria-busy={waiting||undefined}
     data-tree-key={key} data-tree-location={JSON.stringify(location)}>

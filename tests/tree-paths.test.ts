@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import {createElement} from "react";
+import {renderToStaticMarkup} from "react-dom/server";
+import {FolderTree} from "../src/components/FolderTree";
 import {onTreePath,restoreTreeExpansion,treeAncestors,treeIndent,treeKey} from "../src/treePaths";
 
 test("tree follows only whole path segments inside the current root",()=>{
@@ -16,6 +19,12 @@ test("tab expansion restores valid saved branches and always reveals its current
   const restored=restoreTreeExpansion([other,"invalid",null,'[1,2]'],{rootId:"a",path:"문서"});
   assert.deepEqual([...restored],[other,treeKey({rootId:"a",path:""}),treeKey({rootId:"a",path:"문서"})]);
   assert.notEqual(treeKey({rootId:"a:b",path:"c"}),treeKey({rootId:"a",path:"b:c"}));
+});
+test("an open folder is busy from the moment it appears until it is read",()=>{
+  const client={request:()=>new Promise(()=>{})} as never;
+  const root={id:"a",name:"자료",absolutePath:"/자료"} as never;
+  const tree=renderToStaticMarkup(createElement(FolderTree,{roots:[root],location:{rootId:"a",path:""},client,revision:0,onNavigate:()=>{},storageKey:"tree",showHidden:false,label:"폴더"}));
+  assert.match(tree,/role="treeitem"[^>]*aria-expanded="true"[^>]*aria-busy="true"/);
 });
 test("tree indent narrows at deep levels and always leaves room for the name",()=>{
   assert.deepEqual([0,1,2,3,5,6,8].map(depth=>treeIndent(depth,400)),[0,12,24,32,48,52,60]);

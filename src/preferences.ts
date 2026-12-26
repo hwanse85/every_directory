@@ -48,7 +48,13 @@ export function loadPreferences():Promise<Preferences>{
  if(!loaded)loaded=(isTauri()?invoke<Preferences&{preferencesWarning?:string}>("preferences_control",{next:null}):Promise.resolve(cached)).then(p=>{warning=(p as Preferences&{preferencesWarning?:string}).preferencesWarning??"";publish(normalizePreferences(p));return cached;}).catch(error=>{loaded=undefined;throw error;});
  return loaded.then(()=>cached);
 }
-export async function updatePreferences(p:Preferences){const next=isTauri()?await invoke<Preferences>("preferences_control",{next:p}):normalizePreferences(p);warning="";publish(next);return next;}
+// 연달아 바꾼 설정은 차례로 저장한다. 겹쳐 보내면 먼저 고른 값이 나중에 저장될 수 있다.
+let saving:Promise<unknown>=Promise.resolve();
+export function updatePreferences(p:Preferences):Promise<Preferences>{
+ const save=saving.then(()=>isTauri()?invoke<Preferences>("preferences_control",{next:p}):normalizePreferences(p)).then(next=>{warning="";publish(next);return next;});
+ saving=save.catch(()=>undefined);
+ return save;
+}
 export function usePreferences(){const [p,set]=useState(cached);const [error,setError]=useState("");useEffect(()=>{subscribers.add(set);let active=true;void loadPreferences().then(()=>{if(active)setError(warning);}).catch(e=>{if(active)setError(String(e));});return()=>{active=false;subscribers.delete(set);};},[]);return {preferences:p,preferencesError:error};}
 import.meta.hot?.dispose(()=>{void bridge?.then(remove=>remove());});
 export function temporaryFile(name:string){return /^(~\$|\.~lock\.|\.#)|\.(tmp|temp|swp|swo)$/i.test(name);}

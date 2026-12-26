@@ -87,7 +87,12 @@ fn sweep(folder: &Path, log: &mut Log) {
 // 임시 폴더에 준비한 새 항목(ready)을 대상 자리에 놓고 적는다. 있던 파일은 그 직전에 휴지통으로 보내고, 놓지 못하면 제자리로 돌린다.
 fn place(engine: &Engine, ready: &Path, plan: &Plan, done: Change, log: &mut Log) -> Result<(), String> {
     let kept = if plan.replace { Some(trash::put(engine, &plan.target)?) } else { None };
-    if let Err(error) = move_unused(ready, &plan.target) {
+    put_down(ready, &plan.target, kept, done, log)
+}
+
+// 비운 자리에 새 항목을 놓고 적는다. 놓지 못하면 휴지통으로 보낸 파일(kept)을 제자리로 돌린다.
+fn put_down(ready: &Path, target: &Path, kept: Option<trash::Kept>, done: Change, log: &mut Log) -> Result<(), String> {
+    if let Err(error) = move_unused(ready, target) {
         if let Some(kept) = kept {
             if let Err(failed) = trash::restore(&kept) {
                 let place = if kept.lost() { "바꾸려던 파일은 이 앱에서 되살릴 수 없습니다. 운영체제 휴지통을 확인해 주세요.".into() } else { format!("바꾸려던 파일은 휴지통에 있습니다: {failed}") };
@@ -121,14 +126,23 @@ pub(crate) fn save(engine: &Engine, target: &Path, write: impl FnOnce(&Path) -> 
     let staging = staging(&folder)?;
     let ready = staging.path().join("result");
     write(&ready)?;
-    let plan = Plan { source: ready.clone(), target: target.clone(), replace: there.is_some() };
-    let Err(error) = place(engine, &ready, &plan, Change::Created(target.clone()), &mut Log::default()) else { return Ok(()) };
-    // 맥에서 연 공유 폴더처럼 휴지통이 없는 곳에서는, 저장 창에서 ‘바꾸기’를 확인받은 대로 있던 파일을 바로 바꾼다.
-    let old = staging.path().join("old");
-    if there.is_none() || move_unused(&target, &old).is_err() {
-        return Err(error);
-    }
-    move_unused(&ready, &target).inspect_err(|_| drop(move_unused(&old, &target)))
+    let kept = match there {
+        None => None,
+        Some(there) => match trash::put(engine, &target) {
+            Ok(kept) => Some(kept),
+            // Windows는 휴지통이 없는 드라이브면 완전히 지울지 직접 묻는다. 거절한 파일은 그대로 둔다.
+            Err(error) if cfg!(windows) => return Err(error),
+            // 맥에서 연 공유 폴더처럼 휴지통이 없는 곳에서는, 저장 창에서 ‘바꾸기’를 확인받은 파일을 새 파일로 한 번에 바꾼다.
+            Err(_) => {
+                let now = fs::symlink_metadata(&target).map_err(|error| explain(error, &target, &target))?;
+                if (now.len(), now.modified().ok()) != (there.len(), there.modified().ok()) {
+                    return Err(format!("저장하는 동안 다른 프로그램이 이 파일을 바꿨습니다: {}. 내용을 확인한 뒤 다시 저장해 주세요.", name.to_string_lossy()));
+                }
+                return fs::rename(&ready, &target).map_err(|error| explain(error, &target, &target));
+            }
+        },
+    };
+    put_down(&ready, &target, kept, Change::Created(target.clone()), &mut Log::default())
 }
 
 // 작업하는 동안 새 항목을 담아 두는 숨은 폴더를 대상 폴더 안에 만든다. 돌려준 값이 사라질 때 안의 항목과 함께 지워진다.
@@ -338,7 +352,8 @@ pub fn run(engine: &Engine, sources: &[PathBuf], destination: &Path, moving: boo
     if !conflicts.is_empty() {
         return Ok(json!({"count": 0, "conflicts": conflicts}));
     }
-    // 한 항목이면 새 이름도 알려 준다. 겹쳐서 번호가 붙었을 수 있다.
+    // 겹쳐서 번호를 붙인 항목 수. 한 항목이면 새 이름도 알려 준다.
+    let numbered = plans.iter().filter(|plan| plan.target.file_name() != plan.source.file_name()).count();
     let names: Vec<String> = match &plans[..] {
         [only] if merged.is_empty() => vec![only.target.file_name().unwrap_or_default().to_string_lossy().into_owned()],
         _ => vec![],
@@ -351,7 +366,7 @@ pub fn run(engine: &Engine, sources: &[PathBuf], destination: &Path, moving: boo
     } else {
         copy(engine, &plans, destination, log)?;
     }
-    Ok(json!({"count": sources.len() - skipped, "skipped": skipped, "names": names}))
+    Ok(json!({"count": sources.len() - skipped, "skipped": skipped, "names": names, "numbered": numbered}))
 }
 
 #[cfg(test)]
@@ -474,5 +489,41 @@ mod tests {
         assert!(error.contains("‘표 (1).txt’"), "{error}");
         let after = desk.look();
         assert_eq!((&*after["가/표.txt"], &*after["나/표.txt"], &*after["나/표 (1).txt"]), ("다른 프로그램이 저장한 표", "옛 표", "새 표"));
+    }
+
+    // 저장 창에서 ‘바꾸기’를 고른 뒤 다른 프로그램이 같은 파일을 저장해도 어느 쪽도 잃지 않는다.
+    #[test]
+    fn saving_never_drops_a_file_written_meanwhile() {
+        let desk = Desk::new(&[("목록.csv", "옛 목록")]);
+        let (target, trash) = (desk.root.join("목록.csv"), desk.root.join(trash::FOLDER));
+        let now = || fs::read_to_string(&target).unwrap();
+        let kept = |text: &str| fs::read_dir(&trash).unwrap().flatten().any(|item| fs::read_to_string(item.path()).is_ok_and(|content| content == text));
+        // 새 목록을 쓰는 사이에 other를 저장한 다른 프로그램을 흉내 낸다.
+        let save = |content: &str, other: Option<&str>| {
+            save(&desk.engine, &target, |output| {
+                fs::write(output, content).unwrap();
+                other.map_or(Ok(()), |other| fs::write(&target, other).map_err(|error| error.to_string()))
+            })
+        };
+        save("새 목록", Some("다른 프로그램의 목록")).unwrap();
+        assert_eq!(now(), "새 목록");
+        assert!(kept("다른 프로그램의 목록"));
+        // 있던 파일을 휴지통으로 보낸 직후에 다른 프로그램이 그 자리에 저장했다.
+        let ready = desk.root.join("준비.csv");
+        fs::write(&ready, "더 새 목록").unwrap();
+        let old = trash::put(&desk.engine, &target).unwrap();
+        fs::write(&target, "그 사이 저장한 목록").unwrap();
+        let error = put_down(&ready, &target, Some(old), Change::Created(target.clone()), &mut Log::default()).unwrap_err();
+        assert!(error.contains("휴지통에 있습니다"), "{error}");
+        assert_eq!(now(), "그 사이 저장한 목록");
+        assert!(kept("새 목록"));
+        // 휴지통을 쓸 수 없는 곳. 그 사이 바뀐 파일은 건드리지 않는다. Windows에서는 완전히 지울지 물어 거절한 때와 같다.
+        fs::remove_dir_all(&trash).unwrap();
+        fs::write(&trash, "폴더가 아님").unwrap();
+        assert!(save("또 새 목록", Some("다른 사람이 고친 목록")).is_err());
+        assert_eq!(now(), "다른 사람이 고친 목록");
+        let result = save("마지막 목록", None);
+        assert_eq!((result.is_ok(), &*now()), if cfg!(windows) { (false, "다른 사람이 고친 목록") } else { (true, "마지막 목록") });
+        assert!(desk.look().keys().all(|path| !path.contains(".ed-work-")));
     }
 }

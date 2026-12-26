@@ -1,7 +1,7 @@
 // 파일·폴더를 uuencode 텍스트로 바꾸고(폴더는 ZIP으로 묶은 뒤), uudecode로 되살린다.
 // 큰 파일도 화면이 멈추지 않도록 백그라운드에서 실행하고 진행률을 ed-job 이벤트로 보낸다.
 use crate::{model::Location, operations::validate_name, store::Engine, undo};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::{
     collections::HashSet,
     fs::File,
@@ -147,8 +147,8 @@ fn decode_file(source: &Path, output: &mut impl Write, tick: &mut dyn FnMut(u64)
     Err(if header.is_some() { "end 줄이 없습니다. 파일이 중간에 끊겼을 수 있습니다." } else { "begin 줄을 찾지 못했습니다. uuencode 파일이 아닙니다." }.into())
 }
 
-// 작업 하나를 끝까지 실행하고, 되돌릴 때 보여 줄 작업 이름을 돌려준다. 결과는 같은 폴더의 임시 폴더에 쓴 뒤 다 되면 새 이름으로 옮긴다.
-fn run(engine: &Arc<Engine>, kind: &str, source: &Path, target: &Path, progress: &mut Progress, cancelled: &dyn Fn() -> bool) -> Result<String, String> {
+// 작업 하나를 끝까지 실행하고, 되돌릴 작업의 이름과 번호가 든 결과를 돌려준다. 결과는 같은 폴더의 임시 폴더에 쓴 뒤 다 되면 새 이름으로 옮긴다.
+fn run(engine: &Arc<Engine>, kind: &str, source: &Path, target: &Path, progress: &mut Progress, cancelled: &dyn Fn() -> bool) -> Result<Value, String> {
     let folder = target.parent().ok_or("저장할 폴더가 없습니다.")?;
     let staging = crate::transfer::staging(folder)?;
     let output = staging.path().join("result");
@@ -185,13 +185,13 @@ fn run(engine: &Arc<Engine>, kind: &str, source: &Path, target: &Path, progress:
         writer.flush().map_err(|e| e.to_string())?;
     }
     crate::operations::move_unused(&output, target)?;
-    let label = undo::label(&[target.to_path_buf()], "만들기");
-    let _ = crate::operations::perform(engine, |log| {
-        log.label = label.clone();
+    // 결과 파일은 이미 만들었으므로, 색인을 고치지 못해도 실패로 알리지 않는다.
+    let done = crate::operations::perform(engine, |log| {
+        log.label = undo::label(&[target.to_path_buf()], "만들기");
         log.add(undo::Change::Created(target.to_path_buf()));
         Ok(json!({}))
     });
-    Ok(label)
+    Ok(done.unwrap_or_default())
 }
 
 // uuencode·uudecode 작업을 시작하고 작업 번호를 돌려준다. 결과 파일은 원본과 같은 폴더에 만든다.
@@ -228,8 +228,8 @@ pub fn codec_job(window: tauri::WebviewWindow, engine: State<'_, Arc<Engine>>, j
             Err(error) if error == "cancelled" => ("cancelled", String::new()),
             Err(error) => ("error", error.clone()),
         };
-        let total = progress.total;
-        let _ = app.emit("ed-job", json!({"id":id,"kind":action,"name":name,"done":if state=="done"{total}else{0},"total":total,"state":state,"message":message,"output":target,"undo":result.ok()}));
+        let (total, done) = (progress.total, result.unwrap_or_default());
+        let _ = app.emit("ed-job", json!({"id":id,"kind":action,"name":name,"done":if state=="done"{total}else{0},"total":total,"state":state,"message":message,"output":target,"undo":done["undo"],"undoId":done["undoId"]}));
     });
     Ok(id)
 }

@@ -145,6 +145,13 @@
     await press("용역 계약서_진짜최종.txt 위치 열기");
     await until(() => !dialog() && find("용역 계약서_진짜최종.txt")?.classList.contains("selected"), "버전 위치 열기");
     verify("버전이 있는 폴더를 탐색창에서 엶", true);
+    // 날짜만 다르면 고친 버전인지 날마다 새로 쓴 문서인지 알 수 없으므로 ‘최신 버전’이라고 단정하지 않는다.
+    await menu("운영계획_2026-03-02.txt", "버전", "버전 모아 보기");
+    await until(() => dialog()?.querySelectorAll(`${versions} .picked-detail`).length === 2, "날짜만 다른 파일 목록");
+    const notice = dialog().querySelector(".versions-notice.newer").textContent;
+    verify("날짜만 다른 파일은 버전이라고 단정하지 않고 다른 문서일 수 있음을 알림", notice.includes("최근에 고친 파일이 1개") && notice.includes("다른 문서일 수 있습니다") && notice.includes("가장 최근 파일 열기") && !dialog().textContent.includes("최신"), notice);
+    dialog().dispatchEvent(new Event("cancel", { cancelable: true }));
+    await until(() => !dialog(), "버전 창 닫기");
   });
 
   await section("새 버전으로 복제", async () => {

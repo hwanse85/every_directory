@@ -127,8 +127,8 @@ export default function QuickSearch() {
   const [searching, setSearching] = useState(false);
   const [busy, setBusy] = useState(false);
   // 아래쪽 알림. undo는 그 자리에서 되돌릴 수 있는 작업의 이름이다.
-  const [notice, setNotice] = useState<{ text: string; undo?: string }>({ text: "" });
-  const setMessage = (text: string, undo?: string) => setNotice({ text, undo });
+  const [notice, setNotice] = useState<{ text: string; undo?: string; undoId?: number }>({ text: "" });
+  const setMessage = (text: string, done?: OperationResult) => setNotice({ text, undo: done?.undo, undoId: done?.undoId });
   const [error, setError] = useState("");
   const [partial, setPartial] = useState(false);
   // 한/영 자판을 바꿔 찾았을 때의 검색어와, 보정 없이 그대로 찾기로 한 검색어
@@ -480,20 +480,22 @@ export default function QuickSearch() {
         setMessage(collected ? "모음에서 뺐습니다." : `모음에 담았습니다. 모두 ${next.basket.length}개 · 메인 창의 ‘모음’에서 한 번에 보내세요.`);
       } else if (action === "versions") {
         const found = await client.request<VersionList>("versions", location);
-        if (found.entries.length < 2) {
+        // 같은 문서의 버전 다음에, 이름이 비슷해 확인이 필요한 파일을 이어 보여 준다.
+        const files = [...found.entries, ...found.similar];
+        if (files.length < 2) {
           setView("results");
-          setMessage("이름이 비슷한 다른 버전은 없습니다.");
+          setMessage("다른 버전이나 이름이 비슷한 파일이 없습니다.");
           return;
         }
         openChoices({
           title: `‘${found.title}’ 버전 ${found.total}개 · 최근에 고친 순서`,
-          items: found.entries.map((version, index) => ({
-            label: `${version.name}${index === 0 ? " (최신)" : ""}`,
-            detail: `${modifiedText(version)} · ${locationLabel(roots.find((root) => root.id === version.rootId), version.parent)}`,
+          items: files.map((version, index) => ({
+            label: `${version.name}${index === 0 && found.total > 1 ? (found.dated ? " (가장 최근)" : " (최신)") : ""}`,
+            detail: `${index < found.entries.length ? "" : "이름이 비슷한 다른 파일 · "}${modifiedText(version)} · ${locationLabel(roots.find((root) => root.id === version.rootId), version.parent)}`,
             value: String(index),
           })),
           choose: async (index) => {
-            const version = found.entries[Number(index)];
+            const version = files[Number(index)];
             await client.request("operation", { action: "open", entries: [{ rootId: version.rootId, path: version.path }] });
             await record(version);
             await quickControl("hide");
@@ -616,7 +618,7 @@ export default function QuickSearch() {
     try {
       const result = await client.request<OperationResult>("operation", { action: "rename", entries: [{ rootId: entry.rootId, path: entry.path }], name });
       setView("results");
-      setMessage(`‘${name}’(으)로 이름을 바꿨습니다.`, result.undo);
+      setMessage(`‘${name}’(으)로 이름을 바꿨습니다.`, result);
       setRevision((n) => n + 1);
     } catch (cause) {
       setError(String(cause));
@@ -696,7 +698,7 @@ export default function QuickSearch() {
     }
     const name = result.names?.[0] ?? target.name;
     setView("results");
-    setMessage(name === target.name ? `‘${place}’ 폴더에 복사했습니다.` : `‘${place}’ 폴더에 ‘${name}’(으)로 복사했습니다.`, result.undo);
+    setMessage(name === target.name ? `‘${place}’ 폴더에 복사했습니다.` : `‘${place}’ 폴더에 ‘${name}’(으)로 복사했습니다.`, result);
     await record(target);
   }
 
@@ -707,7 +709,7 @@ export default function QuickSearch() {
     setBusy(true);
     setError("");
     try {
-      const result = await client.request<OperationResult>("operation", { action: "undo", name: notice.undo });
+      const result = await client.request<OperationResult>("operation", { action: "undo", undoId: notice.undoId });
       setMessage(`되돌렸습니다: ${result.label}`);
       setRevision((n) => n + 1);
     } catch (cause) {
@@ -1024,7 +1026,7 @@ export default function QuickSearch() {
               )}
             </div>
             <div className="quick-copy-confirm">
-              <span>같은 이름이 있으면 번호를 붙여 복사합니다.</span>
+              <span>같은 이름이 있으면 어떻게 할지 먼저 묻습니다.</span>
               <button
                 disabled={!destination || busy}
                 onClick={() => void copyToDestination()}

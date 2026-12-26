@@ -45,6 +45,15 @@
    await clip("save",first.id,{destination:root.absolutePath+"/history-export.txt"});verify("저장 창에서 바꾸기를 고른 기존 파일은 휴지통에 보관",(await invoke("ed_request",{kind:"trash",payload:{}})).some(item=>item.name==="history-export.txt"));
    document.querySelector('[aria-label="도구 열기"]').click();await wait(()=>button("클립보드"),"도구 탭");verify("도구 안에 파일 도구·클립보드 별도 탭",!!button("파일 도구")&&!!button("클립보드"));button("클립보드").click();await wait(()=>document.querySelector('.clipboard-list [role="option"]'),"이력 화면");verify("클립보드 전용 화면에서 목록과 미리보기 제공",!!document.querySelector('.clipboard-preview'));
    value(document.querySelector('[aria-label="클립보드 이력 검색"]'),"needle-at-end");await wait(()=>document.querySelectorAll('.clipboard-list [role="option"]').length===1,"본문 이력 검색 화면");verify("이력 검색 UI는 본문 일치 결과를 표시",true);
+   // 파일 이력을 폴더에 저장한 뒤 단추로 되돌린다. 운영체제의 폴더 고르기 창은 대신 답한다.
+   value(document.querySelector('[aria-label="클립보드 이력 검색"]'),"");(await wait(()=>document.querySelector('.clipboard-list [data-kind="files"]'),"파일 이력")).click();await wait(()=>document.querySelector('.clipboard-preview pre')?.textContent.endsWith("업무 보고서.txt"),"파일 이력 미리보기");
+   const original=window.fetch;const saveCopy=()=>{window.fetch=(url,options)=>{if(!decodeURIComponent(String(url)).includes("plugin:dialog|open"))return original(url,options);window.fetch=original;return Promise.resolve(new Response(JSON.stringify(root.absolutePath+"/문서"),{headers:{"Tauri-Response":"ok","content-type":"application/json"}}));};button("사본 저장").click();};
+   const saved=async name=>(await invoke("ed_request",{kind:"list",payload:{rootId:root.id,path:"문서"}})).some(e=>e.name===name);const status=()=>document.querySelector('.clipboard-actions ~ [role="status"]');const undo=()=>status().querySelector("button");
+   saveCopy();await wait(undo,"저장 뒤 실행 취소 단추");verify("파일 이력을 고른 폴더에 저장하고 실행 취소를 제안",undo().textContent==="실행 취소"&&await saved("업무 보고서.txt"));
+   undo().click();await wait(()=>status().textContent.startsWith("되돌렸습니다: "),"저장 되돌리기");verify("그 단추로 저장한 사본을 되돌림",!(await saved("업무 보고서.txt"))&&!undo());
+   saveCopy();await wait(()=>undo()&&status().textContent.startsWith("사본을 저장했습니다."),"다시 저장");saveCopy();await wait(()=>status().textContent.includes("‘업무 보고서 (1).txt’(으)로 저장했습니다"),"번호를 붙인 이름 안내");
+   verify("같은 이름이 있으면 번호를 붙여 저장하고 새 이름을 알림",await saved("업무 보고서.txt")&&await saved("업무 보고서 (1).txt"));
+   undo().click();await wait(()=>status().textContent.startsWith("되돌렸습니다: "),"번호를 붙인 사본 되돌리기");verify("번호를 붙인 사본만 되돌림",await saved("업무 보고서.txt")&&!(await saved("업무 보고서 (1).txt")));
    await clip("delete",match.items[0].id);verify("개별 이력 삭제",!(await clip("list")).items.some(c=>c.id===match.items[0].id));
    report.restart=true;
   }
