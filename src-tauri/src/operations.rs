@@ -281,7 +281,7 @@ pub fn perform(engine: &Arc<Engine>, work: impl FnOnce(&mut Log) -> Result<Value
     let worked = Instant::now();
     let refreshed = if log.touched.is_empty() { Ok(()) } else { engine.refresh(&log.touched) };
     let undoable = !log.changes.is_empty();
-    let id = undoable.then(|| engine.history.lock().unwrap().record(log.label.clone(), log.changes, log.counts));
+    let id = undoable.then(|| engine.history.lock().unwrap().record(log.label.clone(), log.changes, log.contents));
     // 일부만 끝나고 멈췄으면 끝난 부분을 되돌릴 수 있다고 함께 알린다.
     let mut result = result.map_err(crate::file_clipboard::plain_error).map_err(|error| if undoable { format!("{error} · 먼저 끝난 항목은 실행 취소로 되돌릴 수 있습니다.") } else { error })?;
     refreshed?;

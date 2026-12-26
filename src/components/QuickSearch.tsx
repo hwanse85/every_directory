@@ -488,10 +488,10 @@ export default function QuickSearch() {
           return;
         }
         openChoices({
-          title: `‘${found.title}’ 버전 ${found.total}개 · 최근에 고친 순서`,
+          title: found.dated ? `‘${found.title}’ 파일 ${found.total}개 · 날짜나 차수가 달라 다른 문서일 수 있습니다` : `‘${found.title}’ 버전 ${found.total}개 · 최근에 고친 순서`,
           items: files.map((version, index) => ({
             label: `${version.name}${index === 0 && found.total > 1 ? (found.dated ? " (가장 최근)" : " (최신)") : ""}`,
-            detail: `${index < found.entries.length ? "" : "이름이 비슷한 다른 파일 · "}${modifiedText(version)} · ${locationLabel(roots.find((root) => root.id === version.rootId), version.parent)}`,
+            detail: `${index < found.entries.length ? "" : `이름이 비슷한 다른 파일 · ${(version.modified ?? 0) > (files[0].modified ?? 0) ? "더 최근에 고침 · " : ""}`}${modifiedText(version)} · ${locationLabel(roots.find((root) => root.id === version.rootId), version.parent)}`,
             value: String(index),
           })),
           choose: async (index) => {

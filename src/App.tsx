@@ -469,7 +469,7 @@ export default function App() {
   const [clipboard, setClipboard] = useState<FileClipboard>();
   const [preview, setPreview] = useState<FileEntry>();
   // undo·redo(작업 이름)가 있으면 알림에 ‘실행 취소’·‘다시 실행’ 단추를, action이 있으면 이어서 할 일의 단추를 붙인다. undoId는 그 작업의 번호다.
-  const [toast, setToast] = useState<{ message: string; error?: boolean; undo?: string; redo?: string; undoId?: number; action?: { label: string; run: () => void } }>();
+  const [toast, setToast] = useState<{ message: string; error?: boolean; keep?: boolean; undo?: string; redo?: string; undoId?: number; action?: { label: string; run: () => void } }>();
   // 여러 폴더에서 담아 둔 항목. 빠른 검색 창과 함께 쓴다.
   const [basket, setBasket] = useState<Favorite[]>([]);
   const [versionsOf, setVersionsOf] = useState<FileEntry>();
@@ -697,7 +697,7 @@ export default function App() {
     client.onError = (error) => notify(error.message, true);
     client.onUpdate = (status) => {
       const problem = status.startupError ?? status.startupNotice ?? "";
-      if (problem && problem !== startupProblem.current) notify(problem, true);
+      if (problem && problem !== startupProblem.current) setToast({ message: problem.replace(/^Error: /, ""), error: true, keep: true });
       startupProblem.current = problem;
       setScanning(status.scanning);
       setProgress(status.progress);
@@ -797,6 +797,8 @@ export default function App() {
     const box = toastBox.current;
     if (box?.matches(":popover-open")) box.hidePopover();
     box?.showPopover?.();
+    // 시작할 때 생긴 문제는 창이 숨은 채 시작했어도 볼 수 있게, 닫을 때까지 둔다.
+    if (toast.keep) return;
     const timer = setTimeout(
       () => setToast(undefined),
       // 오류는 까닭을 읽고 단추를 고를 시간을 더 준다.

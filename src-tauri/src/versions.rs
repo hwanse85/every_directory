@@ -3,7 +3,7 @@ use crate::{
     model::{Entry, Location},
     search::normalize,
     store::Engine,
-    table::{extension, letters, Record, Table, TEMPORARY},
+    table::{extension, letters, Record, TEMPORARY},
 };
 use chrono::{Datelike, NaiveDate};
 use regex::{Captures, Regex};
@@ -46,17 +46,18 @@ const MARK: &str = concat!(
 const LOOSE: &str = r"r\d{1,3}|재?수정|자동\s?(?:저장|복구)(?:됨|본)?|auto\s?-?(?:saved?|recover(?:ed)?)|최신(?:본|판|버전)?|(?:백업|backup|bak|old|new)\d*|구버전|신버전|복사|(?:이게|진짜)?\s?마지막(?:본|안)?\d*";
 // 밑줄·괄호 뒤에서만 떼는 말. ‘계약 변경’처럼 문서 이름의 일부일 수 있다.
 const STRICT: &str = concat!(
-    r"(?:재?검토|보완|개정|변경|확정|완성|재?제출|배포|승인|결재|서명|날인|직인|재?작성|재?수정|재?발송|재?송부|공유|인쇄|출력|스캔|교정|편집|취합|정정|조정|보강|갱신|현행화|업데이트)(?:본|안|판|용|중|완료|완|요청)?\d*",
+    r"(?:재?검토|보완|개정|변경|확정|완성|재?제출|배포|승인|결재|서명|날인|직인|재?작성|재?수정|재?발송|재?송부|공유|인쇄|출력|스캔|교정|편집|취합|정정|조정|현행화|업데이트)(?:본|안|판|용|중|완료|완|요청)?\d*",
     r"|(?:회의|발표|보고|보관|참고|게시|심의|상정|이사회|공청회|설명회)용|(?:작업|진행)중|작업(?:본|용)|완료?|원[본안]|[초재\d]교|임시(?:저장)?|[가시]안\d*|진짜|찐|정말|이게",
     r"|[가-힣]{0,4}(?:신고|납품|준공|심의|심사|협의|발표|투고|접수|게재|보고|보관|등록|최초|기존|이전|현행)(?:본|안)|(?:최종\s?)?성과품|[구신](?:본|안|판|양식)?|초판|대외비|비공개",   // 신고본 · 성과품 · 구/신
-    r"|(?:(?:19|20)\d{2}년?|전부|일부|전면|[a-z])\s?개정(?:본|안|판)?|(?:보완|수정|최종)\s?(?:제출|작성)(?:본|안|용)?|(?:최종|잠정)\s?합의(?:본|안)?|(?:당사|상대방?)\s?안",
-    r"|(?:내부|외부|사내|사전)\s?(?:검토|공유|보고|회람|협의|배포)(?:본|안|용)?|(?:의견\s?(?:수렴|취합|조회)|회람)(?:본|안|용|중)?",   // 내부 검토용 · 의견수렴
+    r"|(?:(?:19|20)\d{2}년?|전부|일부|전면|[a-z])\s?개정(?:본|안|판)?|(?:보완|수정|최종)\s?(?:제출|작성)(?:본|안|용)?|(?:최종|잠정)\s?합의(?:본|안)?",
+    r"|(?:내부|외부|사내|사전)\s?(?:검토|회람|협의)(?:본|안|용)?|(?:의견\s?(?:수렴|취합|조회)|회람)(?:본|안|용|중)?",   // 내부 검토용 · 의견수렴
     r"|(?:재?검토|수정|보완|피드백|지적|자문)?\s*(?:의견|사항|내용)?\s*반영(?:본|안|중|완료)?\d*",                          // 검토의견 반영
     r"|rev|revised|updated?|clean|redlined?|tracked|marked|signed|approved|reviewed|submitted|sent|closed|executed|execution(?:\s?(?:version|copy))?|wip|latest|fin",
-    // 누가 보았는지: 김과장 수정 · 재무팀 확인 · 법무 검토의견
+    // 누가 고치고 보았는지: 김과장 수정 · 재무팀 확인 · 법무 의견 반영. ‘기획팀 회신’ · ‘설계팀 의견’은 저마다 낸 다른 문서라 넣지 않는다.
     r"|(?:[가-힣]{0,4}(?:팀장|부장|과장|차장|실장|처장|국장|계장|본부장|센터장|소장|원장|교장|교감|대리|주임|이사|상무|전무|사장|변호사|변리사|회계사|노무사|세무사)(?:님)?|c[a-z]o",
     r"|[가-힣a-z\d]{2,8}(?:팀|실|처|본부|센터|사업부|위원회|총회|이사회)|(?:총무|인사|재무|회계|구매|영업|기획|생산|품질|설계|시설|안전|전산|홍보|감사|관리|행정|교무|간호|연구|개발|기술)[부과]",
-    r"|법무|발주자|고객사?|상대방|본사|현장|협력사|감리|시공사|설계사|자문|임원|노조|pm)\s*(?:검토|수정|의견|확인|피드백|코멘트|승인|결재|지시|요청|보완|취합|보고|회람|협의|송부|회신|반려)(?:\s*(?:의견|요청|본|안|용|중|사항|내용|반영|완료))*",
+    r"|법무|발주자|고객사?|상대방|본사|현장|협력사|감리|시공사|설계사|자문|임원|노조|pm)\s*",
+    r"(?:(?:검토|수정|확인|승인|결재|보완|취합|협의)(?:본|안|용|중|완료)?|(?:(?:검토|수정|확인|보완|의견|지시|요청|회신|피드백|코멘트|사항|내용)\s*)+반영(?:본|안|중|완료)?)",
 );
 // 밑줄·괄호 바로 뒤에 무엇을 고쳤는지, 언제 것인지 적은 말: _예산수정 · _감리지적반영 · (심사후)
 const CHANGED: &str = r"(?:[가-힣a-z\d]{1,8}\s?){0,2}(?:수정|반영|정정|현행화|첨삭|상정)(?:본|안|중|완료|완|요청)?\d*|[가-힣]{0,6}(?:검토|심사|심의|수렴|협의|반영|수정|변경|개정|보완|결재|승인|교정|편집|디자인)\s?[전후]";
@@ -226,11 +227,28 @@ fn trunk(title: &str) -> Option<String> {
     Some(key(&self::title(&title[..end], true))).filter(|name| name.chars().count() >= 2)
 }
 
-// 이름에서 날짜와 차수만 다른지 본다. 그런 파일은 고친 버전인지 날마다 새로 쓴 문서인지 이름만으로 알 수 없다.
-fn only_dates(first: &str, second: &str) -> bool {
-    static WHEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?i){DATE}|제?\d{{1,2}}차|(?P<left>^|[^a-z\d.])(?:{DAY})(?P<right>$|[^a-z\d.])")).unwrap());
-    let rest = |name: &str| key(&WHEN.replace_all(&normalize(name), "$left $right"));
-    key(&normalize(first)) != key(&normalize(second)) && rest(first) == rest(second)
+// 이름에서 날짜와 차수를 떼어, 떼어 낸 것과 나머지를 비교용으로 돌려준다. ‘2차 수정’의 차수는 고친 횟수이므로 떼지 않는다.
+fn apart(name: &str) -> (String, String) {
+    static WHEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?i){DATE}|제?\d{{1,2}}차(?P<round>\s*(?:수정|검토|보완|개정|초|제출|최종|본|안))?|(?P<left>^|[^a-z\d.])(?P<day>{DAY})(?P<right>$|[^a-z\d.])")).unwrap());
+    let (name, mut when) = (normalize(name), String::new());
+    let rest = WHEN.replace_all(&name, |found: &Captures| {
+        if found.name("round").is_some() {
+            return found[0].to_owned();
+        }
+        when += found.name("day").map_or(&found[0], |day| day.as_str());
+        let edge = |name: &str| found.name(name).map_or("", |edge| edge.as_str());
+        format!("{} {}", edge("left"), edge("right"))
+    });
+    let rest = key(&rest);
+    (key(&when), rest)
+}
+
+// 두 이름의 날짜나 차수가 달라, 고친 버전인지 날마다 새로 쓴 문서인지 이름만으로 알 수 없는지 본다.
+// 양쪽에 다른 표시도 있으면(계획서_v1_0301 · 계획서_v2_0305) 고쳐 가며 쓴 버전으로 본다.
+fn unsure(first: &str, second: &str) -> bool {
+    let ((when, rest), (other, remainder)) = (apart(first), apart(second));
+    let bare = |name: &str, rest: &str| rest == key(&normalize(&title(name, true)));
+    when != other && (rest == remainder || !when.is_empty() && !other.is_empty() && (bare(first, &rest) || bare(second, &remainder)))
 }
 
 // 고른 파일과 같은 문서의 버전을 연결 폴더 전체와 지금 폴더에서 찾아 최신순으로 돌려준다.
@@ -245,17 +263,12 @@ pub fn list(engine: &Engine, location: &Location) -> Result<Value, String> {
     let (key, base, shorter, trunk) = (key(&normalize(&title)), key(&whole), shorter(&whole), trunk(&whole));
     let shortest = shorter.last().unwrap_or(&base);
     let bits = letters(shortest);
+    // 종류가 같고 이름에 고른 문서의 이름이 들었는지 본다.
+    let like = |name: &str, folder: bool, extension: &str| folder == directory && (directory || related(&chosen.extension, extension)) && self::key(stem(name, folder)).contains(shortest);
     // 같은 문서면 0, 고른 이름에 다른 말이 더 붙은 파일은 1, 덜 붙은 파일은 2, 붙은 말이 서로 다른 파일은 3이다.
-    let compare = |name: &str, folder: bool, extension: &str| {
-        if folder != directory || !(directory || related(&chosen.extension, extension)) {
-            return None;
-        }
-        let stem = stem(name, folder);
-        let plain = self::key(stem);
-        if !plain.contains(shortest) {
-            return None;
-        }
-        let long = plain.contains(&base);
+    let compare = |name: &str| {
+        let stem = stem(name, directory);
+        let long = self::key(stem).contains(&base);
         if long && self::key(&self::title(stem, false)) == key {
             return Some(0);
         }
@@ -269,40 +282,14 @@ pub fn list(engine: &Engine, location: &Location) -> Result<Value, String> {
             (trunk.is_some() && self::trunk(&whole) == trunk).then_some(3)
         }
     };
-    let mut found: Vec<Entry> = vec![];
-    let similar: Vec<Entry> = {
-        let store = engine.store.lock().unwrap();
-        let mut near: Vec<(u8, &Table, &Record)> = vec![];
-        for table in &store.index.tables {
-            for record in &table.records {
-                if record.flags & TEMPORARY != 0 || bits & !record.letters != 0 {
-                    continue;
-                }
-                match compare(record.lower(), record.directory(), record.extension()) {
-                    Some(0) => found.push(table.entry(record)),
-                    Some(rank) => near.push((rank, table, record)),
-                    None => {}
-                }
-            }
-        }
-        // ‘견적서_업체이름’처럼 붙은 말만 다른 파일이 많으면 대상마다 따로 쓴 문서다.
-        if near.iter().filter(|(rank, ..)| *rank == 3).count() > SIMILAR {
-            near.retain(|(rank, ..)| *rank < 3);
-        }
-        near.sort_by_key(|(rank, table, record)| (*rank, std::cmp::Reverse(record.modified), table.root.id != chosen.root_id));
-        let mut seen = HashSet::new();
-        near.iter().filter(|(_, table, record)| seen.insert(table.file(record))).take(SIMILAR).map(|(_, table, record)| table.entry(record)).collect()
-    };
-    // 방금 만들었거나 색인하지 않은 폴더의 파일도 빠지지 않게 지금 폴더는 디스크에서 읽는다.
+    // 방금 만들었거나 색인하지 않은 폴더의 파일도 빠지지 않게 지금 폴더는 디스크에서 읽어 앞에 둔다.
     let folder = Location { root_id: chosen.root_id.clone(), path: chosen.parent.clone() };
-    for entry in engine.list(&folder).unwrap_or_default() {
-        if !crate::visibility::temporary(&entry.name) && compare(&normalize(&entry.name), entry.kind == "directory", &entry.extension) == Some(0) {
-            found.retain(|old| old.id != entry.id);
-            found.push(entry);
-        }
-    }
-    if found.iter().all(|entry| entry.id != chosen.id) {
-        found.push(chosen.clone());
+    let mut candidates = engine.list(&folder).unwrap_or_default();
+    candidates.retain(|entry| !crate::visibility::temporary(&entry.name) && like(&normalize(&entry.name), entry.kind == "directory", &entry.extension));
+    // 비슷한 이름이 수만 개면 비교가 오래 걸린다. 그동안 검색이 기다리지 않게, 색인을 쥐고는 후보만 추린다.
+    for table in &engine.store.lock().unwrap().index.tables {
+        let close = |record: &&Record| record.flags & TEMPORARY == 0 && bits & !record.letters == 0 && like(record.lower(), record.directory(), record.extension());
+        candidates.extend(table.records.iter().filter(close).map(|record| table.entry(record)));
     }
     // 연결 폴더가 겹치거나 ‘이 PC’에서 고르면 같은 파일이 두 번 나온다. 고른 파일이 있는 쪽의 것을 남긴다.
     let mut bases: HashMap<String, PathBuf> = HashMap::new();
@@ -310,15 +297,32 @@ pub fn list(engine: &Engine, location: &Location) -> Result<Value, String> {
         let base = || engine.root_by_id(&entry.root_id).map(|root| crate::file_clipboard::path_text(Path::new(&root.absolute_path)).into()).unwrap_or_default();
         bases.entry(entry.root_id.clone()).or_insert_with(base).join(&entry.path)
     };
-    found.sort_by_key(|entry| entry.root_id != chosen.root_id);
+    candidates.sort_by_key(|entry| entry.root_id != chosen.root_id);
     let mut seen = HashSet::new();
-    found.retain(|entry| seen.insert(file(entry)));
+    candidates.retain(|entry| seen.insert(file(entry)));
+    let (mut found, mut near): (Vec<Entry>, Vec<(u8, Entry)>) = (vec![], vec![]);
+    for entry in candidates {
+        match compare(&normalize(&entry.name)) {
+            Some(0) => found.push(entry),
+            Some(rank) => near.push((rank, entry)),
+            None => {}
+        }
+    }
+    if found.iter().all(|entry| entry.id != chosen.id) {
+        found.push(chosen.clone());
+    }
     found.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| b.name.cmp(&a.name)));
+    // ‘견적서_업체이름’처럼 붙은 말만 다른 파일이 많으면 대상마다 따로 쓴 문서다.
+    if near.iter().filter(|(rank, _)| *rank == 3).count() > SIMILAR {
+        near.retain(|(rank, _)| *rank < 3);
+    }
+    near.sort_by_key(|(rank, entry)| (*rank, std::cmp::Reverse(entry.modified)));
+    let similar: Vec<Entry> = near.into_iter().map(|(_, entry)| entry).take(SIMILAR).collect();
     let total = found.len();
     // 고른 파일보다 최근에 고친 버전 수. 목록을 자르기 전에 센다.
     let newer = found.iter().position(|entry| entry.id == chosen.id).unwrap_or(0);
     found.truncate(LIMIT);
-    let dated = newer > 0 && only_dates(stem(&found[0].name, directory), &name);
+    let dated = newer > 0 && unsure(stem(&found[0].name, directory), &name);
     Ok(json!({"title": title, "entries": found, "total": total, "newer": newer, "dated": dated, "similar": similar}))
 }
 
@@ -492,10 +496,10 @@ mod tests {
             "사업계획서_20260301", "사업계획서_260301", "사업계획서 2026-03-01", "사업계획서_2026_03_01", "사업계획서(2026. 3. 1.)", "사업계획서_26.3.1", "사업계획서_3.1", "사업계획서_0315", "사업계획서(0315)", "사업계획서_3월1일", "사업계획서_20260301_1530",
             "사업계획서_v2_0301", "사업계획서_0301_v2", "사업계획서_v2_20260301_최종(2)", "20260301_사업계획서", "[최종] 사업계획서", "(최종)사업계획서", "최종_사업계획서", "[수정2]사업계획서",
             // 표시 뒤에 띄어 적은 번호와, 누가 검토했는지 적은 표시
-            "사업계획서_v001", "사업계획서_최종_2", "사업계획서_최종본 3", "사업계획서_수정_2", "사업계획서_final_2", "사업계획서_작업본", "사업계획서_법무검토", "사업계획서_법무팀 의견", "사업계획서_발주처 검토의견", "사업계획서_본사확인", "사업계획서_김과장 수정", "사업계획서_재무팀확인", "사업계획서_초안_홍보팀 의견", "사업계획서_v2_김대리",
+            "사업계획서_v001", "사업계획서_최종_2", "사업계획서_최종본 3", "사업계획서_수정_2", "사업계획서_final_2", "사업계획서_작업본", "사업계획서_법무검토", "사업계획서_법무팀 의견 반영", "사업계획서_발주처 검토의견 반영", "사업계획서_본사확인", "사업계획서_김과장 수정", "사업계획서_재무팀확인", "사업계획서_v2_김대리",
             "사업계획서(안)", "사업계획서(안)_수정", "사업계획서_ver_2", "사업계획서_rev", "사업계획서_v2_clean", "사업계획서_real final", "사업계획서_vFinal", "사업계획서_updated", "사업계획서_업데이트", "사업계획서_재송부", "사업계획서_내부검토용", "사업계획서_의견수렴", "사업계획서_신고본",
             "사업계획서_최종성과품", "사업계획서_일부개정안", "사업계획서_변경후", "사업계획서_구", "사업계획서_(신)", "사업계획서(대외비)", "사업계획서_이게마지막", "사업계획서_예산수정", "사업계획서_감리지적 반영", "사업계획서_의견수렴후", "사업계획서_검토전", "사업계획서_현행화", "사업계획서_2026개정", "사업계획서_최종합의", "사업계획서_Ver.B",
-            "사업계획서 (자동 저장됨)", "사업계획서 (Autosaved)", "★최종 사업계획서", "★최종★_사업계획서", "사업계획서_최종!!", "사업계획서_초고", "사업계획서_원안", "사업계획서_2교", "사업계획서 DRAFT#2", "사업계획서 2nd draft", "사업계획서_WIP", "사업계획서_B개정", "사업계획서_심사본", "사업계획서_이사회상정", "사업계획서_노조협의", "사업계획서_법무팀 회신", "사업계획서_CFO보고", "사업계획서_교정전", "사업계획서_수정_최부장",
+            "사업계획서 (자동 저장됨)", "사업계획서 (Autosaved)", "★최종 사업계획서", "★최종★_사업계획서", "사업계획서_최종!!", "사업계획서_초고", "사업계획서_원안", "사업계획서_2교", "사업계획서 DRAFT#2", "사업계획서 2nd draft", "사업계획서_WIP", "사업계획서_B개정", "사업계획서_심사본", "사업계획서_이사회상정", "사업계획서_노조협의", "사업계획서_교정전", "사업계획서_수정_최부장",
             // 날짜 뒤의 순번과 기준일 표시
             "사업계획서_260301_1", "사업계획서_260301-2", "사업계획서_260301 기준", "사업계획서(2026.03.01. 현재)", "사업계획서_2026.3.1시행", "사업계획서_3월 1일자",
         ] {
@@ -529,6 +533,9 @@ mod tests {
             "분기 실적_20260331", "분기 실적_20260630", "안전점검 일지_260301", "안전점검 일지_260302", "영수증_3월1일", "영수증_3월2일", "스크린샷 2026-03-01", "스크린샷 2026-03-02", "출장보고서_20260301", "출장보고서_20260302",
             // 쓰는 곳·절 번호·기기 번호가 다른 문서
             "설비점검_내부용", "설비점검_외부용", "질의서", "질의서_회신", "기성검사_1차", "기성검사_2차", "절차서_3.1", "절차서_3.2", "설계기준_4.1", "설계기준_4.2", "점검표_V101", "점검표_V102", "1차 계통 설계기준", "2차 계통 설계기준",
+            // 부서마다 낸 회신·의견, 양쪽이 낸 안, 새로 맺은 계약
+            "수요조사", "수요조사_기획팀 회신", "수요조사_인사팀 회신", "수요조사(총무과 회신)", "의견조회_설계팀 의견", "의견조회_시공팀의견", "의견조회_법무팀 검토의견", "자료제출_감사실 요청", "자료제출_기획실 요청", "추진실적_기획팀 보고", "추진실적_영업팀 보고",
+            "계약서_당사안", "계약서_상대방안", "임대차계약서", "임대차계약서_갱신", "안내문_사내 공유용", "안내문_외부 배포용",
             // 날마다·건마다 새로 쓰는 문서와, 몇 번째 일인지를 적은 문서
             "발주서_20260301", "발주서_20260308", "거래명세표_260301", "거래명세표_260308", "법인카드 사용내역_260301", "법인카드 사용내역_260401", "시험성적서_0301", "시험성적서_0308", "점검결과_0301", "점검결과_0308", "휴가신청서_0301", "휴가신청서_0308",
             "출입자 명단(0301)", "출입자 명단(0308)", "현장 점검표_3.1", "현장 점검표_3.8", "민원 회신_접수번호 1203", "민원 회신_접수번호 1207", "업무보고_3.1", "업무보고_3.8", "변경계약서(1차)", "변경계약서(2차)", "합동점검_1차", "합동점검_2차", "260301_공문", "260308_공문",
@@ -547,6 +554,24 @@ mod tests {
         // 표시를 모두 뗀 이름은 같아서 ‘이름이 비슷한 다른 파일’로 보여 줄 수 있다.
         for (name, base) in [("회의록_제1차", "회의록"), ("20260301_팀 회의", "팀회의"), ("주간보고_3.1", "주간보고"), ("설비점검_내부용", "설비점검"), ("질의서_회신", "질의서"), ("기성검사_2차", "기성검사"), ("절차서_3.1", "절차서")] {
             assert_eq!(key(&title(name, true)), base, "{name}");
+        }
+    }
+
+    // 날짜나 차수가 다르면, 한쪽에 ‘수정’ 같은 표시가 더 붙었어도 고친 버전이라고 단정하지 않는다.
+    #[test]
+    fn different_dates_may_be_different_documents() {
+        for (first, second) in [
+            ("자금 현황_250303", "자금 현황_250304"), ("자금 현황_250303", "자금 현황_250304_수정"), ("환율표_250303", "환율표_250304 (1)"), ("협상 결과_1차", "협상 결과_2차_수정"),
+            ("20260301_운영계획", "20260308_운영계획_최종"), ("운영계획", "운영계획_3.1"), ("출석 확인_0303", "출석 확인_0310"),
+        ] {
+            assert!(unsure(first, second) && unsure(second, first), "{first} · {second}");
+        }
+        // 같은 날짜의 수정본과, 버전 번호나 고친 횟수를 적은 이름은 버전이다.
+        for (first, second) in [
+            ("자금 현황_250303", "자금 현황_250303_수정"), ("계획서_v1_260301", "계획서_v2_260305"), ("계획서_초안_0301", "계획서_최종_0305"), ("제안서_1차 수정", "제안서_2차 수정"), ("제안서_1차안", "제안서_2차안"),
+            ("계획서", "계획서_260301_최종"), ("계획서_v2", "계획서_v3"),
+        ] {
+            assert!(!unsure(first, second) && !unsure(second, first), "{first} · {second}");
         }
     }
 

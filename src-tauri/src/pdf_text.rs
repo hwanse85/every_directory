@@ -3,7 +3,7 @@
 use flate2::read::ZlibDecoder;
 use std::{
     borrow::Cow,
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap, HashSet},
     io::Read,
     ops::Range,
@@ -284,12 +284,14 @@ struct Document<'a> {
     places: HashMap<u32, Place>,
     // 앞으로 더 읽거나 압축을 풀 수 있는 바이트
     left: Cell<usize>,
+    // 파일에 적힌 그대로의 내용 → 읽은 유니코드 표
+    tables: RefCell<HashMap<&'a [u8], Rc<Table>>>,
 }
 
 impl<'a> Document<'a> {
     // "번호 세대 obj"를 모두 찾는다. 파일 끝의 목차가 망가졌어도 읽을 수 있다.
     fn open(data: &'a [u8], work: usize) -> Self {
-        let mut document = Document { data, packed: vec![], places: HashMap::new(), left: Cell::new(work) };
+        let mut document = Document { data, packed: vec![], places: HashMap::new(), left: Cell::new(work), tables: RefCell::default() };
         let mut objects: Vec<(u32, usize)> = vec![];
         let mut at = 0;
         while let Some(found) = find(data, b"obj", at) {
@@ -450,6 +452,23 @@ impl<'a> Document<'a> {
         self.spend(bytes.len()).then_some(bytes)
     }
 
+    // 글꼴의 유니코드 표. 여러 문서를 합친 PDF는 쪽마다 같은 표를 따로 담고 있어, 내용이 같으면 한 번만 읽는다.
+    fn table(&self, value: &Value) -> Option<Rc<Table>> {
+        let Value::Reference(number) = value else { return None };
+        let raw = &self.data[self.range(*number)?];
+        self.spend(raw.len());
+        if let Some(known) = self.tables.borrow().get(raw) {
+            return Some(known.clone());
+        }
+        let bytes = self.stream(value)?;
+        let bytes = &bytes[..bytes.len().min(MAX_TABLE)];
+        // 표로 만들면 적힌 것보다 네 배쯤 커진다.
+        self.spend(bytes.len() * 4);
+        let table = Rc::new(unicode_table(bytes));
+        self.tables.borrow_mut().insert(raw, table.clone());
+        Some(table)
+    }
+
     // 쪽과 그 쪽이 쓰는 자원을 문서 순서대로 모은다. 쪽 나무가 끊어졌으면 쪽 객체를 번호 순서로 읽는다.
     // 자원은 여러 쪽이 함께 쓰고 클 수 있어, 참조면 쪽을 읽을 때 따라간다.
     fn pages(&self) -> Vec<(Value<'_>, Option<Rc<Value<'_>>>)> {
@@ -519,10 +538,13 @@ impl<T: Clone> Codes<T> {
     }
 }
 
+// 글꼴에 든 대응표(ToUnicode). 글은 적힌 그대로 UTF-16BE로 둔다.
+type Table = Codes<Rc<[u8]>>;
+
 // 글자 코드를 유니코드로 바꾸는 방법
 enum Encoding {
-    // 글꼴에 든 대응표(ToUnicode). 글은 적힌 그대로 UTF-16BE로 둔다.
-    Table(Codes<Rc<[u8]>>),
+    // 글꼴에 든 대응표
+    Table(Rc<Table>),
     // 1바이트 영문
     Latin,
     // 코드가 곧 유니코드(UTF-16BE)
@@ -580,12 +602,7 @@ impl Font {
     fn load(document: &Document, dict: &Value) -> Font {
         let wide = document.get(dict, "Subtype").is_some_and(|kind| kind.is("Type0"));
         let name = if let Some(Value::Name(name)) = document.get(dict, "Encoding").as_deref() { String::from_utf8_lossy(name).into_owned() } else { String::new() };
-        let table = dict.entry("ToUnicode").and_then(|table| document.stream(table)).map(|bytes| {
-            let bytes = &bytes[..bytes.len().min(MAX_TABLE)];
-            // 표로 만들면 적힌 것보다 네 배쯤 커진다.
-            document.spend(bytes.len() * 4);
-            unicode_table(bytes)
-        });
+        let table = dict.entry("ToUnicode").and_then(|table| document.table(table));
         let children = document.list(dict, "DescendantFonts");
         let child = children.first().map(|child| document.resolve(child));
         let korean = || {
@@ -702,7 +719,7 @@ fn later(first: &[u8], step: u32) -> String {
 }
 
 // 글꼴의 유니코드 표(ToUnicode)를 읽는다. 글자 하나씩(bfchar) 또는 범위(bfrange)로 적혀 있다.
-fn unicode_table(bytes: &[u8]) -> Codes<Rc<[u8]>> {
+fn unicode_table(bytes: &[u8]) -> Table {
     let number = |bytes: &[u8]| bytes.iter().fold(0u32, |sum, byte| sum << 8 | u32::from(*byte));
     // <41>처럼 한 바이트만 적은 글도 있다.
     let letters = |text: &[u8]| -> Rc<[u8]> { if let [byte] = text { Rc::new([0, *byte]) } else { text.into() } };
@@ -1327,6 +1344,24 @@ mod tests {
             (6, squeezed("", &table)),
         ]);
         assert!(extract(&[b"%PDF-1.7\n", &long[..]].concat(), 1000).unwrap().len() < 100_000);
+    }
+
+    // 여러 문서를 합친 PDF는 쪽마다 같은 글꼴과 글자표를 따로 담는다. 같은 표를 다시 읽느라 한도를 쓰지 않아 끝까지 읽는다.
+    #[test]
+    fn a_merged_file_is_read_to_the_end() {
+        let table = format!("beginbfchar {}endbfchar", (0..4000).map(|n| format!("<{n:04X}> <{:04X}>\n", 0xac00 + n)).collect::<String>());
+        let mut objects = vec![
+            (1, b"<</Type/Catalog/Pages 2 0 R>>".to_vec()),
+            (2, format!("<</Type/Pages/Kids[{}]>>", (0..100).map(|n| format!("{} 0 R ", 100 + n)).collect::<String>()).into_bytes()),
+            (3, stream("", "BT /F1 10 Tf 72 700 Td <0000> Tj ET").into_bytes()),
+        ];
+        for n in 0..100 {
+            objects.push((100 + n, format!("<</Type/Page/Contents 3 0 R/Resources<</Font<</F1 {} 0 R>>>>>>", 200 + n).into_bytes()));
+            objects.push((200 + n, format!("<</Type/Font/Subtype/Type0/Encoding/Identity-H/ToUnicode {} 0 R>>", 300 + n).into_bytes()));
+            objects.push((300 + n, squeezed("", &table)));
+        }
+        let file = [b"%PDF-1.7\n".to_vec(), numbered(&objects)].concat();
+        assert_eq!(extract_within(&file, 10_000, 8 << 20).unwrap().matches('가').count(), 100);
     }
 
     #[test]

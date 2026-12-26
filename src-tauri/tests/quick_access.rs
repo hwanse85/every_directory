@@ -98,6 +98,13 @@ fn damaged_favorites_are_kept_aside_and_reported_once() {
     let (_temp, engine, _root) = fixture();
     let (path, aside) = (engine.data.join("quick-access.json"), engine.data.join("quick-access-damaged.json"));
     fs::write(&path, "damaged").unwrap();
+    // 따로 남기지 못하는 동안에는 덮어쓰지 않고 까닭을 알린다. 남길 수 있게 되면 이어서 쓴다.
+    fs::create_dir_all(aside.join("막음")).unwrap();
+    for action in ["snapshot", "clearRecent"] {
+        assert!(dispatch(&engine, "quickAccess", json!({"action":action})).unwrap_err().contains("그대로 두었습니다"));
+    }
+    assert_eq!(fs::read_to_string(&path).unwrap(), "damaged");
+    fs::remove_dir_all(&aside).unwrap();
     let suggestions = dispatch(&engine, "quickSuggestions", json!({})).unwrap();
     assert_eq!((suggestions["roots"].as_array().unwrap().len(), &suggestions["warning"]), (1, &json!(null)));
     for _ in 0..2 {

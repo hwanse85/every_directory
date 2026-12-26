@@ -31,6 +31,8 @@ export function Versions({ client, entry, roots, onOpen, onPreview, onReveal, on
   const newer = found?.newer ?? 0;
   const nearby = (item: FileEntry) => !folderOnly || (item.rootId === entry.rootId && item.parent === entry.parent);
   const similar = found?.similar.filter(nearby) ?? [];
+  // 묶인 파일보다 더 최근에 고친 비슷한 파일 수. 진짜 최신본이 그쪽에 있을 수 있다.
+  const later = found?.similar.filter((item) => (item.modified ?? 0) > (newest?.modified ?? 0)).length ?? 0;
   // 파일 하나와 미리보기·열기·위치 열기 단추
   const row = (item: FileEntry) => (
     <FileRow
@@ -50,12 +52,14 @@ export function Versions({ client, entry, roots, onOpen, onPreview, onReveal, on
         <p className="modal-content" role="status"><LoaderCircle className="spin" size={15} /> 같은 문서를 찾고 있습니다…</p>
       ) : (
         <>
-          <div className={`versions-notice ${newer > 0 ? "newer" : ""}`} role="status">
+          <div className={`versions-notice ${newer + later > 0 ? "newer" : ""}`} role="status">
             <span>
               {newer > 0
-                ? <>고른 파일보다 최근에 고친 {found.dated ? "파일" : "버전"}이 <strong>{newer}개</strong> 있습니다. 가장 {found.dated ? "최근 것은" : "최신은"} ‘{newest.name}’({modifiedText(newest)})입니다.{found.dated && " 이름의 날짜나 차수만 다르니, 날마다 새로 쓰는 문서라면 다른 문서일 수 있습니다."}</>
-                : found.total > 1 ? "고른 파일이 가장 최신입니다." : "다른 버전을 찾지 못했습니다."}
-              {found.similar.length > 0 && " 이름이 비슷한 다른 파일도 아래에 있으니 같은 문서인지 확인해 주세요."}
+                ? <>고른 파일보다 최근에 고친 {found.dated ? "파일" : "버전"}이 <strong>{newer}개</strong> 있습니다. 가장 {found.dated ? "최근 것은" : "최신은"} ‘{newest.name}’({modifiedText(newest)})입니다.{found.dated && " 이름의 날짜나 차수가 다르니, 날마다 새로 쓰는 문서라면 다른 문서일 수 있습니다."}</>
+                : found.total === 1 ? "다른 버전을 찾지 못했습니다." : later > 0 ? "버전으로 묶은 파일 가운데 고른 파일이 가장 최신입니다." : "고른 파일이 가장 최신입니다."}
+              {later > 0
+                ? <> 이름이 비슷한 다른 파일 가운데 <strong>{later}개</strong>는 {newer > 0 ? "그보다도" : "고른 파일보다"} 더 최근에 고쳤으니, 같은 문서인지 확인해 주세요.</>
+                : found.similar.length > 0 && " 이름이 비슷한 다른 파일도 아래에 있으니 같은 문서인지 확인해 주세요."}
             </span>
             {newer > 0 && <button className="button primary small" onClick={() => onOpen(newest)}><ExternalLink size={13} />{found.dated ? "가장 최근 파일 열기" : "최신 버전 열기"}</button>}
           </div>

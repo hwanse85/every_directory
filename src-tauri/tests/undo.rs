@@ -58,14 +58,18 @@ fn a_notice_only_undoes_its_own_operation() {
     }
     assert!(desk.root.join("가/표.txt").exists() && desk.root.join("나/표.txt").exists());
     let undone = desk.run("undo", &[], id(&second)).unwrap();
+    // 이미 되돌린 작업의 단추를 다시 누르면 그렇다고 알린다. 앞의 작업은 되돌리지 않는다.
+    assert!(desk.run("undo", &[], id(&second)).unwrap_err().contains("이미 되돌린 작업입니다"));
     assert!(desk.root.join("가/표.txt").exists() && !desk.root.join("나/표.txt").exists());
     // 되돌리고 다시 실행해도 같은 작업을 가리킨다.
     assert_eq!(undone["undoId"], second["undoId"]);
     assert!(desk.run("redo", &[], id(&first)).is_err());
     desk.run("redo", &[], id(&second)).unwrap();
+    assert!(desk.run("redo", &[], id(&second)).unwrap_err().contains("이미 다시 실행한 작업입니다"));
     assert!(desk.root.join("나/표.txt").exists());
     let skipped = desk.run("skipUndo", &[], id(&second)).unwrap();
     assert_eq!(skipped["undoId"], first["undoId"]);
+    assert!(desk.run("undo", &[], id(&second)).unwrap_err().contains("되돌리기 목록에 없는 작업입니다"));
     desk.run("undo", &[], id(&first)).unwrap();
     assert!(!desk.root.join("가/표.txt").exists() && desk.root.join("나/표.txt").exists());
 }
@@ -157,11 +161,16 @@ fn files_added_to_a_copied_folder_survive_undo() {
         assert!(folder.is_dir(), "{action}: {made}");
         // 폴더를 열어 보기만 해도 생기는 파일이나 지운 파일은 넣은 것으로 보지 않는다.
         fs::write(folder.join(".DS_Store"), "").unwrap();
-        for _ in 0..2 {
-            let added = desk.root.join(made).join("새 그림.txt");
+        for again in [false, true] {
+            let added = folder.join("새 그림.txt");
             fs::write(&added, "나중에 넣은 그림").unwrap();
+            // 넣은 만큼 지워 항목 수가 같아도 알아챈다.
+            if again {
+                let old = walkdir::WalkDir::new(&folder).into_iter().flatten().find(|item| item.file_name() == "원본.txt").unwrap();
+                fs::remove_file(old.path()).unwrap();
+            }
             let error = desk.run("undo", &[], json!({})).unwrap_err();
-            assert!(error.contains("그 뒤에 넣은 항목이 1개") && error.contains("건너뛸 수 있습니다"), "{action}: {error}");
+            assert!(error.contains(": 새 그림.txt. ") && error.contains("건너뛸 수 있습니다"), "{action}: {error}");
             assert_eq!(fs::read_to_string(&added).unwrap(), "나중에 넣은 그림");
             fs::remove_file(&added).unwrap();
             // 되돌렸다가 다시 실행한 폴더도 마찬가지다.

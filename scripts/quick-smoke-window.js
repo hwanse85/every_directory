@@ -189,10 +189,10 @@
     button("바꾸기").click();
     await until(() => document.querySelector('.quick-message[role="status"]')?.textContent.includes("‘대상’ 폴더에 복사했습니다"), "바꾸기 안내");
     verify("바꾸기를 고르면 파일 수가 그대로임", (await copiedNames()) === oneCopy);
-    // 그사이 다른 창에서 작업하면 엉뚱한 작업을 되돌리지 않는다.
+    // 번호가 맞지 않는 작업을 되돌리라고 하면 마지막 작업을 대신 되돌리지 않는다.
     let refused = "";
     await invoke("ed_request", { kind: "operation", payload: { action: "undo", undoId: 999999 } }).catch((error) => { refused = String(error); });
-    verify("알림에 적힌 작업이 아니면 되돌리지 않음", refused.includes("그 뒤에 다른 작업을 했습니다"));
+    verify("알림에 적힌 작업이 아니면 되돌리지 않음", refused.includes("되돌리기 목록에 없는 작업입니다"));
     undoKey();
     await until(async () => document.querySelector('.quick-message[role="status"]')?.textContent.includes("되돌렸습니다"), "바꾸기 실행 취소");
     verify("알림이 떠 있는 동안 ⌘/Ctrl+Z로 되돌림", (await copiedNames()) === oneCopy);

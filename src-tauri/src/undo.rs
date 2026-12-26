@@ -1,6 +1,7 @@
 // 파일 작업 되돌리기와 다시 실행. 앱을 켜 둔 동안 이 앱에서 한 최근 작업만 기억한다.
 use crate::{
     operations::{explain, protect, relocate},
+    search::normalize,
     store::Engine,
     trash::{self, Kept},
     visibility::system_file,
@@ -9,6 +10,7 @@ use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
     fs,
+    hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
 };
 use walkdir::WalkDir;
@@ -39,8 +41,8 @@ pub struct Log {
     // 화면에 보여 줄 작업 이름
     pub label: String,
     pub changes: Vec<Change>,
-    // 새로 만든 폴더에 들어 있던 항목 수. 되돌릴 때 그 뒤에 넣은 것이 있는지 본다.
-    pub counts: HashMap<PathBuf, usize>,
+    // 새로 만든 폴더마다 그때 들어 있던 항목들. 되돌릴 때 그 뒤에 넣은 것이 있는지 본다.
+    pub contents: Contents,
     pub touched: Vec<PathBuf>,
     // 휴지통이 없는 드라이브라 되살릴 수 없게 지워진 항목 수
     pub lost: usize,
@@ -51,7 +53,7 @@ impl Log {
         self.touch(&change);
         if let Change::Created(path) = &change {
             if path.is_dir() {
-                self.counts.insert(path.clone(), count(path));
+                self.contents.insert(path.clone(), inside(path).map(|(id, _)| id).collect());
             }
         }
         if matches!(&change, Change::Trashed(kept) if kept.lost()) {
@@ -70,9 +72,17 @@ impl Log {
     }
 }
 
-// 폴더 안의 항목 수. 운영체제가 만드는 파일은 세지 않는다.
-fn count(folder: &Path) -> usize {
-    WalkDir::new(folder).min_depth(1).into_iter().flatten().filter(|item| !system_file(&item.file_name().to_string_lossy())).count()
+// 폴더 → 그 안의 항목들(폴더 안 경로를 줄인 번호). 항목이 아주 많아도 메모리를 적게 쓴다.
+type Contents = HashMap<PathBuf, HashSet<u64>>;
+
+// 폴더 안의 항목마다 번호와 폴더 안 경로를 돌려준다. 운영체제가 만드는 파일은 뺀다.
+fn inside(folder: &Path) -> impl Iterator<Item = (u64, PathBuf)> + '_ {
+    WalkDir::new(folder).min_depth(1).into_iter().flatten().filter(|item| !system_file(&item.file_name().to_string_lossy())).map(move |item| {
+        let path = item.path().strip_prefix(folder).unwrap_or(item.path());
+        let mut id = DefaultHasher::new();
+        normalize(&path.to_string_lossy()).hash(&mut id);
+        (id.finish(), path.into())
+    })
 }
 
 // 되돌릴 수 있는 작업 하나
@@ -81,7 +91,7 @@ struct Step {
     id: u64,
     label: String,
     changes: Vec<Change>,
-    counts: HashMap<PathBuf, usize>,
+    contents: Contents,
 }
 
 // 되돌리기 목록과 다시 실행 목록
@@ -94,10 +104,10 @@ pub struct History {
 }
 impl History {
     // 끝난 작업을 적고 그 번호를 돌려준다. 새 작업을 하면 다시 실행 목록은 비운다.
-    pub fn record(&mut self, label: String, changes: Vec<Change>, counts: HashMap<PathBuf, usize>) -> u64 {
+    pub fn record(&mut self, label: String, changes: Vec<Change>, contents: Contents) -> u64 {
         self.redo.clear();
         self.total += 1;
-        self.undo.push(Step { id: self.total, label, changes, counts });
+        self.undo.push(Step { id: self.total, label, changes, contents });
         if self.undo.len() > LIMIT {
             self.undo.remove(0);
         }
@@ -113,10 +123,19 @@ impl History {
     }
     // 마지막 작업을 꺼낸다. 알림의 단추처럼 되돌릴 작업(id)이 정해져 있으면 그사이 한 다른 작업은 꺼내지 않는다.
     fn take(&mut self, back: bool, id: Option<u64>) -> Result<Option<Step>, String> {
-        match (id, self.list(back).last()) {
-            (Some(id), Some(last)) if last.id != id => Err("그 뒤에 다른 작업을 했습니다. 메인 창의 실행 취소로 차례대로 되돌려 주세요.".into()),
-            _ => Ok(self.list(back).pop()),
+        let list = self.list(back);
+        if id.is_none() || list.last().map(|step| step.id) == id {
+            return Ok(list.pop());
         }
+        let within = |list: &[Step]| list.iter().any(|step| Some(step.id) == id);
+        let reason = if within(list) {
+            "그 뒤에 다른 작업을 했습니다. 메인 창의 실행 취소로 차례대로 되돌려 주세요."
+        } else if within(self.list(!back)) {
+            if back { "이미 되돌린 작업입니다." } else { "이미 다시 실행한 작업입니다." }
+        } else {
+            "되돌리기 목록에 없는 작업입니다. 건너뛰었거나 그 뒤에 다른 작업을 했을 수 있습니다. 파일은 그대로입니다."
+        };
+        Err(reason.into())
     }
 }
 
@@ -237,10 +256,12 @@ fn check(engine: &Engine, step: &Step) -> Result<(Vec<Change>, Vec<PathBuf>), St
                     return Err(format!("폴더를 만든 뒤에 넣은 항목이 있습니다: {}/{}. 이 항목을 옮긴 뒤 다시 시도해 주세요.", name(folder), name(&added)));
                 }
             }
-            if let Change::Created(path) = change {
-                let added = step.counts.get(path).map_or(0, |before| count(path).saturating_sub(*before));
-                if added > 0 {
-                    return Err(format!("‘{}’ 폴더에 그 뒤에 넣은 항목이 {added}개 있습니다. 그 항목을 옮긴 뒤 다시 시도해 주세요.", name(path)));
+            let before = if let Change::Created(path) = change { step.contents.get(path) } else { None };
+            if let Some(before) = before {
+                let added: Vec<PathBuf> = inside(&places[0]).filter(|(id, _)| !before.contains(id)).map(|(_, path)| path).collect();
+                if let Some(first) = added.first() {
+                    let more = if added.len() > 1 { format!(" 외 {}개", added.len() - 1) } else { String::new() };
+                    return Err(format!("‘{}’ 폴더에 그 뒤에 넣거나 이름을 바꾼 항목이 있습니다: {}{more}. 이 항목을 옮긴 뒤 다시 시도해 주세요.", name(&places[0]), first.display()));
                 }
             }
             if let Change::Created(path) | Change::Folder(path) = change {
@@ -265,7 +286,7 @@ pub fn run(engine: &Engine, back: bool, id: Option<u64>, log: &mut Log) -> Resul
             return Err(format!("{failed} {error}{SKIPPABLE}"));
         }
     };
-    let Step { id, label, counts, .. } = step;
+    let Step { id, label, contents, .. } = step;
     log.touched.extend(missing.iter().cloned());
     if changes.is_empty() {
         return Err(format!("{failed} 그 뒤에 파일이 옮겨지거나 지워져 되돌리기 목록에서 뺐습니다."));
@@ -288,7 +309,7 @@ pub fn run(engine: &Engine, back: bool, id: Option<u64>, log: &mut Log) -> Resul
                     again.iter().for_each(|change| log.touch(change));
                     changes.extend(again);
                 }
-                engine.history.lock().unwrap().list(back).push(Step { id, label, changes, counts });
+                engine.history.lock().unwrap().list(back).push(Step { id, label, changes, contents });
                 return Err(format!("{failed} {error}{SKIPPABLE}"));
             }
         }
@@ -296,7 +317,7 @@ pub fn run(engine: &Engine, back: bool, id: Option<u64>, log: &mut Log) -> Resul
     // 되돌리느라 지운 새 파일이 휴지통 없는 드라이브에서 완전히 지워졌으면 그 항목은 다시 실행할 수 없다.
     done.retain(|change| !matches!(change, Change::Trashed(kept) if kept.lost()));
     if !done.is_empty() {
-        engine.history.lock().unwrap().list(!back).push(Step { id, label: label.clone(), changes: done, counts });
+        engine.history.lock().unwrap().list(!back).push(Step { id, label: label.clone(), changes: done, contents });
     }
     Ok(json!({"count": 1, "label": label, "undoId": id, "missing": missing.len()}))
 }
